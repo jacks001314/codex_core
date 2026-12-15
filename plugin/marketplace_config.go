@@ -3,8 +3,11 @@ package plugin
 import (
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
+
+	"codex_core/utils"
 
 	"github.com/pelletier/go-toml/v2"
 )
@@ -64,6 +67,12 @@ func (s *PluginService) ReloadConfig() error {
 	}
 	marketplaces := configuredMarketplacesFromConfig(values, installRoot, now)
 	plugins := configuredPluginsFromConfig(values, manifests)
+	// Config entries commonly carry only enabled/installed state. Enrich them
+	// from their configured marketplace before publishing runtime capabilities,
+	// otherwise local managed plugins lose their execution root and skills.
+	loadedPlugins, _ := loadMarketplacePlugins(marketplaces, manifests)
+	plugins = mergePluginDetails(plugins, loadedPlugins, PluginsConfigTomlFromValues(values))
+	plugins = s.preferActiveConfiguredPluginRoots(plugins)
 	// #52220: the activation policy comes from the same config values, so
 	// details discovered from a marketplace but absent from the configured
 	// table obey `plugins._default` exactly like configured ones.
@@ -77,6 +86,9 @@ func (s *PluginService) ReloadConfig() error {
 		}
 	}
 	for _, detail := range plugins {
+		if !detail.Summary.Installed {
+			continue
+		}
 		if detail.Summary.ID != "" {
 			s.plugins[detail.Summary.ID] = cloneDetail(detail)
 		}
@@ -90,6 +102,14 @@ func (s *PluginService) ReloadConfig() error {
 // config stack (#40954). Marketplaces declared in config but not yet materialized
 // (no manifest on disk) are silently skipped rather than cloned here.
 func (s *PluginService) ResolveConfigMarketplaces(values map[string]any) ([]PluginMarketplaceEntry, []MarketplaceLoadErrorInfo) {
+	return s.ResolveConfigMarketplacesWithSelection(values, nil)
+}
+
+// ResolveConfigMarketplacesWithSelection is ResolveConfigMarketplaces plus the
+// request-wide selection shared across project scopes. It applies marketplace
+// path and plugin ID precedence before reading plugin manifests, mirroring
+// Rust #61686.
+func (s *PluginService) ResolveConfigMarketplacesWithSelection(values map[string]any, selection *MarketplaceSelection) ([]PluginMarketplaceEntry, []MarketplaceLoadErrorInfo) {
 	if s == nil || len(values) == 0 {
 		return nil, nil
 	}
@@ -99,6 +119,7 @@ func (s *PluginService) ResolveConfigMarketplaces(values map[string]any) ([]Plug
 	now := s.now
 	codexHome := s.codexHome
 	marketplacePolicy := s.marketplacePolicy
+	restrictionProduct := s.restrictionProduct
 	s.mu.Unlock()
 	if marketplacePolicy != nil {
 		if filtered, ok := marketplacePolicy.FilterPluginConfig(codexHome, values); ok {
@@ -109,12 +130,13 @@ func (s *PluginService) ResolveConfigMarketplaces(values map[string]any) ([]Plug
 	if len(marketplaces) == 0 {
 		return nil, nil
 	}
-	details, loadErrors := loadMarketplacePlugins(marketplaces, manifests)
-	summaries := make([]PluginSummary, 0, len(details))
-	for i := range details {
-		summaries = append(summaries, cloneSummary(details[i].Summary))
-	}
-	return marketplaceEntries(marketplaces, summaries), loadErrors
+	sort.SliceStable(marketplaces, func(i int, j int) bool {
+		if marketplaces[i].RootPath == marketplaces[j].RootPath {
+			return marketplaces[i].Name < marketplaces[j].Name
+		}
+		return marketplaces[i].RootPath < marketplaces[j].RootPath
+	})
+	return loadConfiguredMarketplacePlugins(marketplaces, manifests, selection, restrictionProduct)
 }
 
 func recordMarketplaceConfig(configPath string, marketplace *Marketplace) error {
@@ -140,6 +162,18 @@ func recordMarketplaceConfig(configPath string, marketplace *Marketplace) error 
 	}
 	if len(marketplace.SparsePaths) > 0 {
 		entry["sparse_paths"] = append([]string(nil), marketplace.SparsePaths...)
+	}
+	if existing, ok := marketplaces[marketplace.Name].(map[string]any); ok {
+		oldSource, sourceOK := existing["source"].(string)
+		sameSource := sourceOK && oldSource == marketplaceConfigSource(marketplace)
+		if sourceOK && marketplace.SourceType == string(MarketplaceSourceLocal) {
+			sameSource = utils.PathsMatchAfterNormalization(oldSource, marketplaceConfigSource(marketplace))
+		}
+		if existing["source_type"] == marketplace.SourceType && sameSource {
+			if value, present := existing["auto_update"]; present {
+				entry["auto_update"] = value
+			}
+		}
 	}
 	marketplaces[marketplace.Name] = entry
 	return writeMarketplaceConfig(configPath, values)
@@ -433,6 +467,56 @@ func configuredPluginsFromConfig(values map[string]any, cache *manifestCache) []
 		out = append(out, detail)
 	}
 	return out
+}
+
+func (s *PluginService) preferActiveConfiguredPluginRoots(details []PluginDetail) []PluginDetail {
+	if s == nil || len(details) == 0 {
+		return details
+	}
+	store, err := NewPluginStore(s.CodexHome())
+	if err != nil {
+		return details
+	}
+	out := make([]PluginDetail, 0, len(details))
+	for _, detail := range details {
+		pluginID, parseErr := ParsePluginId(detail.Summary.ID)
+		root, ok := store.ActivePluginRoot(pluginID)
+		if parseErr == nil && ok {
+			manifest := readPluginManifestForRoot(root, s.manifests)
+			if manifest == nil && marketplacePluginHasSkills(root) {
+				manifest = &pluginManifestFile{
+					Name:         detail.Summary.Name,
+					Version:      filepath.Base(root),
+					ManifestPath: filepath.Join(root, ".codex-plugin", "plugin.json"),
+					SkillsPath:   filepath.Join(root, "skills"),
+				}
+			}
+			if manifest != nil {
+				cached := marketplacePluginDetailFromManifest(
+					detail.Summary.Name,
+					detail.Summary.MarketplaceName,
+					detail.MarketplaceRoot,
+					firstNonEmptyStringPointer(detail.MarketplacePath),
+					root,
+					marketplaceManifestPlugin{Name: detail.Summary.Name},
+					manifest,
+				)
+				cached.Summary.ID = detail.Summary.ID
+				cached.Summary.Installed = detail.Summary.Installed
+				cached.Summary.Enabled = detail.Summary.Enabled
+				detail = cached
+			}
+		}
+		out = append(out, detail)
+	}
+	return out
+}
+
+func firstNonEmptyStringPointer(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return strings.TrimSpace(*value)
 }
 
 func pluginDetailConfigPath(detail *PluginDetail) string {

@@ -3,6 +3,7 @@ package plugin
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -218,30 +219,59 @@ func (s *PluginStore) IsInstalled(pluginID *PluginId) bool {
 	return ok
 }
 
+// LocalRemotePluginVersion reports the version of the materialized remote
+// package that matches its catalog identity (Rust
+// `PluginsManager::local_remote_plugin_version`, #61865).
+//
+// A cached package only counts when its install receipt names the same remote
+// plugin and the package still carries a plugin manifest. The version is the
+// installed directory name, which can differ from the catalog's advertised
+// version.
+func (s *PluginStore) LocalRemotePluginVersion(pluginKey string, remotePluginID string) (string, bool) {
+	pluginID, err := ParsePluginId(pluginKey)
+	if err != nil || pluginID == nil {
+		return "", false
+	}
+	remotePluginID = strings.TrimSpace(remotePluginID)
+	if remotePluginID == "" {
+		return "", false
+	}
+	root, ok := s.ActivePluginRoot(pluginID)
+	if !ok || root == "" {
+		return "", false
+	}
+	// A missing receipt is the migration case: ownership is unproven, so the
+	// catalog version stands in until the package is reinstalled.
+	persisted, err := s.RemotePluginID(pluginID)
+	if err != nil || persisted != remotePluginID {
+		return "", false
+	}
+	if manifestPath, err := findPluginManifestPath(root); err != nil || manifestPath == "" {
+		return "", false
+	}
+	version := filepath.Base(root)
+	if version == "" || version == "." || version == string(filepath.Separator) {
+		return "", false
+	}
+	return version, true
+}
+
 // RemotePluginID reads the remote plugin identifier from the installed plugin's metadata.
 func (s *PluginStore) RemotePluginID(pluginID *PluginId) (string, error) {
 	if !s.IsInstalled(pluginID) {
 		return "", pluginStoreInvalidError(fmt.Sprintf("plugin %q is not installed", pluginID.Key()))
 	}
 	path := s.remotePluginInstallMetadataPath(pluginID)
-	data, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return "", nil
-	}
+	remoteID, found, err := ReadRemotePluginIDFile(path)
 	if err != nil {
+		var invalid *RemotePluginMetadataInvalidError
+		if errors.As(err, &invalid) {
+			return "", pluginStoreInvalidError(err.Error())
+		}
 		return "", pluginStoreIOError("failed to read remote plugin install metadata", err)
 	}
-	var metadata remotePluginInstallMetadata
-	if err := json.Unmarshal(data, &metadata); err != nil {
-		return "", pluginStoreInvalidError(fmt.Sprintf("failed to parse remote plugin install metadata: %v", err))
-	}
-	if metadata.SchemaVersion != RemotePluginInstallMetadataSchemaVersion {
-		return "", pluginStoreInvalidError(fmt.Sprintf(
-			"unsupported remote plugin install metadata schema version: %d", metadata.SchemaVersion))
-	}
-	remoteID := strings.TrimSpace(metadata.RemotePluginID)
-	if remoteID == "" {
-		return "", pluginStoreInvalidError("invalid remote plugin install metadata: remote plugin id must not be blank")
+	if !found {
+		return "", nil
 	}
 	return remoteID, nil
 }
@@ -255,6 +285,9 @@ func (s *PluginStore) WriteRemotePluginID(pluginID *PluginId, remotePluginID str
 	remotePluginID = strings.TrimSpace(remotePluginID)
 	if remotePluginID == "" {
 		return pluginStoreInvalidError("invalid remote plugin install metadata: remote plugin id must not be blank")
+	}
+	if len(remotePluginID) > MaxRemotePluginIDBytes {
+		return pluginStoreInvalidError("remote plugin ID exceeds its byte limit")
 	}
 	path := s.remotePluginInstallMetadataPath(pluginID)
 	parent := filepath.Dir(path)

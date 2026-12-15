@@ -147,12 +147,17 @@ type ShellRequest struct {
 	ApprovalRequired                bool
 	ApprovalReason                  string
 	Justification                   string
-	PrefixRule                      []string
-	UnifiedExecEventSink            UnifiedExecEventSink
-	UnifiedExecThreadID             string
-	UnifiedExecTurnID               string
-	UnifiedExecRemoteURL            string
-	UnifiedExecNoiseProvider        execserver.NoiseRendezvousConnectProvider
+	// SandboxDenialRetry marks the escalated re-attempt of a command the sandbox
+	// denied (Rust #67933 ApprovalContext.retry_reason). The retry reviews the
+	// same command item but needs its own decision, so its approval is keyed
+	// separately from the first prompt and hook payloads report the escalation.
+	SandboxDenialRetry       bool
+	PrefixRule               []string
+	UnifiedExecEventSink     UnifiedExecEventSink
+	UnifiedExecThreadID      string
+	UnifiedExecTurnID        string
+	UnifiedExecRemoteURL     string
+	UnifiedExecNoiseProvider execserver.NoiseRendezvousConnectProvider
 	// UnifiedExecInitializeTimeout bounds the Noise handshake and initialize
 	// RPC for this environment (Rust #42623). Zero keeps the client default.
 	UnifiedExecInitializeTimeout time.Duration
@@ -341,21 +346,20 @@ type UnifiedExecEnvironmentCheck struct {
 	// (Rust `turn_environments().count()`); Go counts the implicit local
 	// environment when the turn selects none.
 	ReadyEnvironmentCount int
-	// StableEnvironmentTools is the default-off `stable_environment_tools`
-	// feature (Rust #50962). When it is on the tools keep advertising while an
-	// executor starts, an explicit selector only has to be a selected
-	// environment, and an unusable environment reports the shared waiting
-	// message instead of the tool's legacy message.
-	StableEnvironmentTools bool
 }
 
-// UnifiedUnavailableEnvironmentMessage is the message Rust #50741 gives a tool
-// whose environment is not usable yet when `stable_environment_tools` is on.
-const UnifiedUnavailableEnvironmentMessage = "No usable execution environment is available. Wait for an environment to become available before using this tool."
+// EnvironmentIDLegacyDescription is Rust #65434's
+// LEGACY_ENVIRONMENT_ID_DESCRIPTION, used for the turns where
+// per_environment_context is off.
+const EnvironmentIDLegacyDescription = "Environment id from <environment_context>. Omit to use the primary environment."
 
-// UnifiedExecUnavailableMessage is the tool-specific message Rust restores for
-// `exec_command`/`write_stdin` when `stable_environment_tools` is off
-// (Rust #50962 `legacy_unavailable_message`).
+// EnvironmentIDDescription is Rust #65434's ENVIRONMENT_ID_DESCRIPTION for the
+// per_environment_context world state, where every attached environment is
+// addressable and so a selector is required as soon as a second one is attached.
+const EnvironmentIDDescription = "ID from <environment_context>. Required when more than one environment is attached."
+
+// UnifiedExecUnavailableMessage is the tool-specific message the shell family
+// reports when unified exec is not available in the session at all.
 const UnifiedExecUnavailableMessage = "unified exec is unavailable in this session"
 
 type ShellSandboxProfile struct {
@@ -696,7 +700,12 @@ func ResolveCommandWithOptions(args *ExecCommandArgs, sessionShell *Shell, opts 
 	if strings.TrimSpace(args.Shell) != "" {
 		// A model-provided shell path only selects the shell type; the local
 		// executable is resolved through normal discovery (Rust #39607).
-		if shellType := DetectShellType(args.Shell); shellType != ShellUnknown {
+		shellType := DetectShellType(args.Shell)
+		if shellType != ShellUnknown && sessionShell != nil && sessionShell.Type == shellType {
+			// Rust #66442: an explicit request for the active shell type keeps
+			// the session's selected executable instead of re-resolving it.
+			shell = sessionShell
+		} else if shellType != ShellUnknown {
 			shell = ResolveShellByType(shellType)
 		} else {
 			shell = nil
@@ -869,6 +878,7 @@ func cloneManagedNetworkSandboxContext(value *network.ProxyManagedNetworkSandbox
 		return nil
 	}
 	return &network.ProxyManagedNetworkSandboxContext{
+		TransparentTCP:                 value.TransparentTCP,
 		LoopbackPorts:                  append([]uint16(nil), value.LoopbackPorts...),
 		AllowLocalBinding:              value.AllowLocalBinding,
 		AllowUnixSockets:               append([]string(nil), value.AllowUnixSockets...),

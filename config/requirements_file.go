@@ -5,12 +5,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
 
 	"codex_core/apps"
+	"codex_core/model"
+	"codex_core/network"
 	"codex_core/plugin"
 	"codex_core/sandbox"
 )
@@ -23,7 +26,20 @@ func LoadRequirementsFile(path string) (*ConfigRequirements, error) {
 		}
 		return nil, err
 	}
-	return ParseRequirementsTOMLWithBaseDir(data, filepath.Dir(path))
+	context, err := NewHostConfigPathContext(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+	requirements, err := ParseRequirementsTOMLWithPathContext(data, context)
+	if err != nil {
+		return nil, err
+	}
+	// Rust #62110 validates the helper while composing the system requirements
+	// layer, so a relative command never reaches the exporter setup.
+	if err := validateManagedOtelHeadersHelper(requirements, context); err != nil {
+		return nil, err
+	}
+	return requirements, nil
 }
 
 func ParseRequirementsTOML(data []byte) (*ConfigRequirements, error) {
@@ -47,6 +63,9 @@ func ParseRequirementsTOMLWithPathContext(data []byte, context *ConfigPathContex
 	if err != nil {
 		return nil, err
 	}
+	// Capture the raw network declarations before aliases are normalized or the
+	// nested table is lifted, so managed layers can compose them (Rust #62882).
+	networkLayerValues := managedNetworkRequirementLayerValues(values)
 	if permissions, ok := values["permissions"].(map[string]any); ok {
 		if err := resolveFilesystemDenyReadPathsWithContext(permissions, context); err != nil {
 			return nil, err
@@ -55,6 +74,9 @@ func ParseRequirementsTOMLWithPathContext(data []byte, context *ConfigPathContex
 	requirements, err := configRequirementsFromValidatedMap(values)
 	if err != nil {
 		return nil, err
+	}
+	if requirements != nil {
+		requirements.networkRequirementLayerValues = networkLayerValues
 	}
 	if err := resolveOtelRequirementPaths(requirements, context); err != nil {
 		return nil, err
@@ -93,10 +115,24 @@ func normalizeNetworkRequirementAliases(values map[string]any) error {
 }
 
 func configRequirementsFromValidatedMap(values map[string]any) (*ConfigRequirements, error) {
+	_, gatewayEnrollment := values["gateway"]
+	_, explicitGatewayAllowlist := values["allowed_model_providers"]
+	if !explicitGatewayAllowlist {
+		_, explicitGatewayAllowlist = values["allowedModelProviders"]
+	}
+	// Rust #63476: expand the local `[gateway]` enrollment shorthand before the
+	// individual requirement tables are parsed, so its config-server and
+	// provider settings go through the same validation as hand-written ones.
+	if err := expandGatewayRequirements(values); err != nil {
+		return nil, err
+	}
 	if err := normalizeNetworkRequirementAliases(values); err != nil {
 		return nil, err
 	}
 	if err := liftPermissionsNetworkRequirement(values); err != nil {
+		return nil, err
+	}
+	if err := rejectReservedPermissionsCredentialsRequirement(values); err != nil {
 		return nil, err
 	}
 	if raw, ok := values["network_proxy"]; ok {
@@ -115,13 +151,189 @@ func configRequirementsFromValidatedMap(values map[string]any) (*ConfigRequireme
 	if err := validatePermissionProfileRequirements(requirements); err != nil {
 		return nil, err
 	}
+	if requirements != nil && gatewayEnrollment {
+		requirements.gatewayEnrollment = true
+		requirements.gatewayExplicitAllowedProviders = explicitGatewayAllowlist
+		if requirements.ModelProvider == nil && len(requirements.AllowedModelProviders) == 1 && requirements.AllowedModelProviders[0] == "gateway" {
+			provider := "gateway"
+			requirements.ModelProvider = &provider
+			requirements.gatewayImplicitProviderPin = true
+		}
+	}
 	return requirements, nil
+}
+
+// gatewayProviderNameReserved reports whether a `[gateway]` provider name
+// would shadow built-in authentication or turn on Azure-only behavior
+// (Rust `uses_builtin_auth` / `is_azure_provider_name`).
+func gatewayProviderNameReserved(name string) bool {
+	switch name {
+	case model.OpenAIProviderName, model.AmazonBedrockProviderName, model.AmazonBedrockRuntimeProviderName, model.GCPProviderName:
+		return true
+	}
+	return strings.EqualFold(name, "azure")
+}
+
+// gatewayAuthProviderValues copies the shared gateway OAuth configuration into
+// the `model_providers.gateway.gateway_oauth` table. Rust uses one
+// ConfigServerOAuth for both destinations; Go's ConfigServerOAuth does not
+// model `credentials_store`, so that key is forwarded untouched and validated
+// by the provider parser instead.
+func gatewayAuthProviderValues(auth map[string]any) map[string]any {
+	values := map[string]any{}
+	for _, key := range []string{
+		"authorization_url", "authorizationUrl",
+		"token_url", "tokenUrl",
+		"device_authorization_url", "deviceAuthorizationUrl",
+		"client_id", "clientId",
+		"resource",
+		"scopes",
+		"redirect_port", "redirectPort",
+		"credentials_store", "credentialsStore",
+	} {
+		if value, ok := auth[key]; ok {
+			values[key] = value
+		}
+	}
+	return values
+}
+
+// expandGatewayRequirements turns a local `[gateway]` enrollment into the
+// config-server and model-provider requirements it stands for (Rust #63476).
+// The enrollment supplies one base URL for managed configuration at the gateway
+// root and a required Responses provider at `/v1` with model discovery at
+// `/v1/models`, both authenticated with the same OAuth settings.
+func expandGatewayRequirements(values map[string]any) error {
+	if values == nil {
+		return nil
+	}
+	raw, present := values["gateway"]
+	if !present {
+		return nil
+	}
+	delete(values, "gateway")
+	table, ok := raw.(map[string]any)
+	if !ok {
+		return errors.New("invalid type for gateway: expected table")
+	}
+	for name := range table {
+		switch name {
+		case "name", "base_url", "baseUrl", "auth":
+		default:
+			return fmt.Errorf("gateway: unknown field `%s`, expected `name`, `base_url` or `auth`", name)
+		}
+	}
+	baseURL, ok := stringAnyKey(table, "base_url", "baseUrl")
+	if !ok || strings.TrimSpace(baseURL) == "" {
+		return errors.New("gateway: missing field `base_url`")
+	}
+	auth, ok := mapAnyKey(table, "auth")
+	if !ok {
+		return errors.New("gateway: missing field `auth`")
+	}
+	serverValues := map[string]any{"base_url": baseURL, "oauth": auth}
+	server, err := ConfigServerFromMap(serverValues)
+	if err != nil {
+		return fmt.Errorf("gateway: %s", strings.ReplaceAll(err.Error(), "config_server", "gateway"))
+	}
+	root, err := server.ValidatedBaseURL()
+	if err != nil {
+		return fmt.Errorf("gateway: %s", strings.ReplaceAll(err.Error(), "config_server", "gateway"))
+	}
+	root = strings.TrimSuffix(root, "/")
+
+	name := "Gateway"
+	if configured, ok := stringAnyKey(table, "name"); ok && strings.TrimSpace(configured) != "" {
+		name = strings.TrimSpace(configured)
+	}
+	if gatewayProviderNameReserved(name) {
+		return errors.New("gateway: gateway.name must be a non-empty, non-reserved provider name")
+	}
+
+	// A single layer may not configure the same destination twice. The
+	// selection itself may name another approved route after #65810.
+	if _, present := values["config_server"]; present {
+		return errors.New("[gateway] supplies config_server; remove the separate requirement")
+	}
+	if providers, ok := mapAnyKey(values, "model_providers", "modelProviders"); ok {
+		if _, present := providers["gateway"]; present {
+			return errors.New("[gateway] supplies model_providers.gateway; remove the separate requirement")
+		}
+	}
+
+	values["config_server"] = map[string]any{"base_url": root, "oauth": auth}
+	allowed, present := stringListAnyKey(values, "allowed_model_providers", "allowedModelProviders")
+	allowed = prependUniqueString("gateway", allowed)
+	if !present {
+		allowed = []string{"gateway"}
+	}
+	values["allowed_model_providers"] = allowed
+	providers, _ := mapAnyKey(values, "model_providers", "modelProviders")
+	if providers == nil {
+		providers = map[string]any{}
+	}
+	providers["gateway"] = map[string]any{
+		"name":                 name,
+		"base_url":             root + "/v1",
+		"model_catalog_url":    root + "/v1/models",
+		"wire_api":             "responses",
+		"requires_openai_auth": false,
+		"gateway_oauth":        gatewayAuthProviderValues(auth),
+	}
+	values["model_providers"] = providers
+	return nil
+}
+
+func prependUniqueString(value string, values []string) []string {
+	out := []string{value}
+	for _, item := range values {
+		item = strings.TrimSpace(item)
+		if item == "" || item == value {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
 }
 
 // permissionsNetworkReservedProfileError mirrors Rust #58182: in
 // requirements.toml `permissions.network` is reserved for shared network
 // constraints and cannot name a permission profile.
 const permissionsNetworkReservedProfileError = "`permissions.network` in requirements.toml is reserved for shared network constraints; rename the managed profile (for example, to `network-access`) and update `default_permissions`, `allowed_permission_profiles`, and `extends`; check saved session profile references. Profiles named `network` in config.toml remain valid"
+
+// permissionsCredentialsReservedProfileError mirrors Rust #62358:
+// `permissions.credentials` in requirements.toml is reserved for shared
+// credential policy and must be omitted until it accepts settings.
+const permissionsCredentialsReservedProfileError = "`permissions.credentials` in requirements.toml is reserved for shared credential policy; rename the managed profile (for example, to `credential-access`) and update `default_permissions`, `allowed_permission_profiles`, and `extends`; check saved session profile references. Profiles named `credentials` in config.toml remain valid"
+
+// rejectReservedPermissionsCredentialsRequirement enforces Rust #62358's
+// reserved credentials table. An empty table, or a legacy managed profile that
+// carries profile fields, is a migration error; any other shape is rejected as
+// an unknown field because the shared table accepts no settings yet. Profiles
+// named `credentials` in config.toml stay valid.
+func rejectReservedPermissionsCredentialsRequirement(values map[string]any) error {
+	permissions, ok := values["permissions"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	raw, present := permissions["credentials"]
+	if !present {
+		return nil
+	}
+	table, ok := raw.(map[string]any)
+	if !ok {
+		return fmt.Errorf("invalid type for permissions.credentials: expected table")
+	}
+	if len(table) == 0 {
+		return fmt.Errorf("%s", permissionsCredentialsReservedProfileError)
+	}
+	for _, key := range []string{"description", "extends", "workspace_roots", "filesystem", "network"} {
+		if _, reserved := table[key]; reserved {
+			return fmt.Errorf("%s", permissionsCredentialsReservedProfileError)
+		}
+	}
+	return fmt.Errorf("permissions.credentials: unknown field `%s`, there are no fields", sortedStringKeys(table)[0])
+}
 
 // liftPermissionsNetworkRequirement moves a `permissions.network` constraint
 // table to the top-level managed network requirement (Rust #58182), rejecting
@@ -150,8 +362,20 @@ func liftPermissionsNetworkRequirement(values map[string]any) error {
 			return fmt.Errorf("%s", permissionsNetworkReservedProfileError)
 		}
 	}
-	if _, topLevel := values["network_proxy"]; topLevel {
-		return fmt.Errorf("`permissions.network` cannot be combined with top-level managed network requirements; specify managed network requirements through exactly one surface")
+	if topLevel, ok := values["network_proxy"].(map[string]any); ok {
+		// Rust #61391: a source may publish both spellings only when they
+		// describe the same policy. Older executors still read the legacy
+		// field, so both tables stay published.
+		if !networkRequirementsDescribeSamePolicy(topLevel, table) {
+			return fmt.Errorf("legacy and permissions.network requirements must describe the same network policy")
+		}
+		// Go publishes the legacy table as the managed network requirement and
+		// never treats `permissions.network` as a profile.
+		delete(permissions, "network")
+		if len(permissions) == 0 {
+			delete(values, "permissions")
+		}
+		return nil
 	}
 	values["network_proxy"] = table
 	delete(permissions, "network")
@@ -159,6 +383,95 @@ func liftPermissionsNetworkRequirement(values map[string]any) error {
 		delete(values, "permissions")
 	}
 	return nil
+}
+
+// networkRequirementsDescribeSamePolicy compares two managed network tables by
+// the selector identities the proxy uses, keeping allow and deny contributions
+// distinct (Rust #61391 NetworkRequirementsToml::describes_same_policy).
+func networkRequirementsDescribeSamePolicy(left, right map[string]any) bool {
+	if !equalManagedNetworkStringSets(managedNetworkDomainRules(left), managedNetworkDomainRules(right)) {
+		return false
+	}
+	if !equalManagedNetworkStringSets(managedNetworkReviewPatterns(left), managedNetworkReviewPatterns(right)) {
+		return false
+	}
+	leftRest := cloneMap(left)
+	rightRest := cloneMap(right)
+	delete(leftRest, "domains")
+	delete(rightRest, "domains")
+	delete(leftRest, "review_domains")
+	delete(rightRest, "review_domains")
+	return reflect.DeepEqual(leftRest, rightRest)
+}
+
+func managedNetworkDomainRules(values map[string]any) map[string]struct{} {
+	rules := map[string]struct{}{}
+	domains, _ := values["domains"].(map[string]any)
+	for pattern, raw := range domains {
+		permission := strings.ToLower(strings.TrimSpace(fmt.Sprint(raw)))
+		rules[permission+"\\x00"+managedNetworkDomainPatternIdentity(permission, pattern)] = struct{}{}
+	}
+	return rules
+}
+
+func managedNetworkReviewPatterns(values map[string]any) map[string]struct{} {
+	patterns := map[string]struct{}{}
+	for _, pattern := range managedNetworkStringList(values["review_domains"]) {
+		identity, err := network.CanonicalReviewProxyPattern(pattern)
+		if err != nil {
+			// Unsupported patterns retain their exact spelling, so they can never
+			// compare equal to a valid selector (Rust #61351).
+			identity = pattern
+		}
+		patterns[identity] = struct{}{}
+	}
+	return patterns
+}
+
+func managedNetworkStringList(raw any) []string {
+	switch value := raw.(type) {
+	case []string:
+		return value
+	case []any:
+		out := make([]string, 0, len(value))
+		for _, entry := range value {
+			out = append(out, fmt.Sprint(entry))
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func equalManagedNetworkStringSets(left, right map[string]struct{}) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for key := range left {
+		if _, ok := right[key]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// managedNetworkDomainPatternIdentity uses the proxy's permission-specific
+// comparison key (Rust #61351): grants keep IPv6 spelling and local wildcard
+// ports, while denials compare unscoped IPv6 literals by address. Unsupported
+// patterns retain their exact spelling and can never compare equal to a valid
+// selector.
+func managedNetworkDomainPatternIdentity(permission string, pattern string) string {
+	var identity string
+	var err error
+	if permission == strings.ToLower(string(NetworkDeny)) {
+		identity, err = network.CanonicalDenyProxyPattern(pattern)
+	} else {
+		identity, err = network.CanonicalAllowProxyPattern(pattern)
+	}
+	if err != nil {
+		return pattern
+	}
+	return identity
 }
 
 // validatePermissionProfileRequirements mirrors Rust's
@@ -495,6 +808,9 @@ func configRequirementsFromMapWithResolver(values map[string]any, remoteConfigs 
 	if value, ok := boolAnyKey(values, "allow_remote_control", "allowRemoteControl"); ok {
 		out.AllowRemoteControl = &value
 	}
+	if value, ok := boolAnyKey(values, "allow_local", "allowLocal"); ok {
+		out.AllowLocal = &value
+	}
 	if nested, ok := mapAnyKey(values, "computer_use", "computerUse"); ok {
 		out.ComputerUse = computerUseRequirementsFromMap(nested)
 	}
@@ -547,6 +863,9 @@ func configRequirementsFromMapWithResolver(values map[string]any, remoteConfigs 
 	if value, ok := stringAnyKey(values, "model_provider", "modelProvider"); ok && strings.TrimSpace(value) != "" {
 		provider := strings.TrimSpace(value)
 		out.ModelProvider = &provider
+	}
+	if providers, ok := stringListAnyKey(values, "allowed_model_providers", "allowedModelProviders"); ok {
+		out.AllowedModelProviders = append([]string{}, providers...)
 	}
 	if nested, ok := mapAnyKey(values, "model_providers", "modelProviders"); ok && len(nested) > 0 {
 		out.ModelProviders = cloneMap(nested)
@@ -971,6 +1290,9 @@ func networkRequirementsFromMap(values map[string]any) *NetworkRequirements {
 	if value, ok := uint16AnyKey(values, "socks_port", "socksPort"); ok {
 		out.SOCKSPort = &value
 	}
+	if value, ok := boolAnyKey(values, "transparent_tcp", "transparentTcp"); ok {
+		out.TransparentTCP = &value
+	}
 	if value, ok := boolAnyKey(values, "allow_upstream_proxy", "allowUpstreamProxy"); ok {
 		out.AllowUpstreamProxy = &value
 	}
@@ -1069,6 +1391,7 @@ func validateNetworkRequirementsTOML(values map[string]any) error {
 
 	for _, key := range []string{
 		"enabled",
+		"transparent_tcp",
 		"allow_upstream_proxy",
 		"dangerously_allow_non_loopback_proxy",
 		"dangerously_allow_all_unix_sockets",
@@ -1343,6 +1666,16 @@ func hookHandlersAnyKey(values map[string]any, keys ...string) ([]ConfiguredHook
 		if value, ok := stringAnyKey(handlerMap, "status_message", "statusMessage"); ok {
 			handler.StatusMessage = &value
 		}
+		if value, ok := uint64AnyKey(handlerMap, "additional_context_limit", "additionalContextLimit"); ok {
+			handler.AdditionalContextLimit = &value
+		}
+		if value, ok := stringAnyKey(handlerMap, "onFailure", "on_failure"); ok {
+			// Rust's HookFailurePolicy enum accepts only these two values.
+			switch value {
+			case "continue", "block":
+				handler.OnFailure = &value
+			}
+		}
 		out = append(out, handler)
 	}
 	return out, true
@@ -1368,6 +1701,7 @@ func configRequirementsEmpty(value *ConfigRequirements) bool {
 			value.AllowBrowserAndComputerUse == nil &&
 			value.AllowAppshots == nil &&
 			value.AllowRemoteControl == nil &&
+			value.AllowLocal == nil &&
 			value.ComputerUse == nil &&
 			value.BrowserUse == nil &&
 			value.InAppBrowser == nil &&
@@ -1385,6 +1719,7 @@ func configRequirementsEmpty(value *ConfigRequirements) bool {
 			value.ChatgptBaseURL == nil &&
 			value.ConfigServer == nil &&
 			value.ModelProvider == nil &&
+			value.AllowedModelProviders == nil &&
 			value.ModelProviders == nil &&
 			value.SQLiteHome == nil &&
 			value.UnsafeEnforceSQLiteJournalMode == nil &&

@@ -15,6 +15,9 @@ const (
 	MaxAgentPluginMCPNamespaceDescriptionBytes = 1000
 	// MaxMCPNamespaceDescriptionBytes mirrors Rust's general tool-spec bound.
 	MaxMCPNamespaceDescriptionBytes = 512 * 1024
+	// NodeReplNamespaceDescription mirrors the instructions Rust publishes for
+	// the process-owned node_repl namespace.
+	NodeReplNamespaceDescription = "Use `js` for `node_repl` execution with persistent, redeclarable top-level bindings, `js_reset` to clear bindings, and `js_add_node_module_dir` to add package directories."
 )
 
 // BoundedMCPNamespaceDescription bounds a non-agent-plugin namespace
@@ -140,6 +143,10 @@ func BuildRuntimeExposure(allTools []RuntimeToolInfo, connectors []RuntimeConnec
 }
 
 func RuntimeToolsFromStatuses(statuses []MCPServerStatus) []RuntimeToolInfo {
+	// Rust #62320 traces the per-server projection of raw client tools into
+	// model tools, policy, owner, and plugin attribution included.
+	span := startCatalogSpan("mcp.tools.prepare_for_model")
+	defer span.End()
 	out := make([]RuntimeToolInfo, 0)
 	for i := range statuses {
 		status := statuses[i]
@@ -161,10 +168,11 @@ func RuntimeToolsFromStatuses(statuses []MCPServerStatus) []RuntimeToolInfo {
 				continue
 			}
 			runtimeTool := RuntimeToolInfo{
-				ServerName:    runtimeServerName,
-				AgentPlugin:   status.PluginID != nil,
-				HostOwnedApps: status.hostOwnedApps,
-				Meta:          cloneJSONValue(toolInfo.Meta),
+				ServerName:           runtimeServerName,
+				NamespaceDescription: runtimeNamespaceDescription(serverName),
+				AgentPlugin:          status.PluginID != nil,
+				HostOwnedApps:        status.hostOwnedApps,
+				Meta:                 cloneJSONValue(toolInfo.Meta),
 				Tool: RuntimeTool{
 					Name:         toolName,
 					Title:        strings.TrimSpace(toolInfo.Title),
@@ -199,6 +207,13 @@ func RuntimeToolsFromStatuses(statuses []MCPServerStatus) []RuntimeToolInfo {
 	return NormalizeRuntimeToolsForModel(out)
 }
 
+func runtimeNamespaceDescription(serverName string) string {
+	if serverName == "node_repl" {
+		return NodeReplNamespaceDescription
+	}
+	return ""
+}
+
 const (
 	runtimeMCPToolNameMaxLength = 128
 	runtimeMCPHashLength        = 12
@@ -216,6 +231,8 @@ type runtimeToolNameCandidate struct {
 // identities and model-visible callable names. Raw names remain available for
 // tools/call while callable names are sanitized, prefixed, and deduplicated.
 func NormalizeRuntimeToolsForModel(tools []RuntimeToolInfo) []RuntimeToolInfo {
+	span := startCatalogSpan("mcp.binding.normalize_tools")
+	defer span.End()
 	candidates := make([]runtimeToolNameCandidate, 0, len(tools))
 	seenRawTools := map[string]bool{}
 	for i := range tools {

@@ -1,0 +1,16 @@
+{
+  "name": "ui-key-latency",
+  "started_at": "2026-10-29T15:59:12.8070995+08:00",
+  "ended_at": "2026-10-29T15:59:12.8070995+08:00",
+  "env": {
+    "samples": "400"
+  },
+  "checks": [
+    {
+      "name": "ui.key_to_frame_p99",
+      "passed": true,
+      "detail": "p99=8.569ms budget=50.0ms"
+    }
+  ],
+  "passed": true
+}

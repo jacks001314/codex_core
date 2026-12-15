@@ -1,4 +1,4 @@
-package safety
+﻿package safety
 
 import (
 	"bytes"

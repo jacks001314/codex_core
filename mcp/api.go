@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"os"
 	"reflect"
@@ -57,6 +58,11 @@ const (
 // mirrors Rust's McpServerStartupFailureReason (for example
 // "reauthenticationRequired") and is nil unless the server failed.
 type MCPStartupObserver func(name string, status MCPServerStartupState, failureReason *string, err error)
+
+// MCPStartupStatusListener observes registration-scoped startup transitions.
+// It carries the environment so identical server names in different
+// environments stay distinguishable (Rust #61257).
+type MCPStartupStatusListener func(name string, environmentID string, status MCPServerStartupState, failureReason *string, err error, durationMs *uint64)
 
 type MCPAuthStatus string
 
@@ -170,9 +176,17 @@ type MCPListServerStatusParams struct {
 	Limit    *uint32                `json:"limit,omitempty"`
 	Detail   *MCPServerStatusDetail `json:"detail,omitempty"`
 	ThreadID *string                `json:"threadId,omitempty"`
+	// EnvironmentID selects one registration scope when the same server name is
+	// registered under several environments (Rust #61257).
+	EnvironmentID *string `json:"environmentId,omitempty"`
 	// ServerName limits discovery to one server; combined with ThreadID the
 	// thread's existing MCP connection is reused (Rust #48783).
 	ServerName *string `json:"serverName,omitempty"`
+	// ConnectorID keeps only the tools whose `_meta.connector_id` or
+	// `_meta.connectorId` equals this value. Selected servers with no matching
+	// tools still appear on the page (Rust #64527). A nil value returns every
+	// tool, and the filter repeats on each page when paginating.
+	ConnectorID *string `json:"connectorId,omitempty"`
 
 	// Turn-scoped catalog capture can stop waiting for optional startup after a
 	// shared grace period. Management RPCs leave NonBlockingOptional false.
@@ -261,6 +275,13 @@ func (t MCPToolInfo) MarshalJSON() ([]byte, error) {
 
 type MCPServerStatus struct {
 	Name string `json:"name,omitempty"`
+	// key is the registration scope this status is stored under. It is
+	// internal-only: the wire status identifies a registration by name plus an
+	// optional environment id (Rust #61257).
+	key string
+	// EnvironmentID names the registration scope that contributed this server
+	// (Rust #61257). Nil means a thread-wide registration or an older status.
+	EnvironmentID *string `json:"environmentId,omitempty"`
 	// source records the catalog registration source used to decide whether a
 	// plugin-contributed server is a selected-plugin server. It is intentionally
 	// internal: the wire status uses PluginID for plugin attribution instead.
@@ -288,8 +309,12 @@ type MCPServerStatus struct {
 	// HTTPOrigin is the effective configured endpoint's HTTP(S) origin without
 	// credentials, path, query, or fragment; nil for stdio and non-HTTP URLs
 	// (Rust #47159).
-	HTTPOrigin *string        `json:"httpOrigin,omitempty"`
-	ServerInfo *MCPServerInfo `json:"serverInfo,omitempty"`
+	HTTPOrigin *string `json:"httpOrigin,omitempty"`
+	// HTTPURL is the full configured HTTP endpoint, including path and query.
+	// It is nil for stdio/non-HTTP transports and optional for compatibility
+	// with older app-server versions (Rust #65748).
+	HTTPURL    *RedactedString `json:"httpUrl,omitempty"`
+	ServerInfo *MCPServerInfo  `json:"serverInfo,omitempty"`
 	// ServerCapabilities carries the initialized server's advertised
 	// capabilities object, or null when unavailable (Rust #44826).
 	ServerCapabilities json.RawMessage `json:"serverCapabilities,omitempty"`
@@ -306,6 +331,26 @@ type MCPServerStatus struct {
 	State             MCPServerStartupState `json:"state"`
 	Error             *string               `json:"error,omitempty"`
 	FailureReason     *string               `json:"failureReason,omitempty"`
+}
+
+// Format mirrors Rust's RedactedString debug behavior. Legacy Go status rows
+// also mirror an HTTP endpoint into Server.Command, so redact that compatibility
+// field together with HTTPURL while leaving JSON serialization unchanged.
+func (s MCPServerStatus) Format(state fmt.State, _ rune) {
+	debug := s
+	if s.HTTPURL != nil {
+		endpoint := string(*s.HTTPURL)
+		if debug.Server.Command == endpoint {
+			debug.Server.Command = "<redacted>"
+		}
+		if debug.ServerInfo != nil && debug.ServerInfo.Command == endpoint {
+			info := *debug.ServerInfo
+			info.Command = "<redacted>"
+			debug.ServerInfo = &info
+		}
+	}
+	type debugStatus MCPServerStatus
+	_, _ = fmt.Fprintf(state, "%+v", debugStatus(debug))
 }
 
 func (s *MCPServerStatus) MarshalJSON() ([]byte, error) {
@@ -331,6 +376,7 @@ func (s *MCPServerStatus) MarshalJSON() ([]byte, error) {
 		RuntimeStatus      *MCPConnectionStatus              `json:"runtimeStatus"`
 		PluginID           *string                           `json:"pluginId"`
 		HTTPOrigin         *string                           `json:"httpOrigin"`
+		HTTPURL            *RedactedString                   `json:"httpUrl"`
 		ServerInfo         *MCPServerInfo                    `json:"serverInfo"`
 		ServerCapabilities json.RawMessage                   `json:"serverCapabilities"`
 		ToolListMeta       json.RawMessage                   `json:"toolListMeta"`
@@ -347,6 +393,7 @@ func (s *MCPServerStatus) MarshalJSON() ([]byte, error) {
 		RuntimeStatus:      cloneMCPConnectionStatus(s.RuntimeStatus),
 		PluginID:           cloneStringPtr(s.PluginID),
 		HTTPOrigin:         cloneStringPtr(s.HTTPOrigin),
+		HTTPURL:            cloneRedactedStringPtr(s.HTTPURL),
 		ServerInfo:         serverInfo,
 		ServerCapabilities: cloneMCPRawMessage(s.ServerCapabilities),
 		ToolListMeta:       cloneMCPRawMessage(s.ToolListMeta),
@@ -398,6 +445,39 @@ func mcpServerHTTPOrigin(config *ServerConfig) *string {
 	return &origin
 }
 
+// RedactedString serializes as its underlying string while hiding the value
+// from debug formatting.
+type RedactedString string
+
+func (r RedactedString) String() string { return "<redacted>" }
+
+func (r RedactedString) Format(state fmt.State, _ rune) {
+	_, _ = state.Write([]byte("<redacted>"))
+}
+
+// mcpServerHTTPURL returns the configured HTTP endpoint with its path and
+// query intact. The stored spelling is preserved; validation only determines
+// whether this is an HTTP transport rather than stdio or another URL scheme.
+func mcpServerHTTPURL(config *ServerConfig) *RedactedString {
+	if config == nil {
+		return nil
+	}
+	raw := strings.TrimSpace(config.URL)
+	if raw == "" {
+		return nil
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Hostname() == "" {
+		return nil
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil
+	}
+	redacted := RedactedString(raw)
+	return &redacted
+}
+
 func (r *MCPListServerStatusResponse) MarshalJSON() ([]byte, error) {
 	data := append([]MCPServerStatus(nil), r.Data...)
 	if data == nil {
@@ -416,6 +496,7 @@ type MCPServerOauthLoginParams struct {
 	Name               string                            `json:"name,omitempty"`
 	ServerName         string                            `json:"serverName,omitempty"`
 	ThreadID           *string                           `json:"threadId,omitempty"`
+	EnvironmentID      *string                           `json:"environmentId,omitempty"`
 	ClientRegistration *MCPServerOauthClientRegistration `json:"clientRegistration,omitempty"`
 	Scopes             []string                          `json:"scopes,omitempty"`
 	TimeoutSecs        *uint64                           `json:"timeoutSecs,omitempty"`
@@ -424,6 +505,7 @@ type MCPServerOauthLoginParams struct {
 func (p MCPServerOauthLoginParams) MarshalJSON() ([]byte, error) {
 	type payload struct {
 		Name               string                            `json:"name"`
+		EnvironmentID      *string                           `json:"environmentId,omitempty"`
 		ThreadID           *string                           `json:"threadId,omitempty"`
 		ClientRegistration *MCPServerOauthClientRegistration `json:"clientRegistration,omitempty"`
 		Scopes             []string                          `json:"scopes,omitempty"`
@@ -431,6 +513,7 @@ func (p MCPServerOauthLoginParams) MarshalJSON() ([]byte, error) {
 	}
 	return json.Marshal(payload{
 		Name:               firstNonEmptyMCP(p.Name, p.ServerName),
+		EnvironmentID:      cloneStringPtr(p.EnvironmentID),
 		ThreadID:           cloneStringPtr(p.ThreadID),
 		ClientRegistration: p.ClientRegistration,
 		Scopes:             append([]string(nil), p.Scopes...),
@@ -507,10 +590,11 @@ type MCPServerOauthCancelResponse struct{}
 type MCPServerRefreshResponse struct{}
 
 type MCPResourceReadParams struct {
-	ThreadID   *string `json:"threadId,omitempty"`
-	Server     string  `json:"server,omitempty"`
-	ServerName string  `json:"serverName,omitempty"`
-	URI        string  `json:"uri"`
+	ThreadID      *string `json:"threadId,omitempty"`
+	Server        string  `json:"server,omitempty"`
+	ServerName    string  `json:"serverName,omitempty"`
+	EnvironmentID *string `json:"environmentId,omitempty"`
+	URI           string  `json:"uri"`
 	// Meta is caller-provided MCP request metadata forwarded on resources/read.
 	// Account and turn-routing keys are reserved for the host.
 	Meta map[string]any `json:"_meta,omitempty"`
@@ -657,17 +741,18 @@ func (c *MCPResourceContent) MarshalJSON() ([]byte, error) {
 type MCPToolCallParams struct {
 	// Context carries the caller's trace context through the MCP transport and
 	// any nested server-request responses (Rust #47212).
-	Context    context.Context `json:"-"`
-	ThreadID   string          `json:"threadId,omitempty"`
-	TurnID     string          `json:"turnId,omitempty"`
-	ItemID     string          `json:"itemId,omitempty"`
-	Server     string          `json:"server,omitempty"`
-	Tool       string          `json:"tool,omitempty"`
-	ServerName string          `json:"serverName,omitempty"`
-	ToolName   string          `json:"toolName,omitempty"`
-	Arguments  any             `json:"arguments,omitempty"`
-	Meta       any             `json:"_meta,omitempty"`
-	CallID     string          `json:"-"`
+	Context       context.Context `json:"-"`
+	ThreadID      string          `json:"threadId,omitempty"`
+	TurnID        string          `json:"turnId,omitempty"`
+	ItemID        string          `json:"itemId,omitempty"`
+	Server        string          `json:"server,omitempty"`
+	Tool          string          `json:"tool,omitempty"`
+	ServerName    string          `json:"serverName,omitempty"`
+	ToolName      string          `json:"toolName,omitempty"`
+	EnvironmentID *string         `json:"environmentId,omitempty"`
+	Arguments     any             `json:"arguments,omitempty"`
+	Meta          any             `json:"_meta,omitempty"`
+	CallID        string          `json:"-"`
 
 	// SessionID, WindowID and OriginItemID feed the request `_meta` only (Rust
 	// with_mcp_tool_call_ids_meta, #40866/#45409); the tools/call wire params
@@ -699,6 +784,10 @@ type MCPToolCallParams struct {
 	// the server advertised `codex/sandbox-state` or its deprecated `-meta`
 	// alias (#53709).
 	SupportsSandboxStateMeta bool `json:"-"`
+	// Direct marks a host-side `mcpServer/tool/call` request. Direct callers
+	// cannot supply sandbox, launcher, or entitlement authority; the runtime
+	// resolves those values itself (Rust #61444).
+	Direct bool `json:"-"`
 }
 
 func (p MCPToolCallParams) MarshalJSON() ([]byte, error) {
@@ -799,14 +888,36 @@ type MCPService struct {
 	mu      sync.Mutex
 	servers map[string]MCPServerStatus
 	configs map[string]ServerConfig
+	// serverOrder preserves registration attribution order so a name-only
+	// lookup selects the first registration of that name, which is Rust
+	// #61257's legacy routing when no environment selector is supplied.
+	serverOrder []string
+	// startupRequested records registrations whose startup was asked for at
+	// least once, even if the connection has since closed. Bundled REPL cleanup
+	// may skip only a server whose startup was never requested (Rust #61437).
+	startupRequested map[string]bool
+	// serverNames maps a registration key to its published server name. A
+	// same-named registration in another environment is stored under a scope
+	// key, and this map keeps its display name.
+	serverNames map[string]string
 	// disabledConfigs retains disabled registrations so login and diagnostics can
 	// report why they are unavailable (Rust #56266).
 	disabledConfigs map[string]ServerConfig
 	dynamicConfig   map[string]bool
 	required        map[string]bool
 	starting        map[string]int
-	httpClients     map[string]*cachedMCPHTTPClient
-	stdioClients    map[string]*cachedMCPStdioClient
+	// startupStartedAt records when a startup attempt began so the ready or
+	// failed transition can report its elapsed time (Rust #63613
+	// McpServerStatusUpdatedNotification durationMs).
+	startupStartedAt map[string]time.Time
+	// transientStartupFailures records servers whose last startup was rejected
+	// with an explicit transient HTTP status (Rust #67948
+	// StartupOutcomeError::Failed { retryable_since }). While an entry is
+	// pending the server must fetch its own catalog instead of answering from
+	// the process-scoped cache, because the retry may use different credentials.
+	transientStartupFailures map[string]time.Time
+	httpClients              map[string]*cachedMCPHTTPClient
+	stdioClients             map[string]*cachedMCPStdioClient
 	// discoverLocalStdio mirrors Rust McpConfig::discover_local_stdio: it gates
 	// both local stdio protocol discovery (#57210) and connection sharing
 	// (#57211).
@@ -815,6 +926,14 @@ type MCPService struct {
 	// start without launching the server (Rust ToolCatalogCache). It is an
 	// interface so a later batch can persist entries to disk.
 	toolCatalogCache ToolCatalogCacheStore
+	// appsCatalogPersistence owns optional host storage for connection-scoped
+	// Codex Apps catalogs. Its private cache and pending loads prevent one
+	// connection's discovery inputs from leaking into another (#65798).
+	appsCatalogPersistence    AppsCatalogPersistence
+	appsCatalogMu             sync.Mutex
+	appsCatalogLoads          map[ToolCatalogIdentity]*appsCatalogLoadState
+	appsCatalogFetchRevisions map[ToolCatalogIdentity]map[uint64]AppsDiscoveryRevision
+	appsCatalogCancel         context.CancelFunc
 	// toolCatalogClock supplies read/publish timestamps; nil means time.Now.
 	toolCatalogClock func() time.Time
 	// lazyStdioStartup mirrors Rust's `mcp_lazy_stdio_startup` feature (#60039):
@@ -830,13 +949,17 @@ type MCPService struct {
 	// staging MCP server is trusted for policy metadata.
 	chatGPTBaseURL string
 	oauthLogins    map[string]*OAuthLoginServer
-	oauth          *OAuthStore
-	resourceCache  *MCPResourceCache
-	elicitation    MCPElicitationHandler
-	progress       MCPProgressHandler
-	roots          MCPRootsProvider
-	oauthComplete  MCPOAuthLoginCompletionHandler
-	invocations    *MCPInvocationRegistry
+	// startupListeners observe startup transitions for the thread or process
+	// that owns this service (Rust #61257 startup notifications).
+	startupListeners      map[uint64]MCPStartupStatusListener
+	nextStartupListenerID uint64
+	oauth                 *OAuthStore
+	resourceCache         *MCPResourceCache
+	elicitation           MCPElicitationHandler
+	progress              MCPProgressHandler
+	roots                 MCPRootsProvider
+	oauthComplete         MCPOAuthLoginCompletionHandler
+	invocations           *MCPInvocationRegistry
 	// oauthCompleteListeners let multiple in-process consumers observe the same
 	// login completion while the app-server handler remains installed.
 	oauthCompleteListeners map[uint64]MCPOAuthLoginCompletionHandlerFunc
@@ -935,7 +1058,7 @@ type cachedMCPStdioClient struct {
 }
 
 func NewMCPService(runtime *RuntimeConfig) *MCPService {
-	service := &MCPService{servers: map[string]MCPServerStatus{}, configs: map[string]ServerConfig{}, disabledConfigs: map[string]ServerConfig{}, dynamicConfig: map[string]bool{}, required: map[string]bool{}, starting: map[string]int{}, httpClients: map[string]*cachedMCPHTTPClient{}, stdioClients: map[string]*cachedMCPStdioClient{}, oauthLogins: map[string]*OAuthLoginServer{}, resourceCache: NewMCPResourceCache(nil), generation: 1, appsMCPProductSKU: DefaultCodexAppsMCPProductSKU, invocations: NewMCPInvocationRegistry(), sharedDefinitions: newSharedMCPDefinitions()}
+	service := &MCPService{servers: map[string]MCPServerStatus{}, configs: map[string]ServerConfig{}, serverNames: map[string]string{}, disabledConfigs: map[string]ServerConfig{}, dynamicConfig: map[string]bool{}, required: map[string]bool{}, starting: map[string]int{}, startupRequested: map[string]bool{}, httpClients: map[string]*cachedMCPHTTPClient{}, stdioClients: map[string]*cachedMCPStdioClient{}, oauthLogins: map[string]*OAuthLoginServer{}, resourceCache: NewMCPResourceCache(nil), generation: 1, appsMCPProductSKU: DefaultCodexAppsMCPProductSKU, invocations: NewMCPInvocationRegistry(), sharedDefinitions: newSharedMCPDefinitions(), appsCatalogLoads: map[ToolCatalogIdentity]*appsCatalogLoadState{}, appsCatalogFetchRevisions: map[ToolCatalogIdentity]map[uint64]AppsDiscoveryRevision{}}
 	if runtime != nil {
 		// Rust reads `config.apps_mcp_product_sku.as_deref().unwrap_or(..)`; Go's
 		// runtime config cannot distinguish an absent SKU from an empty one, so
@@ -962,22 +1085,35 @@ func NewMCPService(runtime *RuntimeConfig) *MCPService {
 		service.refreshToolListOnNotifications = runtime.RefreshToolListOnNotifications
 		service.discoverLocalStdio = runtime.DiscoverLocalStdio
 		service.lazyStdioStartup = runtime.LazyStdioStartup
-		service.toolCatalogCache = defaultToolCatalogCacheStore
+		service.appsCatalogPersistence = runtime.AppsCatalogPersistence
+		if service.appsCatalogPersistence != nil {
+			// Host-backed catalogs are connection-scoped; only the persistence
+			// backend may share them across threads.
+			service.toolCatalogCache = newProcessToolCatalogCache()
+		} else {
+			service.toolCatalogCache = defaultToolCatalogCacheStore
+		}
 		service.networkPolicyMetadata = runtime.NetworkPolicyMetadata
 		service.chatGPTBaseURL = strings.TrimSpace(runtime.ChatGPTBaseURL)
 		if strings.TrimSpace(runtime.CodexHome) != "" {
 			service.oauth = NewOAuthStoreWithMode(runtime.CodexHome, runtime.OAuthCredentialsStoreMode)
 		}
-		for name, registration := range runtime.Servers {
-			name = strings.TrimSpace(name)
+		service.serverOrder = sortedRegistrationKeys(runtime.Servers)
+		for _, key := range service.serverOrder {
+			registration := runtime.Servers[key]
+			name := strings.TrimSpace(registration.Name)
 			if name == "" {
-				name = strings.TrimSpace(registration.Name)
+				name, _ = SplitServerRegistrationKey(key)
 			}
 			if name == "" {
 				continue
 			}
+			service.serverNames[key] = name
 			info := MCPServerInfo{Name: name, Command: firstNonEmptyMCP(registration.Config.Command, registration.Config.URL), Args: append([]string(nil), registration.Config.Args...)}
 			config := cloneServerConfig(&registration.Config)
+			// Rust #65119: a host without a local runtime may not run a
+			// locally configured HTTP headers helper.
+			config.LocalRuntimeUnavailable = runtime.LocalRuntimeAvailable != nil && !*runtime.LocalRuntimeAvailable
 			config.ProtocolMode = effectiveMCPProtocolMode(runtime, name, registration)
 			// Rust #57210: with mcp_connection_sharing enabled, an eligible local
 			// stdio server probes its protocol before falling back to the legacy
@@ -999,23 +1135,28 @@ func NewMCPService(runtime *RuntimeConfig) *MCPService {
 			if strings.TrimSpace(config.CodexHome) == "" {
 				config.CodexHome = runtime.CodexHome
 			}
+			// Rust #64828: a launcher-hosted plugin server keeps its stdio
+			// declaration for policy but connects over the advertised socket.
+			if socket := launcherParentBindings().forRegistration(&registration, name, &config); socket != nil {
+				config.parentMCPSocket = socket
+			}
 			if registration.Config.Required {
-				service.required[name] = true
+				service.required[key] = true
 			}
 			if !registration.Config.Enabled {
-				service.disabledConfigs[name] = config
+				service.disabledConfigs[key] = config
 				continue
 			}
 			if !mcpRegistrationEnvironmentAvailable(name, registration, runtime) {
 				continue
 			}
-			service.configs[name] = config
+			service.configs[key] = config
 			authStatus := service.authStatusForConfig(name, &config)
 			var pluginID *string
 			if strings.TrimSpace(registration.PluginID) != "" {
 				pluginID = cloneStringPtr(&registration.PluginID)
 			}
-			service.servers[name] = MCPServerStatus{
+			service.servers[key] = MCPServerStatus{
 				Name:           name,
 				PluginID:       pluginID,
 				pluginHostRoot: strings.TrimSpace(registration.PluginHostRoot),
@@ -1042,8 +1183,58 @@ func NewMCPService(runtime *RuntimeConfig) *MCPService {
 				service.serverPermissionSources[strings.TrimSpace(name)] = cloneMCPServerPermissionSource(source)
 			}
 		}
+		service.startAppsCatalogPrefetches()
 	}
 	return service
+}
+
+// MCPDisabledByRequestAuthTransport marks a provider-backed server that a
+// runtime refresh could not keep: its transport changed, and in-process
+// credentials must not be retargeted to a new endpoint (Rust #63532).
+const MCPDisabledByRequestAuthTransport = "request auth provider cannot follow a changed transport"
+
+// mcpRuntimeCarryingRequestAuth applies Rust #63532's materialized-registration
+// rule at the runtime-config boundary. A server whose previous configuration
+// carried an in-process request auth provider keeps it while the transport is
+// unchanged and is disabled when the transport changed, unless the new
+// registration supplies its own provider.
+func mcpRuntimeCarryingRequestAuth(previous map[string]ServerConfig, runtime *RuntimeConfig) *RuntimeConfig {
+	if runtime == nil || len(previous) == 0 || len(runtime.Servers) == 0 {
+		return runtime
+	}
+	servers := make(map[string]ServerRegistration, len(runtime.Servers))
+	changed := false
+	for key, registration := range runtime.Servers {
+		prev, ok := previous[key]
+		if !ok || (prev.RequestAuthProvider == nil && prev.RequestHook == nil) ||
+			registration.Config.RequestAuthProvider != nil || registration.Config.RequestHook != nil {
+			servers[key] = registration
+			continue
+		}
+		config := registration.Config
+		if mcpServerTransportEqual(prev, config) {
+			config.RequestAuthProvider = prev.RequestAuthProvider
+			config.RequestHook = prev.RequestHook
+			if config.RequestAuthSession == nil {
+				config.RequestAuthSession = prev.RequestAuthSession
+			}
+		} else {
+			config.Enabled = false
+			config.DisabledReason = MCPDisabledByRequestAuthTransport
+			config.RequestAuthProvider = nil
+			config.RequestHook = nil
+			config.RequestAuthSession = nil
+		}
+		registration.Config = config
+		servers[key] = registration
+		changed = true
+	}
+	if !changed {
+		return runtime
+	}
+	clone := *runtime
+	clone.Servers = servers
+	return &clone
 }
 
 // mcpServerEnvironmentAvailable mirrors Rust #39335: attachment-scoped MCP
@@ -1080,8 +1271,9 @@ func (s *MCPService) ApplyRuntimeConfig(runtime *RuntimeConfig) {
 	if s == nil {
 		return
 	}
-	refreshed := NewMCPService(runtime)
 	s.mu.Lock()
+	runtime = mcpRuntimeCarryingRequestAuth(s.configs, runtime)
+	refreshed := NewMCPService(runtime)
 	nextHTTPClients := map[string]*cachedMCPHTTPClient{}
 	nextStdioClients := map[string]*cachedMCPStdioClient{}
 	var oldHTTPClients []*httpClient
@@ -1115,12 +1307,22 @@ func (s *MCPService) ApplyRuntimeConfig(runtime *RuntimeConfig) {
 		}
 	}
 	oldOAuthLogins := s.oauthLoginsForCancelLocked()
+	oldAppsCatalogCancel := s.appsCatalogCancel
 	s.servers = refreshed.servers
 	s.configs = refreshed.configs
+	s.serverOrder = refreshed.serverOrder
+	s.serverNames = refreshed.serverNames
 	s.disabledConfigs = refreshed.disabledConfigs
 	s.dynamicConfig = refreshed.dynamicConfig
 	s.required = refreshed.required
 	s.starting = refreshed.starting
+	nextStartupRequested := map[string]bool{}
+	for key := range s.configs {
+		if s.startupRequested[key] || nextHTTPClients[key] != nil || nextStdioClients[key] != nil {
+			nextStartupRequested[key] = true
+		}
+	}
+	s.startupRequested = nextStartupRequested
 	s.httpClients = nextHTTPClients
 	s.stdioClients = nextStdioClients
 	s.oauthLogins = map[string]*OAuthLoginServer{}
@@ -1136,15 +1338,163 @@ func (s *MCPService) ApplyRuntimeConfig(runtime *RuntimeConfig) {
 	s.networkPolicyMetadata = refreshed.networkPolicyMetadata
 	s.chatGPTBaseURL = refreshed.chatGPTBaseURL
 	s.refreshToolListOnNotifications = refreshed.refreshToolListOnNotifications
+	s.toolCatalogCache = refreshed.toolCatalogCache
+	s.appsCatalogPersistence = refreshed.appsCatalogPersistence
+	s.appsCatalogLoads = refreshed.appsCatalogLoads
+	s.appsCatalogFetchRevisions = refreshed.appsCatalogFetchRevisions
+	s.appsCatalogCancel = refreshed.appsCatalogCancel
 	s.generation++
 	if s.resourceCache == nil {
 		s.resourceCache = NewMCPResourceCache(nil)
 	}
 	s.mu.Unlock()
+	if oldAppsCatalogCancel != nil {
+		oldAppsCatalogCancel()
+	}
 	closeHTTPClients(oldHTTPClients)
 	retireCachedStdioClients(oldStdioClients)
 	cancelOAuthLogins(oldOAuthLogins)
 	s.clearResourceCache()
+}
+
+// publishedServerNameLocked reports the server name a registration key
+// publishes. A scope key keeps the display name of the registration it stores
+// (Rust #61257).
+func (s *MCPService) publishedServerNameLocked(key string) string {
+	if name := strings.TrimSpace(s.serverNames[key]); name != "" {
+		return name
+	}
+	name, _ := SplitServerRegistrationKey(key)
+	return name
+}
+
+// serverKeyLocked resolves a name-only server reference to its first
+// registration, preserving the legacy lookup when no environment selector is
+// supplied (Rust #61257).
+func (s *MCPService) serverKeyLocked(name string) (string, bool) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", false
+	}
+	if _, ok := s.configs[name]; ok {
+		return name, true
+	}
+	if _, ok := s.disabledConfigs[name]; ok {
+		return name, true
+	}
+	if _, ok := s.servers[name]; ok {
+		return name, true
+	}
+	return s.firstServerKeyForNameLocked(name)
+}
+
+func (s *MCPService) firstServerKeyForNameLocked(name string) (string, bool) {
+	for _, key := range s.serverOrder {
+		if s.publishedServerNameLocked(key) != name {
+			continue
+		}
+		if _, ok := s.configs[key]; ok {
+			return key, true
+		}
+		if _, ok := s.disabledConfigs[key]; ok {
+			return key, true
+		}
+		if _, ok := s.servers[key]; ok {
+			return key, true
+		}
+	}
+	return "", false
+}
+
+// registerServerKeyLocked records one registration key in attribution order so
+// later name-only lookups keep selecting the first registration of a name.
+// The caller must hold s.mu.
+func (s *MCPService) registerServerKeyLocked(key, name string) {
+	if s.serverNames == nil {
+		s.serverNames = map[string]string{}
+	}
+	s.serverNames[key] = strings.TrimSpace(name)
+	for _, existing := range s.serverOrder {
+		if existing == key {
+			return
+		}
+	}
+	s.serverOrder = append(s.serverOrder, key)
+}
+
+func mcpEnvironmentIDFromSelector(selector *string) string {
+	if selector == nil || strings.TrimSpace(*selector) == "" {
+		return DefaultMCPServerEnvironmentID
+	}
+	return strings.TrimSpace(*selector)
+}
+
+// claimRegistrationKeyLocked returns the key one (name, environment) scope is
+// stored under, claiming the bare server name while it is still free so a
+// lone registration keeps its legacy identity (Rust #61257). The caller must
+// hold s.mu.
+func (s *MCPService) claimRegistrationKeyLocked(name, environmentID string) string {
+	name = strings.TrimSpace(name)
+	environmentID = strings.TrimSpace(environmentID)
+	if environmentID == "" {
+		environmentID = DefaultMCPServerEnvironmentID
+	}
+	for _, key := range s.serverOrder {
+		if s.publishedServerNameLocked(key) != name {
+			continue
+		}
+		config, ok := s.configs[key]
+		if !ok {
+			if config, ok = s.disabledConfigs[key]; !ok {
+				if status, statusOK := s.servers[key]; statusOK {
+					if mcpEnvironmentIDFromSelector(status.EnvironmentID) == environmentID {
+						return key
+					}
+				}
+				continue
+			}
+		}
+		if config.EffectiveEnvironmentID() == environmentID {
+			return key
+		}
+	}
+	if _, taken := s.serverNames[name]; !taken {
+		return name
+	}
+	scoped := ServerRegistrationKey(name, environmentID)
+	if scoped == name {
+		scoped = name + serverScopeKeySeparator + DefaultMCPServerEnvironmentID
+	}
+	return scoped
+}
+
+// serverKeyForEnvironmentLocked resolves a server reference with an optional
+// environment selector: an absent selector keeps the first registration, while
+// an explicit one has to name a registered scope (Rust #61257).
+func (s *MCPService) serverKeyForEnvironmentLocked(name string, environmentID *string) (string, bool) {
+	if environmentID == nil {
+		return s.serverKeyLocked(name)
+	}
+	requested := strings.TrimSpace(*environmentID)
+	if requested == "" {
+		return s.serverKeyLocked(name)
+	}
+	name = strings.TrimSpace(name)
+	for _, key := range s.serverOrder {
+		if s.publishedServerNameLocked(key) != name {
+			continue
+		}
+		config, ok := s.configs[key]
+		if !ok {
+			if config, ok = s.disabledConfigs[key]; !ok {
+				continue
+			}
+		}
+		if config.EffectiveEnvironmentID() == requested {
+			return key, true
+		}
+	}
+	return "", false
 }
 
 func preserveMCPServerInventory(next map[string]MCPServerStatus, previous map[string]MCPServerStatus, name string) {
@@ -1185,6 +1535,9 @@ func (s *MCPService) Close() error {
 	if s == nil {
 		return nil
 	}
+	if s.appsCatalogCancel != nil {
+		s.appsCatalogCancel()
+	}
 	// Waiting outside s.mu keeps close ordered after in-flight Apps fetches
 	// without blocking their completion (Rust #60639).
 	s.WaitForAppsToolRefresh(context.Background())
@@ -1213,7 +1566,16 @@ func (s *MCPService) SetServer(status MCPServerStatus) {
 		return
 	}
 	status.Name = name
-	s.servers[name] = cloneMCPServerStatus(status)
+	key, ok := s.serverKeyForEnvironmentLocked(name, status.EnvironmentID)
+	if !ok {
+		key = s.claimRegistrationKeyLocked(name, mcpEnvironmentIDFromSelector(status.EnvironmentID))
+	}
+	if config, exists := s.configs[key]; exists {
+		status.Tools = FilterMCPTools(status.Tools, ToolFilterFromServerConfig(&config))
+		status.Tools = appendMissingEnabledMCPTools(status.Tools, config.EnabledTools)
+	}
+	s.registerServerKeyLocked(key, name)
+	s.servers[key] = cloneMCPServerStatus(status)
 	s.clearResourceCache()
 }
 
@@ -1234,15 +1596,20 @@ func (s *MCPService) SetServerConfig(name string, config *ServerConfig) {
 	if s.required == nil {
 		s.required = map[string]bool{}
 	}
-	oldHTTPClient := s.deleteHTTPClientLocked(name)
-	oldStdioClient := s.deleteStdioClientLocked(name)
-	oldOAuthLogin := s.deleteOAuthLoginLocked(name)
+	environmentID := DefaultMCPServerEnvironmentID
+	if config != nil {
+		environmentID = config.EffectiveEnvironmentID()
+	}
+	key := s.claimRegistrationKeyLocked(name, environmentID)
+	oldHTTPClient := s.deleteHTTPClientLocked(key)
+	oldStdioClient := s.deleteStdioClientLocked(key)
+	oldOAuthLogin := s.deleteOAuthLoginLocked(key)
 	if config == nil {
-		delete(s.configs, name)
-		delete(s.disabledConfigs, name)
-		delete(s.dynamicConfig, name)
-		delete(s.required, name)
-		delete(s.servers, name)
+		delete(s.configs, key)
+		delete(s.disabledConfigs, key)
+		delete(s.dynamicConfig, key)
+		delete(s.required, key)
+		delete(s.servers, key)
 		s.clearResourceCache()
 		s.mu.Unlock()
 		closeHTTPClients([]*httpClient{oldHTTPClient})
@@ -1251,18 +1618,19 @@ func (s *MCPService) SetServerConfig(name string, config *ServerConfig) {
 		return
 	}
 	if !config.Enabled {
-		delete(s.configs, name)
+		delete(s.configs, key)
 		if s.disabledConfigs == nil {
 			s.disabledConfigs = map[string]ServerConfig{}
 		}
-		s.disabledConfigs[name] = cloneServerConfig(config)
-		delete(s.dynamicConfig, name)
+		s.registerServerKeyLocked(key, name)
+		s.disabledConfigs[key] = cloneServerConfig(config)
+		delete(s.dynamicConfig, key)
 		if config.Required {
-			s.required[name] = true
+			s.required[key] = true
 		} else {
-			delete(s.required, name)
+			delete(s.required, key)
 		}
-		delete(s.servers, name)
+		delete(s.servers, key)
 		s.clearResourceCache()
 		s.mu.Unlock()
 		closeHTTPClients([]*httpClient{oldHTTPClient})
@@ -1270,7 +1638,7 @@ func (s *MCPService) SetServerConfig(name string, config *ServerConfig) {
 		cancelOAuthLogins([]*OAuthLoginServer{oldOAuthLogin})
 		return
 	}
-	delete(s.disabledConfigs, name)
+	delete(s.disabledConfigs, key)
 	cloned := cloneServerConfig(config)
 	if strings.TrimSpace(cloned.OAuthServerName) == "" {
 		cloned.OAuthServerName = name
@@ -1281,15 +1649,16 @@ func (s *MCPService) SetServerConfig(name string, config *ServerConfig) {
 	if s.servers == nil {
 		s.servers = map[string]MCPServerStatus{}
 	}
-	s.configs[name] = cloned
-	s.dynamicConfig[name] = true
+	s.registerServerKeyLocked(key, name)
+	s.configs[key] = cloned
+	s.dynamicConfig[key] = true
 	if cloned.Required {
-		s.required[name] = true
+		s.required[key] = true
 	} else {
-		delete(s.required, name)
+		delete(s.required, key)
 	}
 	info := MCPServerInfo{Name: name, Command: firstNonEmptyMCP(cloned.Command, cloned.URL), Args: append([]string(nil), cloned.Args...)}
-	s.servers[name] = MCPServerStatus{
+	s.servers[key] = MCPServerStatus{
 		Name:       name,
 		Server:     info,
 		ServerInfo: &info,
@@ -1313,10 +1682,11 @@ func (s *MCPService) ConfiguredToolOutputLimit(serverName, toolName string) *int
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	config, ok := s.configs[strings.TrimSpace(serverName)]
+	key, ok := s.serverKeyLocked(serverName)
 	if !ok {
 		return nil
 	}
+	config := s.configs[key]
 	toolConfig, ok := config.Tools[strings.TrimSpace(toolName)]
 	if !ok || toolConfig.OutputTokenLimit == nil || *toolConfig.OutputTokenLimit <= 0 {
 		return nil
@@ -1438,17 +1808,23 @@ func (s *MCPService) ConfiguredStatuses() []MCPServerStatus {
 	for name, config := range s.configs {
 		configs[name] = cloneServerConfig(&config)
 	}
-	for _, status := range s.servers {
+	for key, status := range s.servers {
 		cloned := cloneMCPServerStatus(status)
-		if config, ok := configs[cloned.effectiveName()]; ok {
+		cloned.key = key
+		if config, ok := configs[key]; ok {
+			cloned.EnvironmentID = mcpStatusEnvironmentID(&config)
 			cloned.AuthStatus = s.authStatusForConfig(cloned.effectiveName(), &config)
 			cloned.HTTPOrigin = mcpServerHTTPOrigin(&config)
+			cloned.HTTPURL = mcpServerHTTPURL(&config)
 		}
 		statuses = append(statuses, cloned)
 	}
 	s.mu.Unlock()
 	sort.SliceStable(statuses, func(i int, j int) bool {
-		return statuses[i].effectiveName() < statuses[j].effectiveName()
+		if statuses[i].effectiveName() != statuses[j].effectiveName() {
+			return statuses[i].effectiveName() < statuses[j].effectiveName()
+		}
+		return statuses[i].key < statuses[j].key
 	})
 	return statuses
 }
@@ -1469,6 +1845,31 @@ func (s *MCPService) ListStatusChecked(params *MCPListServerStatusParams) (*MCPL
 	return s.ListStatusCheckedWithObserver(params, nil)
 }
 
+// HasFailedStartupForRetry reports whether a completed server startup failed
+// for a reason the cloud catalog refresh may retry. Starting or cancelled
+// handshakes keep their existing recovery path, as do authentication failures
+// and the Apps registration that owns its reconnect (Rust #62876).
+func (s *MCPService) HasFailedStartupForRetry() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, status := range s.servers {
+		if status.State != MCPServerFailed || IsCodexAppsMCPServerName(status.effectiveName()) {
+			continue
+		}
+		if status.FailureReason != nil && *status.FailureReason == mcpFailureReasonReauthenticationRequired {
+			continue
+		}
+		if status.AuthStatus == MCPAuthNotLoggedIn {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // ValidateRequiredServers waits for the current required MCP servers to finish
 // their startup inventory and reports all failures together. This mirrors the
 // Rust session initialization gate: optional server failures remain
@@ -1479,9 +1880,9 @@ func (s *MCPService) ValidateRequiredServers(threadID string) error {
 	}
 	s.mu.Lock()
 	required := make([]string, 0, len(s.required))
-	for name, enabled := range s.required {
+	for key, enabled := range s.required {
 		if enabled {
-			required = append(required, name)
+			required = append(required, key)
 		}
 	}
 	s.mu.Unlock()
@@ -1505,14 +1906,15 @@ func (s *MCPService) ValidateRequiredServers(threadID string) error {
 	s.mu.Lock()
 	failures := make([]string, 0, len(required))
 	for _, name := range required {
+		display := s.publishedServerNameLocked(name)
 		config, configOK := s.configs[name]
 		if !configOK || !config.Enabled {
-			failures = append(failures, fmt.Sprintf("%s: required MCP server `%s` was not initialized", name, name))
+			failures = append(failures, fmt.Sprintf("%s: required MCP server `%s` was not initialized", display, display))
 			continue
 		}
 		status, statusOK := s.servers[name]
 		if !statusOK {
-			failures = append(failures, fmt.Sprintf("%s: required MCP server `%s` was not initialized", name, name))
+			failures = append(failures, fmt.Sprintf("%s: required MCP server `%s` was not initialized", display, display))
 			continue
 		}
 		switch status.State {
@@ -1524,7 +1926,7 @@ func (s *MCPService) ValidateRequiredServers(threadID string) error {
 			if reason == "" {
 				reason = string(status.State)
 			}
-			failures = append(failures, fmt.Sprintf("%s: %s", name, reason))
+			failures = append(failures, fmt.Sprintf("%s: %s", display, reason))
 		}
 	}
 	s.mu.Unlock()
@@ -1558,7 +1960,7 @@ func (s *MCPService) mcpNow() time.Time {
 // beginToolCatalogFetch allocates the generation for one discovery attempt, or
 // 0 when this server's catalog is not cacheable.
 func (s *MCPService) beginToolCatalogFetch(name string, config *ServerConfig) uint64 {
-	identity, ok := mcpToolCatalogIdentity(name, config)
+	identity, ok := s.toolCatalogIdentity(name, config)
 	if !ok {
 		return 0
 	}
@@ -1566,16 +1968,18 @@ func (s *MCPService) beginToolCatalogFetch(name string, config *ServerConfig) ui
 	if entry == nil {
 		return 0
 	}
-	return entry.BeginFetch(s.mcpNow())
+	generation := entry.BeginFetch(s.mcpNow())
+	s.rememberAppsCatalogFetchRevision(name, config, generation)
+	return generation
 }
 
 // publishToolCatalog stores a successful catalog so a later chat can satisfy
 // startup from it, and honours the server's opt-out capability.
-func (s *MCPService) publishToolCatalog(name string, config *ServerConfig, generation uint64, tools []MCPToolInfo, serverCapabilities any) {
+func (s *MCPService) publishToolCatalog(name string, config *ServerConfig, generation uint64, tools []MCPToolInfo, toolListMeta any, serverCapabilities any) {
 	if generation == 0 {
 		return
 	}
-	identity, ok := mcpToolCatalogIdentity(name, config)
+	identity, ok := s.toolCatalogIdentity(name, config)
 	if !ok {
 		return
 	}
@@ -1587,7 +1991,9 @@ func (s *MCPService) publishToolCatalog(name string, config *ServerConfig, gener
 		entry.Disable()
 		return
 	}
-	entry.PublishIfNewest(generation, tools, nil, s.mcpNow())
+	if entry.PublishIfNewest(generation, tools, toolListMeta, s.mcpNow()) {
+		s.persistAppsCatalog(name, config, generation, tools, toolListMeta)
+	}
 }
 
 // recordModernToolCatalogDiscovery marks the generation at which this identity
@@ -1599,7 +2005,7 @@ func (s *MCPService) recordModernToolCatalogDiscovery(name string, config *Serve
 	if generation == 0 {
 		return
 	}
-	identity, ok := mcpToolCatalogIdentity(name, config)
+	identity, ok := s.toolCatalogIdentity(name, config)
 	if !ok {
 		return
 	}
@@ -1622,11 +2028,16 @@ func (s *MCPService) WaitForServerStartup(ctx context.Context, name string, thre
 		return nil
 	}
 	s.mu.Lock()
-	config, ok := s.configs[name]
-	status := cloneMCPServerStatus(s.servers[name])
-	starting := s.starting[name] > 0
+	key, ok := s.serverKeyLocked(name)
+	if !ok {
+		s.mu.Unlock()
+		return nil
+	}
+	config := s.configs[key]
+	status := cloneMCPServerStatus(s.servers[key])
+	starting := s.starting[key] > 0
 	s.mu.Unlock()
-	if !ok || !config.Enabled {
+	if !config.Enabled {
 		return nil
 	}
 	if !starting && (status.State == "" || status.State == MCPServerReady) {
@@ -1634,7 +2045,7 @@ func (s *MCPService) WaitForServerStartup(ctx context.Context, name string, thre
 	}
 	done := make(chan mcpInventoryStatusResult, 1)
 	go func() {
-		done <- s.inventoryStatusForConfig(0, name, &config, status, false, strings.TrimSpace(threadID))
+		done <- s.inventoryStatusForConfig(0, key, &config, status, false, strings.TrimSpace(threadID))
 	}()
 	if ctx == nil {
 		ctx = context.Background()
@@ -1658,6 +2069,64 @@ func (s *MCPService) WaitForServerStartup(ctx context.Context, name string, thre
 	}
 }
 
+func (s *MCPService) markStartupRequestedLocked(key string) {
+	if s == nil || strings.TrimSpace(key) == "" {
+		return
+	}
+	if s.startupRequested == nil {
+		s.startupRequested = map[string]bool{}
+	}
+	s.startupRequested[key] = true
+}
+
+// IsDormantPrivateStdio reports whether a bundled REPL cleanup has nothing to
+// clean up: the registration is configured (not plugin-contributed), local,
+// uses the legacy stdio transport, was never asked to start, and has no live
+// connection. Other calls still wait for startup (Rust #61437).
+func (s *MCPService) IsDormantPrivateStdio(name string, environmentID string) bool {
+	if s == nil {
+		return false
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return false
+	}
+	var environment *string
+	if trimmed := strings.TrimSpace(environmentID); trimmed != "" {
+		environment = &trimmed
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key, ok := s.serverKeyForEnvironmentLocked(name, environment)
+	if !ok {
+		return false
+	}
+	config, ok := s.configs[key]
+	if !ok || !config.Enabled {
+		return false
+	}
+	if strings.TrimSpace(config.Command) == "" || !config.IsLocalEnvironment() {
+		return false
+	}
+	if config.ProtocolMode != MCPProtocolLegacy {
+		return false
+	}
+	status, ok := s.servers[key]
+	if !ok || status.source != CatalogSourceConfig {
+		return false
+	}
+	if s.startupRequested[key] || s.starting[key] > 0 {
+		return false
+	}
+	if cached := s.stdioClients[key]; cached != nil && cached.client != nil && !cached.client.isClosed() {
+		return false
+	}
+	if cached := s.httpClients[key]; cached != nil && cached.client != nil && !cached.client.isClosed() {
+		return false
+	}
+	return true
+}
+
 func (s *MCPService) ListStatusCheckedWithObserver(params *MCPListServerStatusParams, observer MCPStartupObserver) (*MCPListServerStatusResponse, error) {
 	var detail *MCPServerStatusDetail
 	if params != nil {
@@ -1677,17 +2146,20 @@ func (s *MCPService) ListStatusCheckedWithObserver(params *MCPListServerStatusPa
 	for name, dynamic := range s.dynamicConfig {
 		dynamicConfigs[name] = dynamic
 	}
-	for _, status := range s.servers {
+	appendStatus := func(key string, status MCPServerStatus) {
 		cloned := cloneMCPServerStatus(status)
+		cloned.key = key
 		// The catalog source is per call: the stored status keeps the source its catalog
 		// was last obtained with, but only a read that touches the catalog this time
 		// reports one (Rust #51215 emits the record where the catalog is materialized,
 		// not on every later status read), so a read that materializes nothing records
 		// no source and no event.
 		cloned.catalogSource = ""
-		if config, ok := configs[cloned.effectiveName()]; ok {
+		if config, ok := configs[key]; ok {
+			cloned.EnvironmentID = mcpStatusEnvironmentID(&config)
 			cloned.AuthStatus = s.authStatusForConfig(cloned.effectiveName(), &config)
 			cloned.HTTPOrigin = mcpServerHTTPOrigin(&config)
+			cloned.HTTPURL = mcpServerHTTPURL(&config)
 		}
 		if !detail.includesTools() {
 			cloned.Tools = nil
@@ -1697,9 +2169,27 @@ func (s *MCPService) ListStatusCheckedWithObserver(params *MCPListServerStatusPa
 			cloned.ResourceTemplates = nil
 		}
 		if threadID != "" {
-			cloned.RuntimeStatus = s.runtimeConnectionStatus(cloned.effectiveName(), s.starting[cloned.effectiveName()] > 0)
+			cloned.RuntimeStatus = s.runtimeConnectionStatus(key, s.starting[key] > 0)
 		}
 		servers = append(servers, cloned)
+	}
+	// Attribution order decides which same-named registration a name-only
+	// lookup selects (Rust #61257), so list in that order and append any status
+	// registered outside the runtime projection afterwards.
+	seen := make(map[string]bool, len(s.servers))
+	for _, key := range s.serverOrder {
+		status, ok := s.servers[key]
+		if !ok {
+			continue
+		}
+		seen[key] = true
+		appendStatus(key, status)
+	}
+	for key, status := range s.servers {
+		if seen[key] {
+			continue
+		}
+		appendStatus(key, status)
 	}
 	s.mu.Unlock()
 	// Rust #48783: an unknown server name yields an empty page, and a known one
@@ -1709,19 +2199,71 @@ func (s *MCPService) ListStatusCheckedWithObserver(params *MCPListServerStatusPa
 		for _, status := range servers {
 			if status.effectiveName() == selected {
 				filtered = append(filtered, status)
+				// Rust #61257 keeps the legacy first-registration lookup when
+				// the caller omits the environment selector.
+				if params == nil || params.EnvironmentID == nil || strings.TrimSpace(*params.EnvironmentID) == "" {
+					break
+				}
 			}
 		}
 		servers = filtered
 	}
-	servers = s.populateStatusInventories(params, detail, observer, servers, configs, dynamicConfigs, threadID)
+	// An explicit environment selector keeps only the registration stored under
+	// that scope (Rust #61257); an unknown environment yields an empty page.
+	if params != nil && params.EnvironmentID != nil {
+		requested := strings.TrimSpace(*params.EnvironmentID)
+		filtered := make([]MCPServerStatus, 0, len(servers))
+		for _, status := range servers {
+			config, ok := configs[status.key]
+			if ok && strings.TrimSpace(config.EffectiveEnvironmentID()) == requested {
+				filtered = append(filtered, status)
+			}
+		}
+		servers = filtered
+	}
+	// Ordering uses the complete registration identity, so same-named servers in
+	// different environments keep Rust's (name, environment) page order
+	// (Rust #61365 paginates over sorted `McpServerKey`s).
 	sort.SliceStable(servers, func(i int, j int) bool {
-		return servers[i].effectiveName() < servers[j].effectiveName()
+		return servers[i].key < servers[j].key
 	})
+	// Rust #61365: select the requested page before discovery so an unrelated
+	// server is never started just because it appears later in the listing.
 	page, nextCursor, err := paginateMCPStatuses(servers, params)
 	if err != nil {
 		return nil, err
 	}
+	page = s.populateStatusInventories(params, detail, observer, page, configs, dynamicConfigs, threadID)
+	// Rust #64527: a connector selector narrows each page's tool inventory after
+	// it is materialized, so pagination still walks every selected server.
+	if params != nil && params.ConnectorID != nil {
+		connectorID := *params.ConnectorID
+		for index := range page {
+			page[index].Tools = filterMCPToolsByConnectorID(page[index].Tools, connectorID)
+		}
+	}
 	return &MCPListServerStatusResponse{Data: page, NextCursor: nextCursor, Servers: page}, nil
+}
+
+// filterMCPToolsByConnectorID keeps the tools whose connector metadata matches
+// the requested connector, accepting both the snake_case spelling the Codex
+// Apps server emits and the camelCase one plugins use (Rust #64527).
+func filterMCPToolsByConnectorID(tools []MCPToolInfo, connectorID string) []MCPToolInfo {
+	kept := make([]MCPToolInfo, 0, len(tools))
+	for _, tool := range tools {
+		meta, ok := tool.Meta.(map[string]any)
+		if !ok {
+			continue
+		}
+		if value, ok := meta["connector_id"].(string); ok && value == connectorID {
+			kept = append(kept, tool)
+			continue
+		}
+		if value, ok := meta["connectorId"].(string); ok && value == connectorID {
+			kept = append(kept, tool)
+		}
+	}
+	return kept
 }
 
 // runtimeConnectionStatus derives the thread-runtime connection state for a
@@ -1809,11 +2351,15 @@ func (s *MCPService) cachedToolListRevision(name string) uint64 {
 	name = strings.TrimSpace(name)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	key, ok := s.serverKeyLocked(name)
+	if !ok {
+		key = name
+	}
 	var revision uint64
-	if cached := s.httpClients[name]; cached != nil && cached.client != nil {
+	if cached := s.httpClients[key]; cached != nil && cached.client != nil {
 		revision = cached.client.toolsListRevision()
 	}
-	if cached := s.stdioClients[name]; cached != nil && cached.client != nil {
+	if cached := s.stdioClients[key]; cached != nil && cached.client != nil {
 		if stdioRevision := cached.client.toolsListRevision(); stdioRevision > revision {
 			revision = stdioRevision
 		}
@@ -1851,13 +2397,103 @@ func retainedToolCatalogInventory(status MCPServerStatus) *stdioInventory {
 	}
 }
 
+// mcpServerHasFixedCredentialsForConfig mirrors Rust #61738's
+// McpServerConnectionIdentity::has_fixed_credentials_for_config: a retry or
+// startup read reuses the same configuration, so only a live credential source
+// can change between reads. Runtime auth (Go's ApplyHTTPRequest), EMA,
+// environment-driven transport credentials, and a live local OAuth store all
+// disqualify reuse. Rust #67948: a store whose mode is Disabled cannot change
+// between reads, so host-supplied credentials count as fixed.
+func (s *MCPService) mcpServerHasFixedCredentialsForConfig(config *ServerConfig) bool {
+	if config == nil || config.Auth == ServerAuthEMAAuth || config.ApplyHTTPRequest != nil || config.RequestAuthSession != nil {
+		return false
+	}
+	if config.URL != "" {
+		if config.BearerTokenEnvVar != "" || len(config.EnvHTTPHeaders) > 0 || config.HTTPHeadersHelper != "" {
+			return false
+		}
+		if mcpHasStaticAuthorizationHeader(config.HTTPHeaders) {
+			return true
+		}
+		// Without a static Authorization header the connection resolves stored
+		// OAuth credentials, which Rust excludes from status reuse unless the
+		// local store is disabled (Rust #67948).
+		return s.oauthStorageDisabled(config)
+	}
+	return len(config.EnvVars) == 0
+}
+
+// mcpServerHasFixedStatusCredentials mirrors Rust #67978's
+// McpServerConnectionIdentity::has_fixed_status_credentials: a status request
+// can select a different OAuth store than the live connection, so an
+// OAuth-backed connection stays reusable only while both select the disabled
+// store. Servers whose credentials are independent of the store keep their
+// catalogs across a store change.
+func (s *MCPService) mcpServerHasFixedStatusCredentials(connection *ServerConfig, requested *ServerConfig) bool {
+	if !s.mcpServerHasFixedCredentialsForConfig(requested) {
+		return false
+	}
+	if requested.URL == "" || mcpHasStaticAuthorizationHeader(requested.HTTPHeaders) {
+		return true
+	}
+	if connection == nil {
+		return false
+	}
+	return connection.OAuthCredentialsStoreMode == OAuthCredentialsStoreDisabled &&
+		requested.OAuthCredentialsStoreMode == OAuthCredentialsStoreDisabled
+}
+
+// mcpHasStaticAuthorizationHeader reports whether the headers carry an
+// Authorization value usable as fixed credentials (Rust
+// McpServerConnectionIdentity::new accepts printable header values only).
+func mcpHasStaticAuthorizationHeader(headers map[string]string) bool {
+	for name, value := range headers {
+		if !strings.EqualFold(strings.TrimSpace(name), "authorization") {
+			continue
+		}
+		for index := 0; index < len(value); index++ {
+			byteAt := value[index]
+			if byteAt == '\t' || (byteAt >= ' ' && byteAt != 0x7f) {
+				continue
+			}
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+// reusableThreadStatusCatalog reports whether a paginated lightweight status
+// read can answer from this server's live connection and already materialized
+// catalog instead of repeating initialize/tools/list (Rust #61738
+// McpConnectionSet::has_reusable_status_catalog).
+func (s *MCPService) reusableThreadStatusCatalog(key string, config *ServerConfig, status MCPServerStatus) bool {
+	if status.State != MCPServerReady || len(status.Tools) == 0 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.starting[key] > 0 {
+		return false
+	}
+	// Rust #67978: the live connection, not the request alone, decides whether
+	// its credentials can change, so compare the stores they select.
+	if cached := s.httpClients[key]; cached != nil && cached.client != nil && !cached.client.isClosed() {
+		return s.mcpServerHasFixedStatusCredentials(cached.client.config, config)
+	}
+	if cached := s.stdioClients[key]; cached != nil && cached.client != nil && !cached.client.isClosed() {
+		return s.mcpServerHasFixedCredentialsForConfig(config)
+	}
+	return false
+}
+
 // listCatalogIfStable lists one server and reports the catalog together with the
 // revision it was listed at and whether that listing stayed stable across its
 // own pages. A listing that raced a notification is reported as not stable, so
 // it is never published as the current catalog (Rust #54656).
-func (s *MCPService) listCatalogIfStable(name string, config *ServerConfig, threadID string, skipResourceTemplates bool) (*stdioInventory, uint64, bool, error) {
+func (s *MCPService) listCatalogIfStable(name string, config *ServerConfig, threadID string, includeInventory bool, skipResourceTemplates bool) (*stdioInventory, uint64, bool, error) {
 	revision := s.cachedToolListRevision(name)
-	inventory, err := s.listInventoryForConfig(name, config, threadID, skipResourceTemplates)
+	inventory, err := s.listStatusInventory(name, config, threadID, includeInventory, skipResourceTemplates)
 	if err != nil {
 		return nil, revision, false, err
 	}
@@ -1872,10 +2508,26 @@ func (s *MCPService) listCatalogIfStable(name string, config *ServerConfig, thre
 // that fails (or keeps churning) keeps the previously published catalog and
 // starts a short retry cooldown, so a flapping server neither drops its catalog
 // nor hammers the connection.
-func (s *MCPService) discoverToolCatalogForStatus(name string, config *ServerConfig, threadID string, retained MCPServerStatus) (*stdioInventory, error) {
+func (s *MCPService) discoverToolCatalogForStatus(name string, config *ServerConfig, threadID string, retained MCPServerStatus, includeInventory bool) (*stdioInventory, error) {
 	skipResourceTemplates := retained.hostOwnedApps
+	if retained.hostOwnedApps && config != nil && config.URL != "" {
+		client := s.httpClientForServer(name, config)
+		if !client.isInitialized() {
+			if err := ValidateExecutorDiscoveryCredentialPolicy(name, config); err != nil {
+				return nil, err
+			}
+			if err := ValidateServerAuth(name, config); err != nil {
+				return nil, err
+			}
+			roots := s.rootsForThread(threadID)
+			scope := s.appsStartupDiscoveryScope(name, config, roots)
+			if scope != "" {
+				return listMCPHTTPInventoryWithDetail(client, name, threadID, roots, includeInventory, skipResourceTemplates, scope)
+			}
+		}
+	}
 	if !s.mcpToolListRefreshApplies(name) {
-		return s.listInventoryForConfig(name, config, threadID, skipResourceTemplates)
+		return s.listStatusInventory(name, config, threadID, includeInventory, skipResourceTemplates)
 	}
 	state := s.toolListRefreshStateFor(name)
 	state.mu.Lock()
@@ -1891,7 +2543,7 @@ func (s *MCPService) discoverToolCatalogForStatus(name string, config *ServerCon
 	case mcpToolListNoChange:
 		// Nothing was invalidated on this connection, so the read lists the
 		// server exactly as a read without the feature does.
-		inventory, revision, stable, err := s.listCatalogIfStable(name, config, threadID, skipResourceTemplates)
+		inventory, revision, stable, err := s.listCatalogIfStable(name, config, threadID, includeInventory, skipResourceTemplates)
 		if err != nil {
 			return nil, err
 		}
@@ -1905,7 +2557,7 @@ func (s *MCPService) discoverToolCatalogForStatus(name string, config *ServerCon
 	// own pages is published.
 	var lastErr error
 	for attempt := 0; attempt < mcpToolListNotificationRefreshAttempts; attempt++ {
-		inventory, revision, stable, err := s.listCatalogIfStable(name, config, threadID, skipResourceTemplates)
+		inventory, revision, stable, err := s.listCatalogIfStable(name, config, threadID, includeInventory, skipResourceTemplates)
 		if err != nil {
 			lastErr = err
 			break
@@ -1938,6 +2590,7 @@ func (s *MCPService) populateStatusInventories(params *MCPListServerStatusParams
 	}
 	resultCh := make(chan mcpInventoryStatusResult, len(servers))
 	pending := make(map[int]string, len(servers))
+	startupDeadlines := make(map[int]time.Time, len(servers))
 	required := map[string]bool{}
 	requiredPlugins := map[string]bool{}
 	if params != nil {
@@ -1957,15 +2610,25 @@ func (s *MCPService) populateStatusInventories(params *MCPListServerStatusParams
 	// unrelated servers are neither started nor connected.
 	selectedServer := mcpServerNameFilter(params)
 	for i := range servers {
+		key := servers[i].key
 		name := servers[i].effectiveName()
 		if selectedServer != "" && name != selectedServer {
 			continue
 		}
-		config, ok := configs[name]
+		config, ok := configs[key]
 		if !ok {
 			continue
 		}
-		if dynamicConfigs[name] && (params == nil || params.Detail == nil) {
+		if dynamicConfigs[key] && (params == nil || params.Detail == nil) {
+			notifyMCPStartupObserver(observer, name, servers[i].State, servers[i].FailureReason, nil)
+			continue
+		}
+		// Rust #61738: a paginated ToolsAndAuthOnly read on a thread answers from
+		// connections whose fixed credentials let the published catalog stay
+		// authoritative; the remaining servers on the page are still discovered
+		// separately. Full detail always re-lists so resources stay current.
+		if threadID != "" && !detail.includesInventory() && s.reusableThreadStatusCatalog(key, &config, servers[i]) {
+			servers[i].catalogSource = BindingCatalogSourceCached
 			notifyMCPStartupObserver(observer, name, servers[i].State, servers[i].FailureReason, nil)
 			continue
 		}
@@ -2026,14 +2689,19 @@ func (s *MCPService) populateStatusInventories(params *MCPListServerStatusParams
 			}
 		}
 		notifyMCPStartupObserver(observer, name, MCPServerStarting, nil, nil)
-		pending[i] = name
+		pending[i] = key
+		startupTimeout := config.StartupTimeout
+		if startupTimeout <= 0 {
+			startupTimeout = defaultMCPStartupTimeout
+		}
+		startupDeadlines[i] = time.Now().Add(startupTimeout)
 		if config.Required || required[name] || selectedPluginRequired || (IsCodexAppsMCPServerName(name) && len(servers[i].Tools) == 0) {
 			requiredIndexes[i] = true
 		}
-		s.markServerStartupStarted(name)
+		s.markServerStartupStarted(key)
 		go func(index int, serverName string, serverConfig ServerConfig, status MCPServerStatus) {
 			resultCh <- s.inventoryStatusForConfig(index, serverName, &serverConfig, status, detail.includesInventory(), threadID)
-		}(i, name, config, cloneMCPServerStatus(servers[i]))
+		}(i, key, config, cloneMCPServerStatus(servers[i]))
 	}
 	applyResult := func(result mcpInventoryStatusResult) {
 		if _, ok := pending[result.Index]; !ok {
@@ -2041,6 +2709,7 @@ func (s *MCPService) populateStatusInventories(params *MCPListServerStatusParams
 		}
 		delete(pending, result.Index)
 		delete(requiredIndexes, result.Index)
+		delete(startupDeadlines, result.Index)
 		servers[result.Index] = result.Status
 		name := result.Status.effectiveName()
 		if result.Err != nil && result.Status.State == MCPServerFailed {
@@ -2053,12 +2722,73 @@ func (s *MCPService) populateStatusInventories(params *MCPListServerStatusParams
 			notifyMCPStartupObserver(observer, name, result.Status.State, result.Status.FailureReason, nil)
 		}
 	}
+	timeoutPending := func(index int) {
+		key, ok := pending[index]
+		if !ok {
+			return
+		}
+		config := configs[key]
+		startupTimeout := config.StartupTimeout
+		if startupTimeout <= 0 {
+			startupTimeout = defaultMCPStartupTimeout
+		}
+		message := fmt.Sprintf("MCP server %q startup timed out after %s", servers[index].effectiveName(), startupTimeout)
+		status := cloneMCPServerStatus(servers[index])
+		status.key = key
+		status.State = MCPServerFailed
+		status.Error = &message
+		status.ToolsError = &message
+		status.Tools = nil
+		status.Resources = nil
+		status.ResourceTemplates = nil
+		delete(pending, index)
+		delete(requiredIndexes, index)
+		delete(startupDeadlines, index)
+		servers[index] = status
+		s.recordInventoryStatus(key, status, true, detail.includesInventory())
+		notifyMCPStartupObserver(observer, status.effectiveName(), MCPServerFailed, status.FailureReason, errors.New(message))
+	}
+	nextStartupDeadline := func() time.Time {
+		var next time.Time
+		for index := range pending {
+			deadline := startupDeadlines[index]
+			if next.IsZero() || deadline.Before(next) {
+				next = deadline
+			}
+		}
+		return next
+	}
+	expireStartupDeadlines := func(now time.Time, requiredOnly bool) {
+		for index := range pending {
+			if requiredOnly && !requiredIndexes[index] {
+				continue
+			}
+			if deadline := startupDeadlines[index]; !deadline.After(now) {
+				timeoutPending(index)
+			}
+		}
+	}
 	// Rust #41199: a zero optional_mcp_startup_grace disables the shared grace,
 	// so optional servers wait for their configured startup timeout instead of
 	// being omitted after a fixed window. This is the blocking path.
 	if params == nil || !params.NonBlockingOptional || params.OptionalStartupGrace <= 0 {
 		for len(pending) > 0 {
-			applyResult(<-resultCh)
+			expireStartupDeadlines(time.Now(), false)
+			if len(pending) == 0 {
+				break
+			}
+			timer := time.NewTimer(time.Until(nextStartupDeadline()))
+			select {
+			case result := <-resultCh:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				applyResult(result)
+			case <-timer.C:
+			}
 		}
 		s.recordBindingCatalogTelemetry(servers, threadID)
 		return servers
@@ -2083,10 +2813,15 @@ func (s *MCPService) populateStatusInventories(params *MCPListServerStatusParams
 	}
 	for len(pending) > 0 {
 		now := time.Now()
+		expireStartupDeadlines(now, true)
 		for index, deadline := range optionalDeadlines {
 			if !deadline.After(now) {
 				delete(optionalDeadlines, index)
 				delete(pending, index)
+				// Rust #62906: a Streamable HTTP server still starting when the
+				// grace deadline passes is omitted from this turn; say so once
+				// per connection instead of leaving a bare missing tool.
+				s.warnMCPStartupUnavailable(servers[index].effectiveName(), "startup still pending; omitted from this turn")
 			}
 		}
 		if len(pending) == 0 {
@@ -2094,6 +2829,15 @@ func (s *MCPService) populateStatusInventories(params *MCPListServerStatusParams
 		}
 		var nextDeadline time.Time
 		for _, deadline := range optionalDeadlines {
+			if nextDeadline.IsZero() || deadline.Before(nextDeadline) {
+				nextDeadline = deadline
+			}
+		}
+		for index := range pending {
+			if !requiredIndexes[index] {
+				continue
+			}
+			deadline := startupDeadlines[index]
 			if nextDeadline.IsZero() || deadline.Before(nextDeadline) {
 				nextDeadline = deadline
 			}
@@ -2107,7 +2851,10 @@ func (s *MCPService) populateStatusInventories(params *MCPListServerStatusParams
 		select {
 		case result := <-resultCh:
 			if !timer.Stop() {
-				<-timer.C
+				select {
+				case <-timer.C:
+				default:
+				}
 			}
 			delete(optionalDeadlines, result.Index)
 			applyResult(result)
@@ -2126,7 +2873,8 @@ func (s *MCPService) inventoryStatusForConfig(index int, name string, config *Se
 	// change is listed again before its catalog is published, and the previous
 	// catalog is retained when that refresh fails.
 	catalogGeneration := s.beginToolCatalogFetch(name, config)
-	inventory, err := s.discoverToolCatalogForStatus(name, config, threadID, status)
+	defer s.discardAppsCatalogFetchRevision(name, config, catalogGeneration)
+	inventory, err := s.discoverToolCatalogForStatus(name, config, threadID, status, includeInventory)
 	status.ServerCapabilities = nil
 	// A failed discovery reports no catalog metadata either, so the wire field
 	// stays null (Rust #54686).
@@ -2135,7 +2883,8 @@ func (s *MCPService) inventoryStatusForConfig(index int, name string, config *Se
 		status.ServerCapabilities = cloneMCPRawMessage(inventory.ServerCapabilities)
 	}
 	if err == nil {
-		status.Tools = inventory.Tools
+		status.Tools = FilterMCPTools(inventory.Tools, ToolFilterFromServerConfig(config))
+		status.Tools = appendMissingEnabledMCPTools(status.Tools, config.EnabledTools)
 		// The catalog metadata is published with the catalog it came from
 		// (Rust #54686).
 		status.ToolListMeta = cloneMCPRawMessage(inventory.ToolListMeta)
@@ -2145,6 +2894,9 @@ func (s *MCPService) inventoryStatusForConfig(index int, name string, config *Se
 		}
 		status.State = MCPServerReady
 		status.Error = nil
+		// Rust #67948: a startup that now succeeds clears the transient
+		// rejection that made later turns retry this server.
+		s.clearTransientStartupFailure(name)
 		// A connection that negotiated the modern protocol records that
 		// generation before publishing, so a discovery client never reuses a
 		// catalog that predates this handshake (Rust #60037).
@@ -2153,10 +2905,11 @@ func (s *MCPService) inventoryStatusForConfig(index int, name string, config *Se
 		}
 		// Publish into the process-scoped cache so a later chat can start from
 		// this catalog instead of launching the server (Rust ToolCatalogCache).
-		s.publishToolCatalog(name, config, catalogGeneration, inventory.Tools, inventory.ServerCapabilities)
+		s.publishToolCatalog(name, config, catalogGeneration, status.Tools, inventory.ToolListMeta, inventory.ServerCapabilities)
 	} else if isRunnableMCPConfig(config) {
 		message := mcpStartupErrorMessage(err)
 		authStatus := s.authStatusForConfig(name, config)
+		authenticationRequired := mcpErrAuthenticationRequired(err)
 		if display, ok := mcpInitAuthErrorDisplay(name, config, authStatus, err); ok {
 			message = display
 			if authStatus == MCPAuthOAuth {
@@ -2167,16 +2920,34 @@ func (s *MCPService) inventoryStatusForConfig(index int, name string, config *Se
 		status.State = MCPServerFailed
 		status.Error = &message
 		status.ToolsError = &message
+		// Rust #67948: only an explicit transient HTTP rejection of this
+		// initialize/discovery attempt is retried on a later turn.
+		s.recordTransientStartupFailure(name, err)
 		if !errors.Is(err, context.Canceled) {
 			// Rust #42370: log exactly once per startup attempt, including
 			// attempts whose optional-startup result is dropped before any
 			// observer notification, and keep the wrapped causes visible.
-			slog.Warn("MCP server startup failed", "server_name", name, "error", message)
+			// Rust #62906: a Streamable HTTP server instead reports a short,
+			// credential-free reason once per connection, because transport
+			// errors can echo the endpoint URL, credentials included.
+			if isHTTPMCPConfig(config) {
+				s.warnMCPStartupUnavailable(name, mcpStartupUnavailableReason(err, authenticationRequired))
+			} else {
+				slog.Warn("MCP server startup failed", "server_name", name, "error", message)
+			}
 		}
 		// Rust #53672: startup recovery must not remove Codex Apps functions the
 		// model already discovered. The failed state still reports the error, but
 		// the retained catalog remains available to binding capture and a later
 		// invocation can join the shared startup retry.
+		// Rust #65798 also lets a failed first startup fall back to the host's
+		// prefetched connection-scoped Apps catalog.
+		if IsCodexAppsMCPServerName(name) && len(status.Tools) == 0 {
+			if cached, ok := s.cachedCatalogStartupTools(name, config, status); ok {
+				status.Tools = cached
+				status.catalogSource = BindingCatalogSourceCached
+			}
+		}
 		if !IsCodexAppsMCPServerName(name) || len(status.Tools) == 0 {
 			status.Tools = nil
 		}
@@ -2191,8 +2962,28 @@ func (s *MCPService) inventoryStatusForConfig(index int, name string, config *Se
 	if err != nil && status.AuthStatus == MCPAuthOAuth && mcpErrAuthenticationRequired(err) {
 		status.AuthStatus = MCPAuthNotLoggedIn
 	}
-	s.recordInventoryStatus(status.effectiveName(), status, true, includeInventory)
+	status.key = strings.TrimSpace(name)
+	s.recordInventoryStatus(status.key, status, true, includeInventory)
 	return mcpInventoryStatusResult{Index: index, Status: status, Err: err}
+}
+
+func appendMissingEnabledMCPTools(tools []MCPToolInfo, enabled []string) []MCPToolInfo {
+	if len(enabled) == 0 {
+		return tools
+	}
+	present := make(map[string]bool, len(tools))
+	for _, tool := range tools {
+		present[strings.TrimSpace(tool.Name)] = true
+	}
+	for _, name := range enabled {
+		name = strings.TrimSpace(name)
+		if name != "turn_ended" || present[name] {
+			continue
+		}
+		tools = append(tools, MCPToolInfo{Name: name, InputSchema: map[string]any{"type": "object"}})
+		present[name] = true
+	}
+	return tools
 }
 
 const mcpFailureReasonReauthenticationRequired = "reauthenticationRequired"
@@ -2272,11 +3063,18 @@ func (s *MCPService) recordInventoryStatus(name string, status MCPServerStatus, 
 		return
 	}
 	s.mu.Lock()
-	current, ok := s.servers[name]
+	key := strings.TrimSpace(name)
+	if status.key != "" {
+		key = status.key
+	}
+	current, ok := s.servers[key]
 	if !ok {
 		s.mu.Unlock()
 		return
 	}
+	previousState := current.State
+	startupAttemptActive := s.starting[key] > 0
+	current.key = key
 	current.State = status.State
 	current.Error = cloneStringPtr(status.Error)
 	current.AuthStatus = status.AuthStatus
@@ -2288,24 +3086,47 @@ func (s *MCPService) recordInventoryStatus(name string, status MCPServerStatus, 
 	// later cached read reports it too (Rust #54686).
 	current.ToolListMeta = cloneMCPRawMessage(status.ToolListMeta)
 	if includeTools {
-		current.Tools = append([]MCPToolInfo(nil), status.Tools...)
+		config := s.configs[key]
+		current.Tools = FilterMCPTools(status.Tools, ToolFilterFromServerConfig(&config))
+		current.Tools = appendMissingEnabledMCPTools(current.Tools, config.EnabledTools)
 	}
 	if includeInventory {
 		current.Resources = append([]MCPResource(nil), status.Resources...)
 		current.ResourceTemplates = append([]MCPResourceTemplate(nil), status.ResourceTemplates...)
 	}
-	s.servers[name] = cloneMCPServerStatus(current)
-	if s.starting[name] <= 1 {
-		delete(s.starting, name)
+	s.servers[key] = cloneMCPServerStatus(current)
+	if s.starting[key] <= 1 {
+		delete(s.starting, key)
 	} else {
-		s.starting[name]--
+		s.starting[key]--
 	}
-	config := s.configs[name]
+	config := s.configs[key]
 	s.mu.Unlock()
+	var durationMs *uint64
+	if startupAttemptActive && (status.State == MCPServerReady || status.State == MCPServerFailed) {
+		s.mu.Lock()
+		if started, ok := s.startupStartedAt[key]; ok {
+			elapsed := time.Since(started).Milliseconds()
+			if elapsed < 0 {
+				elapsed = 0
+			}
+			value := uint64(elapsed)
+			durationMs = &value
+			delete(s.startupStartedAt, key)
+		}
+		s.mu.Unlock()
+	}
+	// A fresh startup attempt must always publish its terminal outcome. The
+	// retained inventory may already say ready (notably for the reusable
+	// codex_tui host), but markServerStartupStarted has just published starting;
+	// suppressing the unchanged ready here leaves clients busy forever.
+	if status.State != previousState || startupAttemptActive {
+		s.notifyStartupStatus(key, status.State, status.FailureReason, nil, durationMs)
+	}
 	if status.State == MCPServerReady {
-		oauthResolved := s.authStatusForConfig(name, &config) == MCPAuthOAuth
-		if key, eligible := mcpToolCatalogGraceKeyWithFeatures(name, &config, s.openAIForm, s.openAIForm && status.hostOwnedApps, status.PluginID != nil, oauthResolved); eligible {
-			clearSharedOptionalStartupDeadlineForKey(key)
+		oauthResolved := s.authStatusForConfig(displayMCPServerName(key), &config) == MCPAuthOAuth
+		if graceKey, eligible := mcpToolCatalogGraceKeyWithFeatures(key, &config, s.openAIForm, s.openAIForm && status.hostOwnedApps, status.PluginID != nil, oauthResolved); eligible {
+			clearSharedOptionalStartupDeadlineForKey(graceKey)
 		}
 	}
 }
@@ -2318,8 +3139,135 @@ func (s *MCPService) markServerStartupStarted(name string) {
 	if s.starting == nil {
 		s.starting = map[string]int{}
 	}
+	s.markStartupRequestedLocked(name)
 	s.starting[name]++
+	if s.startupStartedAt == nil {
+		s.startupStartedAt = map[string]time.Time{}
+	}
+	if _, tracked := s.startupStartedAt[name]; !tracked {
+		s.startupStartedAt[name] = time.Now()
+	}
 	s.mu.Unlock()
+	s.notifyStartupStatus(name, MCPServerStarting, nil, nil, nil)
+}
+
+// isTransientMCPHTTPStartupError mirrors Rust #67948's
+// is_transient_http_initialize_error: only an explicit transient HTTP status
+// returned while initializing or discovering qualifies for a later-turn retry.
+func isTransientMCPHTTPStartupError(err error) bool {
+	var statusErr *mcpHTTPStatusError
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+	switch statusErr.StatusCode {
+	case http.StatusRequestTimeout,
+		http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+// recordTransientStartupFailure marks a server whose startup was rejected with
+// a transient HTTP status so later turns retry it and do not answer from the
+// process-scoped catalog cache (Rust #67948).
+func (s *MCPService) recordTransientStartupFailure(name string, err error) {
+	if s == nil || !isTransientMCPHTTPStartupError(err) {
+		return
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.transientStartupFailures == nil {
+		s.transientStartupFailures = map[string]time.Time{}
+	}
+	s.transientStartupFailures[name] = time.Now()
+	s.mu.Unlock()
+}
+
+func (s *MCPService) clearTransientStartupFailure(name string) {
+	if s == nil {
+		return
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
+	s.mu.Lock()
+	delete(s.transientStartupFailures, name)
+	s.mu.Unlock()
+}
+
+// hasPendingTransientStartupFailure reports whether this server's last startup
+// was a transient HTTP rejection that a later turn may retry.
+func (s *MCPService) hasPendingTransientStartupFailure(name string) bool {
+	if s == nil {
+		return false
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, pending := s.transientStartupFailures[name]
+	return pending
+}
+
+// AddStartupStatusListener registers a startup observer and returns a function
+// that removes it. A nil listener is a no-op.
+func (s *MCPService) AddStartupStatusListener(listener MCPStartupStatusListener) func() {
+	if s == nil || listener == nil {
+		return func() {}
+	}
+	s.mu.Lock()
+	if s.startupListeners == nil {
+		s.startupListeners = map[uint64]MCPStartupStatusListener{}
+	}
+	s.nextStartupListenerID++
+	id := s.nextStartupListenerID
+	s.startupListeners[id] = listener
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		delete(s.startupListeners, id)
+		s.mu.Unlock()
+	}
+}
+
+// notifyStartupStatus delivers one transition with the registration's
+// environment. Listeners run after the service lock is released.
+func (s *MCPService) notifyStartupStatus(name string, status MCPServerStartupState, failureReason *string, err error, durationMs *uint64) {
+	if s == nil {
+		return
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
+	s.mu.Lock()
+	listeners := make([]MCPStartupStatusListener, 0, len(s.startupListeners))
+	for _, listener := range s.startupListeners {
+		listeners = append(listeners, listener)
+	}
+	config, ok := s.configs[name]
+	s.mu.Unlock()
+	if len(listeners) == 0 {
+		return
+	}
+	environmentID := ""
+	if ok {
+		environmentID = config.EffectiveEnvironmentID()
+	}
+	for _, listener := range listeners {
+		listener(displayMCPServerName(name), environmentID, status, cloneStringPtr(failureReason), err, cloneUint64PtrMCP(durationMs))
+	}
 }
 
 func sharedOptionalStartupDeadlineForKey(key string, fallback time.Time) time.Time {
@@ -2378,6 +3326,16 @@ func hasExplicitHTTPAuthorization(config *ServerConfig) bool {
 func mcpToolCatalogCacheEligible(config *ServerConfig, oauthCredentialsResolved bool) bool {
 	if config == nil || strings.TrimSpace(config.URL) == "" {
 		return true
+	}
+	// Rust #63532: a provider-backed server can rotate credentials per request,
+	// so it bypasses the shared startup tool catalog and always lists live.
+	if config.RequestAuthProvider != nil {
+		return false
+	}
+	// Rust #65608: a hook prepares each message for its own caller, so a
+	// shared discovery result cannot stand in for the caller's requests.
+	if config.RequestHook != nil {
+		return false
 	}
 	if strings.TrimSpace(config.OAuthClientID) != "" || strings.TrimSpace(config.OAuthResource) != "" || config.ScopesConfigured {
 		return false
@@ -2455,18 +3413,35 @@ func (s *MCPService) OauthLogin(params *MCPServerOauthLoginParams) (*MCPServerOa
 	if err != nil {
 		return nil, err
 	}
+	loginKey := name
+	var scopedConfig ServerConfig
+	scopedOK := false
+	if key, config, ok := s.serverConfigForScope(name, params.EnvironmentID); ok {
+		loginKey, scopedConfig, scopedOK = key, config, true
+	}
+	// Rust #65700 refuses an explicit local login before discovery, callback
+	// setup, or any credential access.
+	if config, ok := s.serverConfigIncludingDisabled(name); ok && s.oauthStorageDisabled(&config) {
+		return nil, errors.New(MCPOAuthStorageDisabledError)
+	}
 	// Rust #56266: a requirements denial also blocks the standalone login HTTP
 	// client (including its headers helper), so report it instead of minting an
 	// unusable authorization URL.
-	if config, ok := s.serverConfigIncludingDisabled(name); ok && managedconfig.MCPDisabledByManagedRequirements(config.DisabledReason) {
-		return nil, invalidMCPRequest("the MCP server is disabled by managed requirements")
+	if config, ok := s.serverConfigIncludingDisabled(name); ok {
+		if err := mcpEnvironmentSelectorError(config.EffectiveEnvironmentID(), params.EnvironmentID); err != nil {
+			return nil, err
+		}
+		if managedconfig.MCPDisabledByManagedRequirements(config.DisabledReason) {
+			return nil, invalidMCPRequest("the MCP server is disabled by managed requirements")
+		}
 	}
 	// Rust #49276: the login attempt id is minted by the app-server when the
 	// login starts, returned in this response and echoed in the completion
 	// notification, so a client can match the two.
 	loginID := NewMCPOAuthLoginID()
 	url := "http://localhost/oauth/" + name
-	if config, ok := s.serverConfig(name); ok && strings.TrimSpace(config.URL) != "" {
+	if scopedOK && strings.TrimSpace(scopedConfig.URL) != "" {
+		config := scopedConfig
 		if config.EffectiveAuth() == ServerAuthEMAAuth {
 			// Enterprise MCP authorization is managed by Codex account
 			// enterprise sign-in (Rust #55334); ordinary MCP OAuth login is
@@ -2476,7 +3451,7 @@ func (s *MCPService) OauthLogin(params *MCPServerOauthLoginParams) (*MCPServerOa
 		if config.EffectiveAuth() == ServerAuthChatGPT && !config.IsLocalEnvironment() {
 			return nil, invalidMCPRequest("OAuth login is not supported for executor-owned ChatGPT MCP servers")
 		}
-		if loginURL, ok, loginErr := s.startOAuthLoginServer(name, &config, params, loginID); loginErr != nil {
+		if loginURL, ok, loginErr := s.startOAuthLoginServer(loginKey, name, &config, params, loginID); loginErr != nil {
 			// Rust surfaces a refused authorization server out of
 			// `perform_oauth_login`; never hide it behind a guessed URL.
 			return nil, loginErr
@@ -2487,7 +3462,7 @@ func (s *MCPService) OauthLogin(params *MCPServerOauthLoginParams) (*MCPServerOa
 			// non-registered authorize URL when the server cannot register.
 			return nil, invalidMCPRequest("MCP OAuth login requires dynamic client registration (clientRegistration=dcr), but the server does not advertise a registration endpoint")
 		} else {
-			client := s.httpClientForServer(name, &config).oauthHTTPClient(mcpOAuthLoginDiscoveryTimeout(params.TimeoutSecs))
+			client := s.httpClientForServer(loginKey, &config).oauthHTTPClient(mcpOAuthLoginDiscoveryTimeout(params.TimeoutSecs))
 			fallbackURL, fallbackErr := buildMCPOAuthURLForLogin(&config, params.Scopes, params.TimeoutSecs, client)
 			if fallbackErr != nil {
 				return nil, fallbackErr
@@ -2520,9 +3495,13 @@ func (s *MCPService) OauthCancel(params *MCPServerOauthCancelParams) (*MCPServer
 	var login *OAuthLoginServer
 	if s != nil {
 		s.mu.Lock()
+		key := name
+		if resolved, ok := s.serverKeyLocked(name); ok {
+			key = resolved
+		}
 		if s.oauthLogins != nil {
-			login = s.oauthLogins[name]
-			delete(s.oauthLogins, name)
+			login = s.oauthLogins[key]
+			delete(s.oauthLogins, key)
 		}
 		s.mu.Unlock()
 	}
@@ -2536,7 +3515,7 @@ func (s *MCPService) OauthCancel(params *MCPServerOauthCancelParams) (*MCPServer
 	return &MCPServerOauthCancelResponse{}, nil
 }
 
-func (s *MCPService) startOAuthLoginServer(name string, config *ServerConfig, params *MCPServerOauthLoginParams, loginID string) (string, bool, error) {
+func (s *MCPService) startOAuthLoginServer(loginKey, name string, config *ServerConfig, params *MCPServerOauthLoginParams, loginID string) (string, bool, error) {
 	if s == nil || config == nil || params == nil || strings.TrimSpace(config.URL) == "" {
 		return "", false, nil
 	}
@@ -2549,7 +3528,7 @@ func (s *MCPService) startOAuthLoginServer(name string, config *ServerConfig, pa
 		return "", false, nil
 	}
 	callbackTimeout := mcpOAuthLoginTimeout(params.TimeoutSecs)
-	client := s.httpClientForServer(name, config).oauthHTTPClient(0)
+	client := s.httpClientForServer(loginKey, config).oauthHTTPClient(0)
 	ctx := context.Background()
 	discovery, err := DiscoverStreamableHTTPOAuth(ctx, config.URL, client)
 	if mcpOAuthIssuerBindingRejected(err) {
@@ -2594,7 +3573,7 @@ func (s *MCPService) startOAuthLoginServer(name string, config *ServerConfig, pa
 	if params.ThreadID != nil {
 		threadID = strings.TrimSpace(*params.ThreadID)
 	}
-	s.trackOAuthLogin(name, threadID, loginID, login)
+	s.trackOAuthLogin(loginKey, threadID, loginID, login)
 	return login.AuthorizationURL, true, nil
 }
 
@@ -2607,6 +3586,13 @@ func mcpOAuthLoginTimeout(timeoutSecs *uint64) time.Duration {
 		return time.Duration(1<<63 - 1)
 	}
 	return time.Duration(*timeoutSecs) * time.Second
+}
+
+// oauthStorageDisabled reports whether the effective local MCP OAuth storage
+// policy forbids reads, writes and logins (Rust #65700).
+func (s *MCPService) oauthStorageDisabled(config *ServerConfig) bool {
+	store := s.oauthStoreForConfig(config)
+	return store != nil && !OAuthStorageEnabled(store.configuredMode())
 }
 
 func (s *MCPService) oauthStoreForConfig(config *ServerConfig) *OAuthStore {
@@ -2656,7 +3642,7 @@ func (s *MCPService) trackOAuthLogin(name string, threadID string, loginID strin
 
 func (s *MCPService) notifyOAuthLoginCompleted(name string, threadID string, loginID string, result *OAuthLoginServerResult) {
 	completion := &MCPOAuthLoginCompletion{
-		Name:     name,
+		Name:     displayMCPServerName(name),
 		ThreadID: threadID,
 		// Rust #49276: the completion carries the id minted when the login
 		// started, so it matches OauthLogin's response for the same attempt.
@@ -2739,6 +3725,13 @@ func (s *MCPService) ReadResource(params *MCPResourceReadParams) (*MCPResourceRe
 	if server == "" || uri == "" {
 		return nil, invalidMCPRequest("server and uri are required")
 	}
+	serverKey := server
+	key, config, configOK := s.serverConfigForScope(server, params.EnvironmentID)
+	if configOK {
+		serverKey = key
+	} else if err := mcpEnvironmentSelectorRegistrationError(server, params.EnvironmentID); err != nil {
+		return nil, err
+	}
 	if err := validateMCPResourceOrigin(params); err != nil {
 		return nil, err
 	}
@@ -2754,7 +3747,7 @@ func (s *MCPService) ReadResource(params *MCPResourceReadParams) (*MCPResourceRe
 	threadID := threadIDFromResourceReadParams(params)
 	roots := s.rootsForThread(threadID)
 	cacheKey := &MCPResourceCacheKey{
-		Server:   server,
+		Server:   serverKey,
 		URI:      uri,
 		ThreadID: threadID,
 		RootsKey: mcpRootsCacheKey(roots),
@@ -2780,12 +3773,12 @@ func (s *MCPService) ReadResource(params *MCPResourceReadParams) (*MCPResourceRe
 			response.OriginCallID = strings.TrimSpace(params.OriginCallID)
 		}
 	}
-	if config, ok := s.serverConfig(server); ok {
+	if configOK {
 		if strings.TrimSpace(config.URL) != "" {
 			if err := ValidateServerAuth(server, &config); err != nil {
 				return nil, err
 			}
-			response, err = readMCPHTTPResourceWithClient(nil, s.httpClientForServer(server, &config), server, roots, s.elicitationHandlerForServer(server), s.progressHandler(), &request)
+			response, err = readMCPHTTPResourceWithClient(nil, s.httpClientForServer(serverKey, &config), server, roots, s.elicitationHandlerForServer(server), s.progressHandler(), &request)
 			if err != nil {
 				return nil, err
 			}
@@ -2796,7 +3789,7 @@ func (s *MCPService) ReadResource(params *MCPResourceReadParams) (*MCPResourceRe
 			return response, nil
 		}
 		if strings.TrimSpace(config.Command) != "" {
-			response, err = readMCPStdioResourceWithLease(s.stdioClientForServer(server, &config), s.stdioConnectionLease(server), server, roots, s.elicitationHandlerForServer(server), s.progressHandler(), &request)
+			response, err = readMCPStdioResourceWithLease(s.stdioClientForServer(serverKey, &config), s.stdioConnectionLease(serverKey), server, roots, s.elicitationHandlerForServer(server), s.progressHandler(), &request)
 			if err != nil {
 				return nil, err
 			}
@@ -2928,7 +3921,9 @@ func (s *MCPService) CallTool(params *MCPToolCallParams) (*MCPToolCallResponse, 
 	var stdioTarget *stdioClient
 	var serverConfigValue *ServerConfig
 	serverEnvironmentID := ""
-	if config, ok := s.serverConfig(server); ok {
+	serverKey := server
+	if key, config, ok := s.serverConfigForScope(server, params.EnvironmentID); ok {
+		serverKey = key
 		configCopy := config
 		serverConfigValue = &configCopy
 		serverEnvironmentID = config.EffectiveEnvironmentID()
@@ -2936,10 +3931,12 @@ func (s *MCPService) CallTool(params *MCPToolCallParams) (*MCPToolCallResponse, 
 			if err := ValidateServerAuth(server, &config); err != nil {
 				return nil, err
 			}
-			httpTarget = s.httpClientForServer(server, &config)
+			httpTarget = s.httpClientForServer(serverKey, &config)
 		} else if strings.TrimSpace(config.Command) != "" {
-			stdioTarget = s.stdioClientForServer(server, &config)
+			stdioTarget = s.stdioClientForServer(serverKey, &config)
 		}
+	} else if err := mcpEnvironmentSelectorRegistrationError(server, params.EnvironmentID); err != nil {
+		return nil, err
 	}
 	effective, meta := s.prepareToolCallSandboxState(server, serverEnvironmentID, stdioTarget != nil, params, httpTarget.sandboxStateMetaNegotiated(), stdioTarget.sandboxStateMetaNegotiated())
 	// The read-only marker belongs to the resolved metadata, so it survives a
@@ -2984,6 +3981,15 @@ func (s *MCPService) prepareToolCallSandboxState(server string, environmentID st
 // runtime config; callers that already set a field keep their value.
 func (s *MCPService) sandboxStateToolCallParams(server string, environmentID string, localStdio bool, params *MCPToolCallParams, httpNegotiated bool, stdioNegotiated bool) *MCPToolCallParams {
 	clone := *params
+	if clone.Direct {
+		clone.Meta = stripDirectCallAuthorityMeta(clone.Meta)
+		clone.PermissionProfile = ""
+		clone.SandboxCWD = ""
+		clone.CodexLinuxSandboxExe = ""
+		clone.UseLegacyLandlock = false
+		clone.UseMXC = false
+		clone.SandboxLauncherExecutable = ""
+	}
 	clone.SupportsSandboxStateMeta = params.SupportsSandboxStateMeta || httpNegotiated || stdioNegotiated
 	if !clone.SupportsSandboxStateMeta {
 		return &clone
@@ -3012,6 +4018,22 @@ func (s *MCPService) sandboxStateToolCallParams(server string, environmentID str
 		clone.SandboxLauncherExecutable = sandboxLauncherExecutable(s.codexSelfExe, clone.ServerEnvironmentID, localStdio)
 	}
 	return &clone
+}
+
+// stripDirectCallAuthorityMeta removes host-owned authority keys from a direct
+// caller's tool-call metadata. The runtime re-attaches the real values after
+// negotiation, so forged metadata can never reach the server (Rust #61444).
+func stripDirectCallAuthorityMeta(meta any) any {
+	current, ok := meta.(map[string]any)
+	if !ok {
+		return meta
+	}
+	out := cloneAnyMap(current)
+	delete(out, entitlementContextKey)
+	delete(out, mcpSandboxStateCapability)
+	delete(out, mcpSandboxStateMetaCapability)
+	delete(out, mcpSandboxLauncherMetaKey)
+	return out
 }
 
 // permissionProfileJSONForServer serializes the authority published for the
@@ -3207,10 +4229,14 @@ func (s *MCPService) serverConfigIncludingDisabled(name string) (ServerConfig, b
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	name = strings.TrimSpace(name)
-	if config, ok := s.configs[name]; ok {
+	key, keyOK := s.serverKeyLocked(name)
+	if !keyOK {
+		key = name
+	}
+	if config, ok := s.configs[key]; ok {
 		return cloneServerConfig(&config), true
 	}
-	if config, ok := s.disabledConfigs[name]; ok {
+	if config, ok := s.disabledConfigs[key]; ok {
 		return cloneServerConfig(&config), true
 	}
 	return ServerConfig{}, false
@@ -3222,11 +4248,33 @@ func (s *MCPService) serverConfig(name string) (ServerConfig, bool) {
 	if s.configs == nil {
 		return ServerConfig{}, false
 	}
-	config, ok := s.configs[name]
-	if !ok || !config.Enabled {
+	key, ok := s.serverKeyLocked(name)
+	if !ok {
+		return ServerConfig{}, false
+	}
+	config := s.configs[key]
+	if !config.Enabled {
 		return ServerConfig{}, false
 	}
 	return cloneServerConfig(&config), true
+}
+
+// serverConfigForScope resolves one (name, optional environment) reference to
+// the registration key and its enabled config. Rust #61257 routes an explicit
+// environment selector to that exact registration while an omitted selector
+// keeps the legacy first-registration lookup.
+func (s *MCPService) serverConfigForScope(name string, environmentID *string) (string, ServerConfig, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key, ok := s.serverKeyForEnvironmentLocked(name, environmentID)
+	if !ok {
+		return "", ServerConfig{}, false
+	}
+	config, ok := s.configs[key]
+	if !ok || !config.Enabled {
+		return "", ServerConfig{}, false
+	}
+	return key, cloneServerConfig(&config), true
 }
 
 // ServerConfigForServer returns the effective runtime configuration for an
@@ -3246,11 +4294,15 @@ func (s *MCPService) ResolvedServerForServer(name string) (ResolvedServer, bool)
 	name = strings.TrimSpace(name)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	config, ok := s.configs[name]
-	if !ok || !config.Enabled {
+	key, ok := s.serverKeyLocked(name)
+	if !ok {
 		return ResolvedServer{}, false
 	}
-	status, ok := s.servers[name]
+	config := s.configs[key]
+	if !config.Enabled {
+		return ResolvedServer{}, false
+	}
+	status, ok := s.servers[key]
 	if !ok {
 		return ResolvedServer{}, false
 	}
@@ -3278,7 +4330,56 @@ func (s *MCPService) serverEnvironmentID(server string) string {
 	return strings.TrimSpace(config.EffectiveEnvironmentID())
 }
 
+// mcpStatusEnvironmentID reports the registration scope a status belongs to.
+// Thread-wide and local registrations keep the field unset so older clients see
+// the same shape (Rust #61257).
+func mcpStatusEnvironmentID(config *ServerConfig) *string {
+	if config == nil {
+		return nil
+	}
+	environmentID := strings.TrimSpace(config.EffectiveEnvironmentID())
+	if environmentID == "" || environmentID == DefaultMCPServerEnvironmentID {
+		return nil
+	}
+	return &environmentID
+}
+
+// mcpEnvironmentSelectorError rejects an explicit environmentId that does not
+// name the registration the request resolved (Rust #61257). Omitting the
+// selector keeps the historical name-only routing.
+func mcpEnvironmentSelectorError(registered string, selector *string) error {
+	if selector == nil {
+		return nil
+	}
+	requested := strings.TrimSpace(*selector)
+	if requested == "" {
+		return nil
+	}
+	if requested != strings.TrimSpace(registered) {
+		return invalidMCPRequest("mcp server is not registered in environment " + requested)
+	}
+	return nil
+}
+
+// mcpEnvironmentSelectorRegistrationError reports an explicit environment
+// selector that matches no registration of the requested server. Rust #61257
+// answers such a call with "unknown MCP server"; an omitted selector keeps the
+// legacy name-only path and therefore never fails here.
+func mcpEnvironmentSelectorRegistrationError(server string, selector *string) error {
+	if selector == nil || strings.TrimSpace(*selector) == "" {
+		return nil
+	}
+	return invalidMCPRequest("unknown MCP server `" + strings.TrimSpace(server) + "` in environment `" + strings.TrimSpace(*selector) + "`")
+}
+
 func (s *MCPService) listInventoryForConfig(name string, config *ServerConfig, threadID string, skipResourceTemplates bool) (*stdioInventory, error) {
+	return s.listStatusInventory(name, config, threadID, true, skipResourceTemplates)
+}
+
+// listStatusInventory lists one server for a status read, skipping the resource
+// and template listings a ToolsAndAuthOnly read does not publish (Rust
+// McpSnapshotDetail).
+func (s *MCPService) listStatusInventory(name string, config *ServerConfig, threadID string, includeInventory bool, skipResourceTemplates bool) (*stdioInventory, error) {
 	// Rust #48143: an executor-discovered declaration may only reach a remote
 	// HTTP transport that needs no host environment headers, helpers or bearer
 	// tokens, and the rejection happens before any host value is read.
@@ -3290,10 +4391,10 @@ func (s *MCPService) listInventoryForConfig(name string, config *ServerConfig, t
 		if err := ValidateServerAuth(name, config); err != nil {
 			return nil, err
 		}
-		return listMCPHTTPInventoryWithOptions(s.httpClientForServer(name, config), name, threadID, roots, skipResourceTemplates)
+		return listMCPHTTPInventoryWithDetail(s.httpClientForServer(name, config), name, threadID, roots, includeInventory, skipResourceTemplates)
 	}
 	if config != nil && strings.TrimSpace(config.Command) != "" {
-		return listMCPStdioInventoryWithOptions(s.stdioClientForServer(name, config), name, threadID, roots, skipResourceTemplates)
+		return listMCPStdioInventoryWithDetail(s.stdioClientForServer(name, config), name, threadID, roots, includeInventory, skipResourceTemplates)
 	}
 	return listMCPInventory(config)
 }
@@ -3314,6 +4415,7 @@ func (s *MCPService) httpClientForServer(name string, config *ServerConfig) *htt
 	if s.httpClients == nil {
 		s.httpClients = map[string]*cachedMCPHTTPClient{}
 	}
+	s.markStartupRequestedLocked(name)
 	openAIForm := s.openAIForm
 	userVerification := s.serverAllowsUserVerificationLocked(name)
 	sharedHTTPClient := s.sharedHTTPClient
@@ -3403,11 +4505,33 @@ func mcpConnectionCacheKeyWithFeatures(config *ServerConfig, openAIForm bool, us
 	// reconnect cannot reuse a host-credential connection for an executor-only
 	// declaration (it is `json:"-"` and therefore not in the marshalled config).
 	credentialPolicy := EffectiveCredentialPolicy(config.CredentialPolicy)
+	// Rust #65700: an already admitted enterprise registration is recreated under
+	// the storage policy in force, so a policy change cannot leave a connection
+	// reading, writing, or starting a sign-in the host just disabled. The policy
+	// is `json:"-"` like the credential policy, so it is keyed explicitly.
+	emaStore := ""
+	if config.Auth == ServerAuthEMAAuth {
+		emaStore = string(config.OAuthCredentialsStoreMode)
+	}
 	data, err := json.Marshal(cloned)
 	if err != nil {
-		return fmt.Sprintf("%#v|openaiForm=%t|userVerification=%t|requestAuth=%t|protocolMode=%d|readOnlyTools=%t|credentialPolicy=%s", cloned, openAIForm, userVerification, applyHTTPRequest, config.ProtocolMode, config.RequiresReadOnlyTools, credentialPolicy)
+		return fmt.Sprintf("%#v|openaiForm=%t|userVerification=%t|requestAuth=%t|protocolMode=%d|readOnlyTools=%t|credentialPolicy=%s|emaStore=%s", cloned, openAIForm, userVerification, applyHTTPRequest, config.ProtocolMode, config.RequiresReadOnlyTools, credentialPolicy, emaStore)
 	}
-	key := fmt.Sprintf("%s|openaiForm=%t|userVerification=%t|requestAuth=%t|protocolMode=%d|readOnlyTools=%t|credentialPolicy=%s", data, openAIForm, userVerification, applyHTTPRequest, config.ProtocolMode, config.RequiresReadOnlyTools, credentialPolicy)
+	key := fmt.Sprintf("%s|openaiForm=%t|userVerification=%t|requestAuth=%t|protocolMode=%d|readOnlyTools=%t|credentialPolicy=%s|emaStore=%s", data, openAIForm, userVerification, applyHTTPRequest, config.ProtocolMode, config.RequiresReadOnlyTools, credentialPolicy, emaStore)
+	key += "|appsOwner=" + config.appsDiscoveryOwner
+	if config.RequestAuthSession != nil {
+		// Rust #63532: the in-process provider and its bound owner are part of
+		// the connection identity. A credential refresh keeps the same scope, so
+		// the connection survives it; an owner change moves the scope and
+		// rebuilds the connection.
+		key += "|requestAuth=" + config.RequestAuthSession.Scope() + "|current=" + config.RequestAuthSession.CurrentScope()
+	}
+
+	if config.RequestHook != nil {
+		// Rust #65608: a different hook may carry another thread's context, so
+		// replacing it requires a new connection.
+		key += "|requestHook=" + config.RequestHook.Identity()
+	}
 	for _, reference := range mcpReferencedEnvironmentVariables(config) {
 		key += "\x1f" + reference
 	}
@@ -3493,6 +4617,7 @@ func (s *MCPService) stdioClientForServer(name string, config *ServerConfig) *st
 	if s.stdioClients == nil {
 		s.stdioClients = map[string]*cachedMCPStdioClient{}
 	}
+	s.markStartupRequestedLocked(name)
 	openAIForm := s.openAIForm
 	userVerification := s.serverAllowsUserVerificationLocked(name)
 	authChanges := s.authChangeSource
@@ -3667,7 +4792,11 @@ func (s *MCPService) serverAllowsUserVerification(serverName string) bool {
 }
 
 func (s *MCPService) serverAllowsUserVerificationLocked(serverName string) bool {
-	return mcpServerAllowsUserVerification(s.servers, serverName, s.userVerification)
+	key, ok := s.serverKeyLocked(serverName)
+	if !ok {
+		key = strings.TrimSpace(serverName)
+	}
+	return mcpServerAllowsUserVerification(s.servers, key, s.userVerification)
 }
 
 func mcpServerAllowsUserVerification(servers map[string]MCPServerStatus, serverName string, userVerification bool) bool {
@@ -3724,14 +4853,15 @@ func (s *MCPService) oauthLoginCompletionHandler() MCPOAuthLoginCompletionHandle
 func (s *MCPService) requiredServerAvailable(name string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.required == nil || !s.required[name] {
+	key, keyOK := s.serverKeyLocked(name)
+	if !keyOK || s.required == nil || !s.required[key] {
 		return nil
 	}
-	config, configOK := s.configs[name]
+	config, configOK := s.configs[key]
 	if !configOK || !config.Enabled {
 		return invalidMCPRequest(fmt.Sprintf("required MCP server %q is not enabled", name))
 	}
-	status, statusOK := s.servers[name]
+	status, statusOK := s.servers[key]
 	if !statusOK {
 		return invalidMCPRequest(fmt.Sprintf("required MCP server %q is missing", name))
 	}
@@ -3776,7 +4906,7 @@ func (s *MCPService) authStatusForConfig(name string, config *ServerConfig) MCPA
 		}
 		return MCPAuthUnsupported
 	}
-	if config.ApplyHTTPRequest != nil || configuredAuthorizationHeader(config) {
+	if config.ApplyHTTPRequest != nil || config.RequestAuthSession != nil || configuredAuthorizationHeader(config) {
 		return MCPAuthBearerToken
 	}
 	store := s.oauth
@@ -3992,7 +5122,9 @@ func cancelOAuthLogins(logins []*OAuthLoginServer) {
 func cloneMCPServerStatus(status MCPServerStatus) MCPServerStatus {
 	status.RuntimeStatus = cloneMCPConnectionStatus(status.RuntimeStatus)
 	status.PluginID = cloneStringPtr(status.PluginID)
+	status.EnvironmentID = cloneStringPtr(status.EnvironmentID)
 	status.HTTPOrigin = cloneStringPtr(status.HTTPOrigin)
+	status.HTTPURL = cloneRedactedStringPtr(status.HTTPURL)
 	status.ServerCapabilities = cloneMCPRawMessage(status.ServerCapabilities)
 	status.ToolListMeta = cloneMCPRawMessage(status.ToolListMeta)
 	status.FailureReason = cloneStringPtr(status.FailureReason)
@@ -4050,6 +5182,14 @@ func cloneMCPServerStatus(status MCPServerStatus) MCPServerStatus {
 		status.ResourceTemplates[i].Meta = cloneJSONValue(status.ResourceTemplates[i].Meta)
 	}
 	return status
+}
+
+func cloneRedactedStringPtr(value *RedactedString) *RedactedString {
+	if value == nil {
+		return nil
+	}
+	clone := *value
+	return &clone
 }
 
 func (s *MCPServerStatus) effectiveName() string {

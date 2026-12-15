@@ -4,6 +4,7 @@ package linuxsandbox
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -19,7 +20,6 @@ import (
 	"time"
 
 	"github.com/bmatcuk/doublestar/v4"
-	seccomp "github.com/elastic/go-seccomp-bpf"
 	json "github.com/goccy/go-json"
 	"github.com/landlock-lsm/go-landlock/landlock"
 	"github.com/spf13/pflag"
@@ -51,18 +51,6 @@ var proxyEnvKeys = map[string]bool{
 	"DOCKER_HTTP_PROXY":      true,
 	"DOCKER_HTTPS_PROXY":     true,
 }
-
-type linuxNetworkSeccompMode int
-
-const (
-	linuxNetworkSeccompNone linuxNetworkSeccompMode = iota
-	linuxNetworkSeccompRestricted
-	linuxNetworkSeccompProxyRouted
-	// linuxNetworkSeccompVmSocketRestricted mirrors the upstream
-	// `NetworkSeccompMode::VmSocketRestricted` mode: it denies `AF_VSOCK`
-	// sockets while leaving ordinary networking untouched.
-	linuxNetworkSeccompVmSocketRestricted
-)
 
 type linuxPermissionProfile struct {
 	Filesystem     *linuxFilesystemPolicy
@@ -118,8 +106,15 @@ type linuxSandboxCommand struct {
 	ManagedNetworkJSON    string
 	ManagedNetwork        *linuxManagedNetworkContext
 	ProxyRouteSpec        string
+	TransparentTCP        bool
+	TransparentTCPFDs     []int
 	NoProc                bool
-	Command               []string
+	// InheritPIDNamespace reuses the caller's PID namespace and `/proc`
+	// together (Rust #47989). Only trusted executor startup may select it; it
+	// omits `--unshare-pid` and `--as-pid-1`.
+	InheritPIDNamespace bool
+	Command             []string
+	callerPID           int
 }
 
 // managedNetworkEnabled reports whether the helper runs in managed-proxy mode.
@@ -133,12 +128,33 @@ func (cmd *linuxSandboxCommand) managedNetworkEnabled() bool {
 }
 
 func RunHelper(args []string, stdout, stderr io.Writer) int {
+	callerPID := os.Getppid()
 	_ = stdout
 	if len(args) > 0 {
 		switch args[0] {
-		case "--proxy-host-bridge":
-			if err := runProxyHostBridgeHelper(args[1:], os.Stdout); err != nil {
-				fmt.Fprintln(stderr, "codex-linux-sandbox proxy host bridge:", err)
+		case transparentTCPNamespaceArg:
+			// The trusted namespace stage receives the payload on fd 3 and the
+			// resolver on fd 4 from execTransparentTCPBubblewrap.
+			if err := runTransparentTCPNamespaceSetup(3); err != nil {
+				fmt.Fprintln(stderr, "codex-linux-sandbox transparent TCP setup:", err)
+				return 1
+			}
+			return 0
+		case proxyBwrapExecArg:
+			err := runProxyBwrapExec()
+			var childExit *linuxSandboxChildExit
+			if errors.As(err, &childExit) {
+				return linuxSandboxExitCode(childExit.status)
+			}
+			if err != nil {
+				fmt.Fprintln(stderr, "codex-linux-sandbox supervised bubblewrap:", err)
+				return 1
+			}
+			return 0
+		case mountCleanupSupervisorArg:
+			err := runMountCleanupSupervisor(args[1:])
+			if err != nil {
+				fmt.Fprintln(stderr, "codex-linux-sandbox mount cleanup supervisor:", err)
 				return 1
 			}
 			return 0
@@ -152,7 +168,12 @@ func RunHelper(args []string, stdout, stderr io.Writer) int {
 	}
 	cmd, err := parseLinuxSandboxCommand(args, stderr)
 	if err == nil {
+		cmd.callerPID = callerPID
 		err = runLinuxSandboxCommand(cmd)
+	}
+	var childExit *linuxSandboxChildExit
+	if errors.As(err, &childExit) {
+		return linuxSandboxExitCode(childExit.status)
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, "codex-linux-sandbox:", err)
@@ -174,7 +195,11 @@ func parseLinuxSandboxCommand(args []string, stderr io.Writer) (*linuxSandboxCom
 	flags.BoolVar(&cmd.AllowNetworkForProxy, "allow-network-for-proxy", false, "")
 	flags.StringVar(&cmd.ManagedNetworkJSON, "managed-network", "", "")
 	flags.StringVar(&cmd.ProxyRouteSpec, "proxy-route-spec", "", "")
+	flags.BoolVar(&cmd.TransparentTCP, "transparent-tcp", false, "")
+	flags.IntSliceVar(&cmd.TransparentTCPFDs, "transparent-tcp-fd", nil, "")
 	flags.BoolVar(&cmd.NoProc, "no-proc", false, "")
+	flags.BoolVar(&cmd.InheritPIDNamespace, "inherit-pid-namespace", false, "")
+	_ = flags.MarkHidden("inherit-pid-namespace")
 	if err := flags.Parse(args); err != nil {
 		return nil, err
 	}
@@ -214,41 +239,75 @@ func parseLinuxManagedNetworkContext(raw string) (*linuxManagedNetworkContext, e
 	return &context, nil
 }
 
-func runLinuxSandboxCommand(cmd *linuxSandboxCommand) error {
+// validateLinuxSandboxCommand applies the helper's startup cross-checks before
+// any sandbox stage runs.
+//
+// Transparent TCP is allowed with an inherited PID namespace (Rust #62100): it
+// then reuses the policy's procfs view and relies on relay readiness to prove
+// socket identities are visible before the command starts.
+func validateLinuxSandboxCommand(cmd *linuxSandboxCommand) error {
 	if cmd.ApplySeccompThenExec && cmd.UseLegacyLandlock {
 		return errors.New("--apply-seccomp-then-exec is incompatible with --use-legacy-landlock")
 	}
 	if err := ensureLegacyLandlockSupportsPolicy(cmd); err != nil {
 		return err
 	}
+	if cmd.TransparentTCP && (!cmd.managedNetworkEnabled() || cmd.UseLegacyLandlock || cmd.NoProc) {
+		return errors.New("transparent TCP requires managed networking, bubblewrap, and procfs")
+	}
+	if (len(cmd.TransparentTCPFDs) == 0) == (cmd.TransparentTCP && cmd.ApplySeccompThenExec) {
+		return errors.New("invalid transparent TCP namespace handoff")
+	}
+	return nil
+}
+
+func runLinuxSandboxCommand(cmd *linuxSandboxCommand) error {
+	if cmd.managedNetworkEnabled() && cmd.ManagedNetwork == nil {
+		cmd.ManagedNetwork = &linuxManagedNetworkContext{}
+	}
+	if err := validateLinuxSandboxCommand(cmd); err != nil {
+		return err
+	}
 	managedNetwork := cmd.managedNetworkEnabled()
+	routing := linuxProxyRoutingNone
+	if managedNetwork {
+		routing = linuxProxyRoutingExplicit
+		if cmd.TransparentTCP {
+			routing = linuxProxyRoutingTransparentTCP
+		}
+	}
 	if cmd.ApplySeccompThenExec {
+		var socksBridge *net.TCPAddr
 		if managedNetwork {
 			if strings.TrimSpace(cmd.ProxyRouteSpec) == "" {
 				return errors.New("managed proxy mode requires --proxy-route-spec")
 			}
-			if err := activateProxyRoutesInNetns(cmd.ProxyRouteSpec); err != nil {
+			var err error
+			socksBridge, err = activateProxyRoutesInNetns(cmd.ProxyRouteSpec, cmd.ManagedNetwork)
+			if err != nil {
 				return fmt.Errorf("error activating Linux proxy routing bridge: %w", err)
 			}
 		}
-		if err := applyLinuxPermissionProfile(cmd.PermissionProfile, cmd.SandboxPolicyCWD, false, managedNetwork, managedNetwork, cmd.ManagedNetwork); err != nil {
+		if cmd.TransparentTCP {
+			return runTransparentTCPWorkload(cmd, routing, socksBridge)
+		}
+		if err := applyLinuxPermissionProfile(cmd.PermissionProfile, cmd.SandboxPolicyCWD, false, managedNetwork, routing, cmd.ManagedNetwork); err != nil {
 			return fmt.Errorf("error applying Linux sandbox restrictions: %w", err)
 		}
 		return execvpInDir(cmd.Command, cmd.CommandCWD)
 	}
 	if cmd.PermissionProfile.Filesystem.hasFullDiskWriteAccess() && !cmd.PermissionProfile.Filesystem.hasDenyReadEntries() && !managedNetwork {
-		if err := applyLinuxPermissionProfile(cmd.PermissionProfile, cmd.SandboxPolicyCWD, false, managedNetwork, false, cmd.ManagedNetwork); err != nil {
+		if err := applyLinuxPermissionProfile(cmd.PermissionProfile, cmd.SandboxPolicyCWD, false, managedNetwork, linuxProxyRoutingNone, cmd.ManagedNetwork); err != nil {
 			return fmt.Errorf("error applying Linux sandbox restrictions: %w", err)
 		}
 		return execvpInDir(cmd.Command, cmd.CommandCWD)
 	}
 	if !cmd.UseLegacyLandlock {
 		if managedNetwork {
-			spec, err := prepareHostProxyRouteSpec()
-			if err != nil {
-				return fmt.Errorf("failed to prepare host proxy routing bridge: %w", err)
+			if cmd.TransparentTCP && len(cmd.ManagedNetwork.LoopbackPorts) == 0 {
+				return errors.New("transparent TCP proxy endpoint is outside the managed sandbox context")
 			}
-			cmd.ProxyRouteSpec = spec
+			return runManagedProxySandbox(context.Background(), cmd)
 		}
 		inner, err := buildInnerLinuxSandboxCommand(cmd)
 		if err != nil {
@@ -256,7 +315,7 @@ func runLinuxSandboxCommand(cmd *linuxSandboxCommand) error {
 		}
 		return execBubblewrap(cmd, inner)
 	}
-	if err := applyLinuxPermissionProfile(cmd.PermissionProfile, cmd.SandboxPolicyCWD, true, managedNetwork, false, cmd.ManagedNetwork); err != nil {
+	if err := applyLinuxPermissionProfile(cmd.PermissionProfile, cmd.SandboxPolicyCWD, true, managedNetwork, linuxProxyRoutingNone, cmd.ManagedNetwork); err != nil {
 		return fmt.Errorf("error applying legacy Linux sandbox restrictions: %w", err)
 	}
 	return execvpInDir(cmd.Command, cmd.CommandCWD)
@@ -528,7 +587,7 @@ func (p *linuxFilesystemPolicy) resolveForEnforcement(cwd string, expandGlobs bo
 		GlobScanMaxDepth:         p.GlobScanMaxDepth,
 		Projection:               sandboxpath.ProjectionLinuxMounts,
 		DecorateWritableRoots: func(roots []string) []sandboxpath.WritableRoot {
-			return sandboxpath.WritableRootsWithProtectedSubpaths(roots)
+			return sandboxpath.WritableRootsWithProtectedSubpathsForCwd(roots, cwd)
 		},
 	}
 	if expandGlobs {
@@ -795,11 +854,11 @@ func ensureLegacyLandlockSupportsPolicy(cmd *linuxSandboxCommand) error {
 	return nil
 }
 
-func applyLinuxPermissionProfile(profile *linuxPermissionProfile, cwd string, applyLandlockFS bool, allowNetworkForProxy bool, proxyRoutedNetwork bool, managedNetwork *linuxManagedNetworkContext) error {
+func applyLinuxPermissionProfile(profile *linuxPermissionProfile, cwd string, applyLandlockFS bool, allowNetworkForProxy bool, routing linuxProxyRouting, managedNetwork *linuxManagedNetworkContext) error {
 	if profile == nil {
 		return errors.New("missing permission profile")
 	}
-	mode := linuxNetworkSeccompModeForProfile(profile, allowNetworkForProxy, proxyRoutedNetwork)
+	mode := linuxNetworkSeccompModeForProfile(profile, allowNetworkForProxy, routing)
 	if mode != linuxNetworkSeccompNone {
 		if err := installLinuxNetworkSeccompFilter(mode, managedNetwork); err != nil {
 			return err
@@ -824,14 +883,18 @@ func applyLinuxPermissionProfile(profile *linuxPermissionProfile, cwd string, ap
 	return nil
 }
 
-func linuxNetworkSeccompModeFor(networkEnabled bool, allowNetworkForProxy bool, proxyRoutedNetwork bool) linuxNetworkSeccompMode {
+func linuxNetworkSeccompModeFor(networkEnabled bool, allowNetworkForProxy bool, routing linuxProxyRouting) linuxNetworkSeccompMode {
 	if networkEnabled && !allowNetworkForProxy {
 		return linuxNetworkSeccompNone
 	}
-	if proxyRoutedNetwork {
+	switch routing {
+	case linuxProxyRoutingTransparentTCP:
+		return linuxNetworkSeccompProxyRoutedTransparentTCP
+	case linuxProxyRoutingExplicit:
 		return linuxNetworkSeccompProxyRouted
+	default:
+		return linuxNetworkSeccompRestricted
 	}
-	return linuxNetworkSeccompRestricted
 }
 
 // linuxNetworkSeccompModeForProfile selects the seccomp filter for one
@@ -844,11 +907,11 @@ func linuxNetworkSeccompModeFor(networkEnabled bool, allowNetworkForProxy bool, 
 // sandbox, and under WSL2 it aliases the Windows interop socket even when
 // `/run/WSL` is masked. A policy with full disk write access keeps unrestricted
 // networking and installs no filter.
-func linuxNetworkSeccompModeForProfile(profile *linuxPermissionProfile, allowNetworkForProxy bool, proxyRoutedNetwork bool) linuxNetworkSeccompMode {
+func linuxNetworkSeccompModeForProfile(profile *linuxPermissionProfile, allowNetworkForProxy bool, routing linuxProxyRouting) linuxNetworkSeccompMode {
 	if profile == nil {
 		return linuxNetworkSeccompNone
 	}
-	if mode := linuxNetworkSeccompModeFor(profile.NetworkEnabled, allowNetworkForProxy, proxyRoutedNetwork); mode != linuxNetworkSeccompNone {
+	if mode := linuxNetworkSeccompModeFor(profile.NetworkEnabled, allowNetworkForProxy, routing); mode != linuxNetworkSeccompNone {
 		return mode
 	}
 	if !profile.Filesystem.hasFullDiskWriteAccess() {
@@ -864,78 +927,8 @@ func linuxNetworkSeccompModeForProfile(profile *linuxPermissionProfile, allowNet
 // `io_uring_setup`/`io_uring_enter`/`io_uring_register`, because io_uring can
 // create sockets (including `AF_VSOCK`) without going through `socket`.
 func installLinuxNetworkSeccompFilter(mode linuxNetworkSeccompMode, managedNetwork *linuxManagedNetworkContext) error {
-	groups := []seccomp.SyscallGroup{}
-	if mode != linuxNetworkSeccompVmSocketRestricted {
-		groups = append(groups, seccomp.SyscallGroup{Action: seccomp.ActionErrno, Names: []string{
-			"ptrace",
-			"process_vm_readv",
-			"process_vm_writev",
-		}})
-	}
-	groups = append(groups, seccomp.SyscallGroup{Action: seccomp.ActionErrno, Names: []string{
-		"io_uring_setup",
-		"io_uring_enter",
-		"io_uring_register",
-	}})
-	switch mode {
-	case linuxNetworkSeccompRestricted:
-		groups = append(groups,
-			seccomp.SyscallGroup{Action: seccomp.ActionErrno, Names: []string{
-				"connect",
-				"accept",
-				"accept4",
-				"bind",
-				"listen",
-				"getpeername",
-				"getsockname",
-				"shutdown",
-				"sendto",
-				"sendmmsg",
-				"recvmmsg",
-				"getsockopt",
-				"setsockopt",
-			}},
-			seccomp.SyscallGroup{Action: seccomp.ActionErrno, NamesWithCondtions: []seccomp.NameWithConditions{
-				{Name: "socket", Conditions: []seccomp.Condition{{Argument: 0, Operation: seccomp.NotEqual, Value: uint64(unix.AF_UNIX)}}},
-				{Name: "socketpair", Conditions: []seccomp.Condition{{Argument: 0, Operation: seccomp.NotEqual, Value: uint64(unix.AF_UNIX)}}},
-			}},
-		)
-	case linuxNetworkSeccompProxyRouted:
-		// IP sockets stay allowed inside the isolated namespace so the command
-		// can reach the local routing bridge. A standalone AF_UNIX socket is
-		// denied unless the effective managed-network policy grants
-		// `dangerously_allow_all_unix_sockets`; AF_UNIX socket pairs stay
-		// allowed either way (see the socketpair rule below).
-		deniedSocketFamilies := []seccomp.Condition{
-			{Argument: 0, Operation: seccomp.NotEqual, Value: uint64(unix.AF_INET)},
-			{Argument: 0, Operation: seccomp.NotEqual, Value: uint64(unix.AF_INET6)},
-		}
-		if managedNetwork != nil && managedNetwork.DangerouslyAllowAllUnixSockets {
-			deniedSocketFamilies = append(deniedSocketFamilies, seccomp.Condition{Argument: 0, Operation: seccomp.NotEqual, Value: uint64(unix.AF_UNIX)})
-		}
-		groups = append(groups,
-			seccomp.SyscallGroup{Action: seccomp.ActionErrno, NamesWithCondtions: []seccomp.NameWithConditions{
-				{Name: "socket", Conditions: deniedSocketFamilies},
-				{Name: "socketpair", Conditions: []seccomp.Condition{{Argument: 0, Operation: seccomp.NotEqual, Value: uint64(unix.AF_UNIX)}}},
-			}},
-		)
-	case linuxNetworkSeccompVmSocketRestricted:
-		// Deny only the VM socket family; every other family, including
-		// `AF_UNIX`, keeps the behaviour of an unrestricted network policy.
-		groups = append(groups, seccomp.SyscallGroup{Action: seccomp.ActionErrno, NamesWithCondtions: []seccomp.NameWithConditions{
-			{Name: "socket", Conditions: []seccomp.Condition{{Argument: 0, Operation: seccomp.Equal, Value: uint64(unix.AF_VSOCK)}}},
-			{Name: "socketpair", Conditions: []seccomp.Condition{{Argument: 0, Operation: seccomp.Equal, Value: uint64(unix.AF_VSOCK)}}},
-		}})
-	}
-	filter := seccomp.Filter{
-		NoNewPrivs: true,
-		Flag:       seccomp.FilterFlagTSync,
-		Policy: seccomp.Policy{
-			DefaultAction: seccomp.ActionAllow,
-			Syscalls:      groups,
-		},
-	}
-	if err := seccomp.LoadFilter(filter); err != nil {
+	groups := networkSeccompGroups(mode, managedNetwork != nil && managedNetwork.DangerouslyAllowAllUnixSockets)
+	if err := loadNetworkSeccomp(groups); err != nil {
 		return fmt.Errorf("failed to load seccomp filter: %w", err)
 	}
 	return nil
@@ -956,6 +949,11 @@ func buildInnerLinuxSandboxCommand(cmd *linuxSandboxCommand) ([]string, error) {
 		"--command-cwd", cmd.CommandCWD,
 		"--permission-profile", cmd.PermissionProfileJSON,
 		"--apply-seccomp-then-exec",
+	}
+	if cmd.InheritPIDNamespace {
+		// The inner stage runs inside the inherited namespace, so it must not
+		// recreate the procfs or the PID namespace (Rust #47989).
+		inner = append([]string{inner[0], "--inherit-pid-namespace"}, inner[1:]...)
 	}
 	if cmd.managedNetworkEnabled() {
 		inner = append(inner, "--allow-network-for-proxy")
@@ -980,17 +978,79 @@ func execBubblewrap(cmd *linuxSandboxCommand, inner []string) error {
 	if !launcher.available() {
 		return bwrapUnavailableError()
 	}
+	if cmd.TransparentTCP && launcher.Bundled {
+		// Rust #61372 requires a supported distro bubblewrap on PATH because the
+		// private namespace stage execs it after dropping capabilities.
+		return errors.New("transparent TCP requires a supported distro bubblewrap on PATH")
+	}
+	mountProc := !cmd.NoProc && !cmd.InheritPIDNamespace
+	if mountProc && !cmd.TransparentTCP {
+		supported, err := preflightProcMountSupport(cmd, launcher)
+		if err != nil {
+			return err
+		}
+		mountProc = supported
+	}
+	plan, err := buildBubblewrapArgs(cmd, inner, mountProc)
+	if err != nil {
+		return err
+	}
+	defer plan.close()
+	args := plan.args
+	args, err = applyInnerCommandArgv0(args, launcher.SupportsArgv0, os.Args[0])
+	if err != nil {
+		return err
+	}
+	if cmd.TransparentTCP {
+		resolver, target, err := prepareTransparentTCPResolverMount(cmd)
+		if err != nil {
+			return err
+		}
+		args, dataFiles, err := preserveTransparentTCPDataFiles(args, plan.dataFDs)
+		if err != nil {
+			_ = resolver.Close()
+			return err
+		}
+		defer func() {
+			for _, file := range dataFiles {
+				_ = file.Close()
+			}
+		}()
+		args, err = insertTransparentTCPResolverArgs(args, target)
+		if err != nil {
+			_ = resolver.Close()
+			return err
+		}
+		return execTransparentTCPBubblewrap(launcher.Program, args, resolver, dataFiles)
+	}
+	makeFilesInheritable(plan.dataFDs)
+	if launcher.Bundled {
+		return execBundledBwrap(launcher.Program, args, os.Environ())
+	}
+	return unix.Exec(launcher.Program, args, os.Environ())
+}
+
+func buildBubblewrapArgs(cmd *linuxSandboxCommand, inner []string, mountProc bool) (*bwrapPlan, error) {
 	var dataFDs []int
+	complete := false
 	defer func() {
+		if complete {
+			return
+		}
 		for _, fd := range dataFDs {
 			_ = unix.Close(fd)
 		}
 	}()
-	args := []string{"bwrap", "--die-with-parent", "--unshare-pid"}
-	if !cmd.NoProc {
+	// PID inheritance reuses the caller's PID namespace, so neither the
+	// namespace nor a fresh procfs may be requested (Rust #47989).
+	args := []string{"bwrap", "--die-with-parent"}
+	if !cmd.InheritPIDNamespace {
+		args = append(args, "--unshare-pid")
+	}
+	if mountProc {
 		args = append(args, "--proc", "/proc")
 	}
-	if !cmd.PermissionProfile.NetworkEnabled || cmd.managedNetworkEnabled() {
+	if !cmd.PermissionProfile.NetworkEnabled || (cmd.managedNetworkEnabled() && !cmd.TransparentTCP) {
 		args = append(args, "--unshare-net")
 	}
 	fs := cmd.PermissionProfile.Filesystem
@@ -998,7 +1058,7 @@ func execBubblewrap(cmd *linuxSandboxCommand, inner []string) error {
 	if fs != nil && !fs.hasFullDiskWriteAccess() {
 		duplicate, err := wslgDuplicateRootPresent()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if duplicate {
 			wslgMask = true
@@ -1013,7 +1073,7 @@ func execBubblewrap(cmd *linuxSandboxCommand, inner []string) error {
 				paths = append(paths, executable)
 			}
 			if err := ensureNoWSLGDistroAlias(paths...); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
@@ -1036,8 +1096,14 @@ func execBubblewrap(cmd *linuxSandboxCommand, inner []string) error {
 		// The empty root hides every mount made before it, including the
 		// caller's `--proc /proc`, so re-issue that mount here; upstream mounts
 		// the fresh procfs after the filesystem arguments (`bwrap.rs:377-381`).
-		if !cmd.NoProc {
+		if mountProc {
 			args = append(args, "--proc", "/proc")
+		}
+		if cmd.InheritPIDNamespace && fs != nil && fs.includePlatformDefaults() && !containsPath(readRoots, "/proc") {
+			// Reuse the caller's procfs including its submount masks. Binding it
+			// with the other read roots keeps explicit deny rules winning.
+			readRoots = append(readRoots, "/proc")
+			sort.Strings(readRoots)
 		}
 		for _, root := range readRoots {
 			if _, err := os.Stat(root); err != nil {
@@ -1081,12 +1147,12 @@ func execBubblewrap(cmd *linuxSandboxCommand, inner []string) error {
 	if fs != nil {
 		unreadableRoots, err := fs.unreadableRoots(cmd.SandboxPolicyCWD)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		for _, path := range unreadableRoots {
 			fd, err := appendUnreadableRootBwrapArgs(&args, path)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if fd >= 0 {
 				dataFDs = append(dataFDs, fd)
@@ -1097,7 +1163,7 @@ func execBubblewrap(cmd *linuxSandboxCommand, inner []string) error {
 		}
 	}
 	if wslgMask {
-		args = append(args, wslgMaskArgs(wslgMaskedByAncestor, cmd.NoProc, pathIsDirectory(wslInteropDir))...)
+		args = append(args, wslgMaskArgs(wslgMaskedByAncestor, !mountProc, pathIsDirectory(wslInteropDir))...)
 	}
 	// Rust #45984: filesystem-restricted sandboxes must not reach the
 	// privileged app-server control sockets. Mask the fixed user-owned
@@ -1105,15 +1171,15 @@ func execBubblewrap(cmd *linuxSandboxCommand, inner []string) error {
 	if fs != nil && !fs.hasFullDiskWriteAccess() {
 		daemonDirectory, err := codexuds.PrepareSharedDaemonSocketDirectory()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		device, mountID, filesystem, err := daemonSocketIdentity(daemonDirectory)
 		if err != nil {
-			return fmt.Errorf("cannot establish app-server socket mount isolation: %w", err)
+			return nil, fmt.Errorf("cannot establish app-server socket mount isolation: %w", err)
 		}
 		mountinfo, err := os.ReadFile("/proc/self/mountinfo")
 		if err != nil {
-			return fmt.Errorf("cannot establish app-server socket mount isolation: %w", err)
+			return nil, fmt.Errorf("cannot establish app-server socket mount isolation: %w", err)
 		}
 		// The WSLg duplicate view is masked separately below, so an alias there is
 		// not exposed. Rust only passes masked_root when the WSLg distro mask is
@@ -1123,7 +1189,7 @@ func execBubblewrap(cmd *linuxSandboxCommand, inner []string) error {
 			maskedRoot = wslgDistroRoot
 		}
 		if err := validateDaemonSocketMountIsolation(daemonDirectory, device, filesystem, mountID, mountinfo, maskedRoot); err != nil {
-			return err
+			return nil, err
 		}
 		args = append(args, "--tmpfs", daemonDirectory)
 		// WSLg exposes a second view of the host root under
@@ -1132,22 +1198,15 @@ func execBubblewrap(cmd *linuxSandboxCommand, inner []string) error {
 			args = append(args, "--tmpfs", filepath.Join("/mnt/wslg/distro", strings.TrimPrefix(daemonDirectory, "/")))
 		}
 	}
-	args = appendWSLInteropMaskArgs(args, cmd.NoProc, !fs.hasFullDiskWriteAccess(), wslInteropDir)
+	args = appendWSLInteropMaskArgs(args, !mountProc, !fs.hasFullDiskWriteAccess(), wslInteropDir)
 	args = append(args, "--chdir", cmd.CommandCWD, "--")
 	args = append(args, inner...)
 	// Bubblewrap semantics: unsharing the pid namespace makes the sandboxed
 	// process PID 1, and the inner stage must report the canonical sandbox name
 	// (or run through this CLI's argv[0] when the launcher predates --argv0).
 	args = injectAsPid1(args)
-	args, err := applyInnerCommandArgv0(args, launcher.SupportsArgv0, os.Args[0])
-	if err != nil {
-		return err
-	}
-	makeFilesInheritable(dataFDs)
-	if launcher.Bundled {
-		return execBundledBwrap(launcher.Program, args, os.Environ())
-	}
-	return unix.Exec(launcher.Program, args, os.Environ())
+	complete = true
+	return &bwrapPlan{args: args, dataFDs: dataFDs}, nil
 }
 
 // linuxSandboxPathWithin reports whether path sits inside one of the roots the
@@ -1219,7 +1278,7 @@ func appendUnreadableRootBwrapArgs(args *[]string, path string) (int, error) {
 	} else if err != nil {
 		return -1, err
 	}
-	fd, err := unix.MemfdCreate("codex-deny-read-empty", 0)
+	fd, err := unix.MemfdCreate("codex-deny-read-empty", unix.MFD_CLOEXEC)
 	if err != nil {
 		return -1, fmt.Errorf("create deny-read empty file descriptor: %w", err)
 	}
@@ -1276,52 +1335,13 @@ type plannedProxyRoute struct {
 	Endpoint string
 }
 
-func prepareHostProxyRouteSpec() (string, error) {
-	routes, hasProxyConfig := planProxyRoutesFromEnv()
-	if len(routes) == 0 {
-		if hasProxyConfig {
-			return "", errors.New("managed proxy mode requires parseable loopback proxy endpoints")
-		}
-		return "", errors.New("managed proxy mode requires proxy environment variables")
-	}
-	socketDir, err := createProxySocketDir()
-	if err != nil {
-		return "", err
-	}
-	endpointToUDS := map[string]string{}
-	nextIndex := 0
-	for _, route := range routes {
-		if _, ok := endpointToUDS[route.Endpoint]; ok {
-			continue
-		}
-		udsPath := filepath.Join(socketDir, fmt.Sprintf("proxy-route-%d.sock", nextIndex))
-		nextIndex++
-		if err := spawnProxyBridgeProcess("--proxy-host-bridge", route.Endpoint, udsPath); err != nil {
-			return "", err
-		}
-		endpointToUDS[route.Endpoint] = udsPath
-	}
-	spec := proxyRouteSpec{}
-	for _, route := range routes {
-		spec.Routes = append(spec.Routes, proxyRouteEntry{
-			EnvKey:  route.EnvKey,
-			UDSPath: endpointToUDS[route.Endpoint],
-		})
-	}
-	data, err := json.Marshal(&spec)
-	if err != nil {
-		return "", err
-	}
-	return string(data), nil
-}
-
-func activateProxyRoutesInNetns(serializedSpec string) error {
+func activateProxyRoutesInNetns(serializedSpec string, context *linuxManagedNetworkContext) (*net.TCPAddr, error) {
 	var spec proxyRouteSpec
 	if err := json.Unmarshal([]byte(serializedSpec), &spec); err != nil {
-		return err
+		return nil, err
 	}
-	if len(spec.Routes) == 0 {
-		return errors.New("proxy routing spec contained no routes")
+	if (len(spec.Routes) == 0) != (len(context.LoopbackPorts) == 0) {
+		return nil, errors.New("proxy routes do not match the managed loopback port policy")
 	}
 	portByUDS := map[string]uint16{}
 	for _, route := range spec.Routes {
@@ -1330,27 +1350,38 @@ func activateProxyRoutesInNetns(serializedSpec string) error {
 		}
 		port, err := spawnProxyLocalBridge(route.UDSPath)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		portByUDS[route.UDSPath] = port
 	}
+	var socksBridge *net.TCPAddr
 	for _, route := range spec.Routes {
 		original := os.Getenv(route.EnvKey)
 		if strings.TrimSpace(original) == "" {
-			return fmt.Errorf("missing proxy env key %s", route.EnvKey)
+			return nil, fmt.Errorf("missing proxy env key %s", route.EnvKey)
 		}
 		rewritten, err := rewriteProxyEnvValue(original, portByUDS[route.UDSPath])
 		if err != nil {
-			return fmt.Errorf("could not rewrite proxy URL for env key %s: %w", route.EnvKey, err)
+			return nil, fmt.Errorf("could not rewrite proxy URL for env key %s: %w", route.EnvKey, err)
+		}
+		if route.EnvKey == "ALL_PROXY" {
+			if parsed, parseErr := url.Parse(rewritten); parseErr == nil {
+				scheme := strings.ToLower(parsed.Scheme)
+				if scheme == "socks5" || scheme == "socks5h" {
+					if parsedPort, portErr := strconv.Atoi(parsed.Port()); portErr == nil {
+						socksBridge = &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: parsedPort}
+					}
+				}
+			}
 		}
 		if err := os.Setenv(route.EnvKey, rewritten); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return socksBridge, nil
 }
 
-func planProxyRoutesFromEnv() ([]plannedProxyRoute, bool) {
+func planProxyRoutesFromEnv(loopbackPorts []uint16) ([]plannedProxyRoute, bool, error) {
 	var routes []plannedProxyRoute
 	hasProxyConfig := false
 	for _, entry := range os.Environ() {
@@ -1367,9 +1398,30 @@ func planProxyRoutesFromEnv() ([]plannedProxyRoute, bool) {
 		if !ok {
 			continue
 		}
+		_, portText, err := net.SplitHostPort(endpoint)
+		if err != nil {
+			return nil, hasProxyConfig, err
+		}
+		port, err := strconv.ParseUint(portText, 10, 16)
+		if err != nil {
+			return nil, hasProxyConfig, err
+		}
+		if len(loopbackPorts) == 0 {
+			continue
+		}
+		allowed := false
+		for _, granted := range loopbackPorts {
+			if granted == uint16(port) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return nil, hasProxyConfig, errors.New("proxy endpoint is outside the managed sandbox context")
+		}
 		routes = append(routes, plannedProxyRoute{EnvKey: key, Endpoint: endpoint})
 	}
-	return routes, hasProxyConfig
+	return routes, hasProxyConfig, nil
 }
 
 func cutEnv(entry string) (string, string, bool) {
@@ -1477,29 +1529,6 @@ func proxySocketParentDir() string {
 	return "/tmp"
 }
 
-func spawnProxyBridgeProcess(mode string, firstArg string, secondArg string) error {
-	bridgePath := os.Args[0]
-	cmd := exec.Command(bridgePath, mode, firstArg, secondArg)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	reader := bufio.NewReader(stdout)
-	line, err := reader.ReadString('\n')
-	if err != nil {
-		_ = cmd.Process.Kill()
-		return err
-	}
-	if strings.TrimSpace(line) != "ready" {
-		_ = cmd.Process.Kill()
-		return fmt.Errorf("proxy bridge did not acknowledge readiness")
-	}
-	return nil
-}
-
 func spawnProxyLocalBridge(udsPath string) (uint16, error) {
 	bridgePath := os.Args[0]
 	cmd := exec.Command(bridgePath, "--proxy-local-bridge", udsPath)
@@ -1541,40 +1570,6 @@ func watchBridgeParent() {
 			}
 		}
 	}()
-}
-
-func runProxyHostBridgeHelper(args []string, stdout io.Writer) error {
-	if len(args) != 2 {
-		return errors.New("host bridge requires ENDPOINT and UDS_PATH")
-	}
-	watchBridgeParent()
-	endpoint := args[0]
-	udsPath := args[1]
-	_ = os.Remove(udsPath)
-	listener, err := net.Listen("unix", udsPath)
-	if err != nil {
-		return err
-	}
-	defer listener.Close()
-	if _, err := fmt.Fprintln(stdout, "ready"); err != nil {
-		return err
-	}
-	for {
-		unixConn, err := listener.Accept()
-		if err != nil {
-			return err
-		}
-		go func() {
-			defer unixConn.Close()
-			tcpConn, err := net.Dial("tcp", endpoint)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "codex-linux-sandbox host proxy bridge: dial %s: %v\n", endpoint, err)
-				return
-			}
-			defer tcpConn.Close()
-			proxyBidirectional(tcpConn, unixConn)
-		}()
-	}
 }
 
 func runProxyLocalBridgeHelper(args []string, stdout io.Writer) error {

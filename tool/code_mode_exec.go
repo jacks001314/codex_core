@@ -126,10 +126,20 @@ type codeModeExecExecutor struct {
 	guardianReviewMu sync.RWMutex
 	guardianReview   GuardianReviewFunc
 	messages         *CodeModeToolMessages
-	disableFallback  bool
-	warningEmitted   atomic.Bool
-	remoteCellsMu    sync.RWMutex
-	remoteCells      map[string]*Registry
+	// catalogFormat selects the ALL_TOOLS entry shape (Rust #64939).
+	catalogFormat CodeModeToolCatalogFormat
+	// signatureRenderer fills Spec.CodeModeSignature for a structured catalog.
+	// The renderer lives outside this package because rendering a signature needs
+	// the Code Mode description renderer.
+	signatureRenderer func(Spec) string
+	// descriptionAugmenter embeds the exec declaration in a legacy catalog
+	// entry's description (Rust `augment_tool_definition`). It is nil until the
+	// Code Mode renderer installs it.
+	descriptionAugmenter func(Spec) string
+	disableFallback   bool
+	warningEmitted    atomic.Bool
+	remoteCellsMu     sync.RWMutex
+	remoteCells       map[string]*Registry
 	// remoteCellOrigins retains the Responses item and conversation window that
 	// started each Code Mode cell (Rust `cell_originating_call`, #45409), so a
 	// nested call after a wait or a compaction still reports the cell's origin
@@ -290,6 +300,12 @@ const (
 type CodeModeSessionOptions struct {
 	CellExecutionLimits *CodeModeCellExecutionLimits
 	OutputTruncation    CodeModeOutputTruncation
+	// MCPResultDedup omits an MCP text fallback duplicating structuredContent
+	// when Code Mode prints the tool result (Rust #63540).
+	MCPResultDedup bool
+	// HeartbeatIntervalSeconds requests idle stream heartbeats from hosts that
+	// support them. Zero preserves the legacy wire behavior and disables them.
+	HeartbeatIntervalSeconds uint32
 }
 
 // CodeModeCellExecutionLimits mirrors Rust CodeModeSessionCellExecutionLimits.
@@ -305,6 +321,12 @@ type CodeModeRemoteSessionOptionsProvider interface {
 	NewSessionWithOptions(delegate CodeModeRemoteDelegate, options CodeModeSessionOptions) CodeModeRemoteSession
 }
 
+// CodeModeRemoteDefaultSessionOptionsProvider supplies provider-owned defaults
+// when Core overrides the heartbeat interval (Rust #61385).
+type CodeModeRemoteDefaultSessionOptionsProvider interface {
+	DefaultSessionOptions() CodeModeSessionOptions
+}
+
 // CodeModeRemoteOutputTruncation reports the output policy pinned by the
 // session's first successful open; providers that cannot negotiate it report
 // client truncation (Rust CodeModeSession::output_truncation).
@@ -313,12 +335,20 @@ type CodeModeRemoteOutputTruncation interface {
 }
 
 type CodeModeRemoteDelegate interface {
-	Invoke(context.Context, CodeModeRemoteNestedCall) (json.RawMessage, error)
+	Invoke(context.Context, CodeModeRemoteNestedCall) (CodeModeRemoteResult, error)
 	Notify(context.Context, string, string, string) error
 	// CellClosed releases the callback registration retained for a cell that the
 	// host closed on its own, so a yielded call's delegate does not outlive it
 	// (Rust #44865).
 	CellClosed(cellID string)
+}
+
+// CodeModeRemoteResult is one nested call's JSON value together with the
+// format the host must tag it with, mirroring Rust's
+// `ToolInvocationFuture<CodeModeToolResult>` (Rust #63540).
+type CodeModeRemoteResult struct {
+	Value  json.RawMessage
+	Format CodeModeToolResultFormat
 }
 
 type CodeModeRemoteNestedCall struct {
@@ -329,6 +359,19 @@ type CodeModeRemoteNestedCall struct {
 	Input             json.RawMessage
 }
 
+// CodeModeToolCatalogFormat selects how Code Mode presents tool metadata in
+// ALL_TOOLS (Rust code-mode-protocol `ToolCatalogFormat`, #64939). The legacy
+// shape exposes `{ name, description }` entries; the structured shape adds the
+// tool's TypeScript `signature`.
+type CodeModeToolCatalogFormat int
+
+const (
+	// CodeModeToolCatalogLegacy keeps the historical ALL_TOOLS entry shape.
+	CodeModeToolCatalogLegacy CodeModeToolCatalogFormat = iota
+	// CodeModeToolCatalogStructured exposes `{ name, description, signature }`.
+	CodeModeToolCatalogStructured
+)
+
 type CodeModeRemoteToolDefinition struct {
 	Name                string
 	ToolName            ToolName
@@ -337,6 +380,9 @@ type CodeModeRemoteToolDefinition struct {
 	InputSchema         json.RawMessage
 	InputSchemaMaxBytes int
 	OutputSchema        json.RawMessage
+	// Signature carries the rendered TypeScript signature for a structured
+	// ALL_TOOLS entry (Rust #64939).
+	Signature string
 }
 
 type CodeModeToolNameMetadata struct {
@@ -463,6 +509,20 @@ func NewCodeModeRuntime(provider CodeModeRemoteProvider, disableFallback bool) *
 // NewCodeModeRuntimeWithOptions creates a runtime whose remote host session
 // honors the requested session options (Rust create_session_with_options).
 func NewCodeModeRuntimeWithOptions(provider CodeModeRemoteProvider, disableFallback bool, options CodeModeSessionOptions) *CodeModeRuntime {
+	if options.HeartbeatIntervalSeconds != 0 {
+		if defaultsProvider, ok := provider.(CodeModeRemoteDefaultSessionOptionsProvider); ok {
+			defaults := defaultsProvider.DefaultSessionOptions()
+			defaults.HeartbeatIntervalSeconds = options.HeartbeatIntervalSeconds
+			if options.CellExecutionLimits != nil {
+				defaults.CellExecutionLimits = options.CellExecutionLimits
+			}
+			if options.OutputTruncation != "" {
+				defaults.OutputTruncation = options.OutputTruncation
+			}
+			defaults.MCPResultDedup = defaults.MCPResultDedup || options.MCPResultDedup
+			options = defaults
+		}
+	}
 	exec := &codeModeExecExecutor{
 		sessionOptions: options,
 		store:          map[string]json.RawMessage{}, cells: map[string]*codeModeCell{}, remoteCells: map[string]*Registry{},
@@ -503,6 +563,41 @@ func (r *CodeModeRuntime) Prewarm(ctx context.Context) error {
 }
 
 // SetCodeModeMessages installs the active model catalog's Code Mode overrides.
+// SetCodeModeToolCatalogFormat selects the ALL_TOOLS entry shape for this
+// session (Rust #64939's `ToolCatalogFormat`).
+func (r *CodeModeRuntime) SetCodeModeToolCatalogFormat(format CodeModeToolCatalogFormat) {
+	if r == nil || r.exec == nil {
+		return
+	}
+	r.exec.bindingMu.Lock()
+	r.exec.catalogFormat = format
+	r.exec.bindingMu.Unlock()
+}
+
+// SetCodeModeSignatureRenderer installs the renderer that fills
+// Spec.CodeModeSignature when the structured catalog format is active. A nil
+// renderer leaves every entry without a signature.
+func (r *CodeModeRuntime) SetCodeModeSignatureRenderer(render func(Spec) string) {
+	if r == nil || r.exec == nil {
+		return
+	}
+	r.exec.bindingMu.Lock()
+	r.exec.signatureRenderer = render
+	r.exec.bindingMu.Unlock()
+}
+
+// SetCodeModeDescriptionAugmenter installs the renderer that embeds the exec
+// declaration in each legacy catalog entry's description, the way Rust's
+// `augment_tool_definition` does. A nil renderer keeps descriptions verbatim.
+func (r *CodeModeRuntime) SetCodeModeDescriptionAugmenter(augment func(Spec) string) {
+	if r == nil || r.exec == nil {
+		return
+	}
+	r.exec.bindingMu.Lock()
+	r.exec.descriptionAugmenter = augment
+	r.exec.bindingMu.Unlock()
+}
+
 func (r *CodeModeRuntime) SetCodeModeMessages(messages *CodeModeToolMessages) {
 	if r == nil || r.exec == nil {
 		return
@@ -864,6 +959,10 @@ func (e *codeModeExecExecutor) Execute(ctx context.Context, invocation *Invocati
 	startedAt := time.Now().UTC()
 	var callCellID string
 	output, err := e.execute(ctx, invocation, &callCellID)
+	if output != nil {
+		// Rust CodeModeToolOutput::output_budget_applied is always true.
+		output.OutputBudgetApplied = true
+	}
 	// Rust's CodeModeToolCallGuard publishes the call's Completed fact when the
 	// handler returns, with the cell it ran in and its terminal status.
 	e.observeCodeModeCallCompletion(invocation.CallID, CodeModeExecToolName, &callCellID, startedAt, codeModeHostDurationFromOutput(output), codeModeCallStatusFor(ctx, output, err))
@@ -896,6 +995,9 @@ func (e *codeModeExecExecutor) execute(ctx context.Context, invocation *Invocati
 		var callErr *FunctionCallError
 		if AsFunctionCallError(remoteErr, &callErr) {
 			return nil, callErr
+		}
+		if errors.Is(remoteErr, context.Canceled) || errors.Is(remoteErr, context.DeadlineExceeded) || ctx.Err() != nil {
+			return nil, remoteErr
 		}
 		return nil, Fatal(fmt.Sprintf("code-mode remote host unavailable: %v", remoteErr))
 	}
@@ -997,7 +1099,7 @@ func (e *codeModeExecExecutor) executeRemote(ctx context.Context, invocation *In
 		}
 	}()
 	definitions := make([]CodeModeRemoteToolDefinition, 0)
-	for _, nested := range e.nestedToolsWithOrderedDescriptions() {
+	for _, nested := range e.catalogNestedTools(true) {
 		name := nested.name
 		spec := nested.spec
 		kind := PayloadFunction
@@ -1006,10 +1108,10 @@ func (e *codeModeExecExecutor) executeRemote(ctx context.Context, invocation *In
 			kind = PayloadCustom
 			inputSchema, _ = json.Marshal(map[string]any{"type": "grammar", "syntax": spec.Freeform.Syntax, "definition": spec.Freeform.Definition})
 		} else {
-			inputSchema, _ = json.Marshal(spec.InputSchema)
+			inputSchema, _ = json.Marshal(spec.CodeModeInput())
 		}
 		outputSchema, _ := json.Marshal(spec.OutputSchema)
-		definitions = append(definitions, CodeModeRemoteToolDefinition{Name: nested.globalName, ToolName: name, Description: spec.Description, Kind: kind, InputSchema: inputSchema, InputSchemaMaxBytes: spec.InputSchemaMaxBytes, OutputSchema: outputSchema})
+		definitions = append(definitions, CodeModeRemoteToolDefinition{Name: nested.globalName, ToolName: name, Description: spec.Description, Kind: kind, InputSchema: inputSchema, InputSchemaMaxBytes: spec.InputSchemaMaxBytes, OutputSchema: outputSchema, Signature: spec.CodeModeSignature})
 	}
 	yieldTimeMS := e.defaultExecYieldTimeMS()
 	if options.YieldTimeMS != nil {
@@ -1112,6 +1214,29 @@ func (e *codeModeExecExecutor) nestedToolsWithOrderedDescriptions() []codeModeNe
 	return e.nestedToolsOrdered(true)
 }
 
+// catalogNestedTools returns the ALL_TOOLS entries shaped for the session's
+// catalog format, mirroring Rust's `collect_code_mode_tool_definitions`: the
+// structured format exposes each tool's signature separately, while the legacy
+// format embeds the exec declaration in the description. Specs that already
+// carry a declaration keep it, so a pre-augmented tool is never doubled.
+func (e *codeModeExecExecutor) catalogNestedTools(orderDescriptions bool) []codeModeNestedTool {
+	nested := e.nestedToolsOrdered(orderDescriptions)
+	e.bindingMu.RLock()
+	format := e.catalogFormat
+	augment := e.descriptionAugmenter
+	e.bindingMu.RUnlock()
+	if format == CodeModeToolCatalogStructured || augment == nil {
+		return nested
+	}
+	for index := range nested {
+		if strings.Contains(nested[index].spec.Description, codeModeToolDeclarationSeparator) {
+			continue
+		}
+		nested[index].spec.Description = augment(nested[index].spec)
+	}
+	return nested
+}
+
 func (e *codeModeExecExecutor) nestedToolsOrdered(orderDescriptions bool) []codeModeNestedTool {
 	registry, nestedCommandTool := e.binding()
 	if registry == nil {
@@ -1120,6 +1245,8 @@ func (e *codeModeExecExecutor) nestedToolsOrdered(orderDescriptions bool) []code
 	e.bindingMu.RLock()
 	indirectPrefixes := e.indirectPrefixes
 	excludedNamespaces := e.excludedNamespaces
+	catalogFormat := e.catalogFormat
+	signatureRenderer := e.signatureRenderer
 	e.bindingMu.RUnlock()
 	names := registry.Names()
 	out := make([]codeModeNestedTool, 0, len(names))
@@ -1145,6 +1272,9 @@ func (e *codeModeExecExecutor) nestedToolsOrdered(orderDescriptions bool) []code
 		}
 		if indirectPrefixes != nil {
 			spec = indirectPrefixes.ApplyToSpec(spec)
+		}
+		if catalogFormat == CodeModeToolCatalogStructured && signatureRenderer != nil {
+			spec.CodeModeSignature = signatureRenderer(spec)
 		}
 		out = append(out, codeModeNestedTool{globalName: globalName, name: name, spec: spec})
 	}
@@ -1196,7 +1326,7 @@ func orderCodeModeToolDescription(toolDescription string, namespaceDescription s
 }
 
 func (e *codeModeExecExecutor) nestedToolsForInvocation(invocation *Invocation) []codeModeNestedTool {
-	nested := e.nestedToolsWithOrderedDescriptions()
+	nested := e.catalogNestedTools(true)
 	if invocation == nil || invocation.Context == nil {
 		return nested
 	}
@@ -1379,27 +1509,27 @@ func (d *codeModeRemoteDelegate) invocationForCell(cellID string, callID string)
 	return d.invocation(callID)
 }
 
-func (d *codeModeRemoteDelegate) Invoke(ctx context.Context, call CodeModeRemoteNestedCall) (json.RawMessage, error) {
+func (d *codeModeRemoteDelegate) Invoke(ctx context.Context, call CodeModeRemoteNestedCall) (CodeModeRemoteResult, error) {
 	if d == nil || d.exec == nil {
-		return nil, fmt.Errorf("code mode tool registry is unavailable")
+		return CodeModeRemoteResult{}, fmt.Errorf("code mode tool registry is unavailable")
 	}
 	// Rust #44866: a cell can outlive its turn, but a queued nested call whose
 	// originating step context was released must be cancelled rather than
 	// dispatched against the resuming turn's tools and approvals.
 	if d.exec.remoteCellClosed(strings.TrimSpace(call.CellID)) {
-		return nil, fmt.Errorf("%s", codeModeNestedToolCallCancelled)
+		return CodeModeRemoteResult{}, fmt.Errorf("%s", codeModeNestedToolCallCancelled)
 	}
 	parent := d.invocationForCell(call.CellID, call.RuntimeToolCallID)
 	if parent == nil {
-		return nil, fmt.Errorf("%s", codeModeNestedToolCallCancelled)
+		return CodeModeRemoteResult{}, fmt.Errorf("%s", codeModeNestedToolCallCancelled)
 	}
 	registry := d.exec.registryForRemoteCell(call.CellID)
 	if registry == nil {
-		return nil, fmt.Errorf("code mode tool registry is unavailable")
+		return CodeModeRemoteResult{}, fmt.Errorf("code mode tool registry is unavailable")
 	}
 	executor, ok := registry.Lookup(call.ToolName)
 	if !ok {
-		return nil, fmt.Errorf("tool %s not found", call.ToolName.Key())
+		return CodeModeRemoteResult{}, fmt.Errorf("tool %s not found", call.ToolName.Key())
 	}
 	payload := Payload{Kind: call.Kind}
 	if call.Kind == PayloadCustom {
@@ -1454,12 +1584,20 @@ func (d *codeModeRemoteDelegate) Invoke(ctx context.Context, call CodeModeRemote
 		}
 	}
 	if err != nil {
-		return nil, err
+		return CodeModeRemoteResult{}, err
 	}
 	if failure, failed := codeModeToolFailure(call.ToolName, out); failed {
-		return nil, fmt.Errorf("%s", failure)
+		return CodeModeRemoteResult{}, fmt.Errorf("%s", failure)
 	}
-	return json.Marshal(codeModeToolResult(out))
+	encoded, err := json.Marshal(codeModeToolResult(out))
+	if err != nil {
+		return CodeModeRemoteResult{}, err
+	}
+	result := CodeModeRemoteResult{Value: encoded}
+	if out != nil {
+		result.Format = out.CodeModeResultFormat
+	}
+	return result, nil
 }
 
 func (d *codeModeRemoteDelegate) Notify(_ context.Context, callID string, cellID string, text string) error {
@@ -1580,12 +1718,16 @@ func (e *codeModeExecExecutor) executeScript(ctx context.Context, invocation *In
 		}
 	}()
 	texts := make([]string, 0)
+	// markedResults holds the objects a nested call returned as an MCP result
+	// format, the Go form of Rust's private result marker: a script copy is a
+	// different object and prints its full JSON.
+	markedResults := make(map[*sobek.Object]struct{})
 	contentItems := make([]map[string]any, 0)
 	commands := make([]string, 0)
 	nestedOutputs := make([]string, 0)
 	exitCodes := make([]int, 0)
 	if err := runtime.Set("text", func(call sobek.FunctionCall) sobek.Value {
-		text := renderCodeModeValue(call.Argument(0))
+		text := renderCodeModeValue(call.Argument(0), e.sessionOptions.MCPResultDedup, markedResults)
 		texts = append(texts, text)
 		contentItems = append(contentItems, map[string]any{"type": "input_text", "text": text})
 		if cell != nil {
@@ -1602,7 +1744,7 @@ func (e *codeModeExecExecutor) executeScript(ctx context.Context, invocation *In
 		return nil, err
 	}
 	if err := runtime.Set("notify", func(call sobek.FunctionCall) sobek.Value {
-		text := renderCodeModeValue(call.Argument(0))
+		text := renderCodeModeValue(call.Argument(0), false, nil)
 		if notify, ok := invocation.Context["code_mode_notify"].(CodeModeNotifyFunc); ok {
 			notify(invocation.CallID, text)
 		}
@@ -1713,63 +1855,100 @@ func (e *codeModeExecExecutor) executeScript(ctx context.Context, invocation *In
 		return nil, err
 	}
 	nestedTools := e.nestedToolsForInvocation(invocation)
-	toolsObject := runtime.NewObject()
-	for _, nested := range nestedTools {
-		name := nested.name
-		spec := nested.spec
-		globalName := nested.globalName
-		toolName := name
-		toolSpec := spec
-		if err := toolsObject.Set(globalName, func(call sobek.FunctionCall) sobek.Value {
-			payload, err := nestedPayload(runtime, toolSpec, call)
-			if err != nil {
-				panic(runtime.ToValue(err.Error()))
+	// Rust #61845: `tools` and `ALL_TOOLS` are lazy data properties. Each cell
+	// builds its catalog on first read, keeps any mutations in that cell, and
+	// defines tool names as own data properties so inherited setters never run.
+	buildTools := func() (sobek.Value, error) {
+		toolsObject := runtime.NewObject()
+		for _, nested := range nestedTools {
+			name := nested.name
+			spec := nested.spec
+			globalName := nested.globalName
+			toolName := name
+			toolSpec := spec
+			function := func(call sobek.FunctionCall) sobek.Value {
+				payload, err := nestedPayload(runtime, toolSpec, call)
+				if err != nil {
+					panic(runtime.ToValue(err.Error()))
+				}
+				callID := fmt.Sprintf("%s-nested-%d", invocation.CallID, e.nextID.Add(1))
+				if pending >= codeModeMaxPendingCallbacks {
+					panic(runtime.ToValue(fmt.Sprintf("code-mode host exceeded the limit of %d pending delegate calls", codeModeMaxPendingCallbacks)))
+				}
+				promise, resolve, reject := runtime.NewPromise()
+				pending++
+				go func() {
+					nestedInvocation := &Invocation{CallID: callID, ToolName: toolName, Payload: payload, Context: cloneInvocationContext(invocation.Context), Source: "code_mode"}
+					// Rust #45535: the in-process dispatcher reports the child call
+					// with the cell it belongs to, when the invocation knows one.
+					cellID, _ := invocation.Context[CodeModeCellIDContextKey].(string)
+					e.observeCall(CodeModeCallObservation{
+						Kind:   CodeModeCallChildStarted,
+						CellID: strings.TrimSpace(cellID),
+						CallID: strings.TrimSpace(callID),
+					})
+					applySpecInvocationContext(nestedInvocation, toolSpec)
+					startedAt := time.Now().UTC()
+					if started, ok := invocation.Context["code_mode_nested_tool_started"].(CodeModeNestedToolStartedFunc); ok {
+						started(ctx, nestedInvocation, startedAt)
+					}
+					out, callErr := nestedRouter.Dispatch(ctx, nestedInvocation)
+					finishedAt := time.Now().UTC()
+					if completed, ok := invocation.Context["code_mode_nested_tool_completed"].(CodeModeNestedToolCompletedFunc); ok {
+						completed(ctx, nestedInvocation, out, callErr, startedAt, finishedAt)
+					}
+					select {
+					case completion <- codeModeToolCompletion{resolve: resolve, reject: reject, output: out, err: callErr, payload: payload, name: toolName}:
+					case <-ctx.Done():
+					}
+				}()
+				return runtime.ToValue(promise)
 			}
-			callID := fmt.Sprintf("%s-nested-%d", invocation.CallID, e.nextID.Add(1))
-			if pending >= codeModeMaxPendingCallbacks {
-				panic(runtime.ToValue(fmt.Sprintf("code-mode host exceeded the limit of %d pending delegate calls", codeModeMaxPendingCallbacks)))
+			// Rust builds the catalog with Object::with_prototype_and_properties,
+			// which installs own data properties without consulting setters on
+			// Object.prototype.
+			if err := toolsObject.DefineDataProperty(globalName, runtime.ToValue(function), sobek.FLAG_TRUE, sobek.FLAG_TRUE, sobek.FLAG_TRUE); err != nil {
+				return nil, err
 			}
-			promise, resolve, reject := runtime.NewPromise()
-			pending++
-			go func() {
-				nestedInvocation := &Invocation{CallID: callID, ToolName: toolName, Payload: payload, Context: cloneInvocationContext(invocation.Context), Source: "code_mode"}
-				// Rust #45535: the in-process dispatcher reports the child call
-				// with the cell it belongs to, when the invocation knows one.
-				cellID, _ := invocation.Context[CodeModeCellIDContextKey].(string)
-				e.observeCall(CodeModeCallObservation{
-					Kind:   CodeModeCallChildStarted,
-					CellID: strings.TrimSpace(cellID),
-					CallID: strings.TrimSpace(callID),
-				})
-				applySpecInvocationContext(nestedInvocation, toolSpec)
-				startedAt := time.Now().UTC()
-				if started, ok := invocation.Context["code_mode_nested_tool_started"].(CodeModeNestedToolStartedFunc); ok {
-					started(ctx, nestedInvocation, startedAt)
-				}
-				out, callErr := nestedRouter.Dispatch(ctx, nestedInvocation)
-				finishedAt := time.Now().UTC()
-				if completed, ok := invocation.Context["code_mode_nested_tool_completed"].(CodeModeNestedToolCompletedFunc); ok {
-					completed(ctx, nestedInvocation, out, callErr, startedAt, finishedAt)
-				}
-				select {
-				case completion <- codeModeToolCompletion{resolve: resolve, reject: reject, output: out, err: callErr, payload: payload, name: toolName}:
-				case <-ctx.Done():
-				}
-			}()
-			return runtime.ToValue(promise)
-		}); err != nil {
-			return nil, err
 		}
+		return toolsObject, nil
 	}
-	if err := runtime.Set("tools", toolsObject); err != nil {
+	buildAllTools := func() (sobek.Value, error) {
+		// Rust's Array::new_with_elements and create_data_property keep the
+		// metadata entries free of inherited setters as well.
+		array := runtime.NewArray()
+		for index, nested := range nestedTools {
+			item := runtime.NewObject()
+			if err := item.DefineDataProperty("name", runtime.ToValue(nested.globalName), sobek.FLAG_TRUE, sobek.FLAG_TRUE, sobek.FLAG_TRUE); err != nil {
+				return nil, err
+			}
+			if err := item.DefineDataProperty("description", runtime.ToValue(nested.spec.Description), sobek.FLAG_TRUE, sobek.FLAG_TRUE, sobek.FLAG_TRUE); err != nil {
+				return nil, err
+			}
+			// Rust #64939: the structured catalog exposes the TypeScript
+			// signature separately from the description.
+			if nested.spec.CodeModeSignature != "" {
+				if err := item.DefineDataProperty("signature", runtime.ToValue(nested.spec.CodeModeSignature), sobek.FLAG_TRUE, sobek.FLAG_TRUE, sobek.FLAG_TRUE); err != nil {
+					return nil, err
+				}
+			}
+			if err := array.DefineDataProperty(strconv.Itoa(index), item, sobek.FLAG_TRUE, sobek.FLAG_TRUE, sobek.FLAG_TRUE); err != nil {
+				return nil, err
+			}
+		}
+		return array, nil
+	}
+	if err := installLazyCodeModeCatalogGlobal(runtime, "tools", buildTools); err != nil {
 		return nil, err
 	}
-	metadata := make([]map[string]string, 0)
-	for _, nested := range nestedTools {
-		metadata = append(metadata, map[string]string{"name": nested.globalName, "description": nested.spec.Description})
-	}
-	if err := runtime.Set("ALL_TOOLS", metadata); err != nil {
+	if err := installLazyCodeModeCatalogGlobal(runtime, "ALL_TOOLS", buildAllTools); err != nil {
 		return nil, err
+	}
+	// Rust #62430: trusted tool helpers run in this cell's context, after the
+	// catalog globals and before the cell's script. A failed helper is reported
+	// as a bounded cell error so other sessions on the connection stay usable.
+	if err := installCodeModeToolPreloads(runtime, nestedTools, codeModeToolPreloadsForInvocation(invocation)); err != nil {
+		return codeModeScriptFailureOutput(invocation.CallID, err.Error(), nil, nil, nil, nil), nil
 	}
 
 	done := make(chan struct{})
@@ -1843,7 +2022,13 @@ func (e *codeModeExecExecutor) executeScript(ctx context.Context, invocation *In
 				}
 				continue
 			}
-			if err := completed.resolve(result); err != nil {
+			resolved := runtime.ToValue(result)
+			if object, ok := resolved.(*sobek.Object); ok && completed.output != nil && completed.output.CodeModeResultFormat == CodeModeToolResultFormatMCPCallToolResult {
+				// Rust #63540 marks only an MCP call result, so Go records only the
+				// tagged object; a script copy stays ordinary JSON.
+				markedResults[object] = struct{}{}
+			}
+			if err := completed.resolve(resolved); err != nil {
 				return nil, err
 			}
 		}
@@ -2400,6 +2585,10 @@ func (e *codeModeWaitExecutor) Spec() Spec {
 func (e *codeModeWaitExecutor) Execute(ctx context.Context, invocation *Invocation) (*Output, error) {
 	startedAt := time.Now().UTC()
 	output, err := e.execute(ctx, invocation)
+	if output != nil {
+		// Rust CodeModeToolOutput::output_budget_applied is always true.
+		output.OutputBudgetApplied = true
+	}
 	// Rust's CodeModeToolCallGuard publishes the wait call's Completed fact with
 	// the cell it resumed.
 	var cellID *string
@@ -2451,6 +2640,9 @@ func (e *codeModeWaitExecutor) execute(ctx context.Context, invocation *Invocati
 		var callErr *FunctionCallError
 		if AsFunctionCallError(remoteErr, &callErr) {
 			return nil, callErr
+		}
+		if errors.Is(remoteErr, context.Canceled) || errors.Is(remoteErr, context.DeadlineExceeded) || ctx.Err() != nil {
+			return nil, remoteErr
 		}
 		return nil, Fatal(fmt.Sprintf("code-mode remote host unavailable: %v", remoteErr))
 	}
@@ -2672,7 +2864,18 @@ func codeModeContentParts(value any) ([]map[string]any, bool) {
 }
 
 func codeModeToolFailure(name ToolName, output *Output) (string, bool) {
-	if output == nil || !IsShellCommandToolName(name) {
+	if output == nil {
+		return "", false
+	}
+	// Rust #65036: a cell that survives its turn must not treat an aborted
+	// write_stdin as a successful write.
+	if name.Namespace == "" && name.Name == DefaultWriteStdinToolName && output.Aborted {
+		if body := strings.TrimSpace(output.Body); body != "" {
+			return body, true
+		}
+		return "write_stdin aborted with its turn", true
+	}
+	if !IsShellCommandToolName(name) {
 		return "", false
 	}
 	failed := !output.Success
@@ -2726,7 +2929,7 @@ func payloadCommand(payload Payload) (string, bool) {
 	return command, command != ""
 }
 
-func renderCodeModeValue(value sobek.Value) string {
+func renderCodeModeValue(value sobek.Value, dedupeMCPFallback bool, markedResults map[*sobek.Object]struct{}) string {
 	if sobek.IsUndefined(value) {
 		return "undefined"
 	}
@@ -2736,13 +2939,30 @@ func renderCodeModeValue(value sobek.Value) string {
 	if text, ok := value.Export().(string); ok {
 		return text
 	}
-	encoded, err := json.Marshal(value.Export())
+	exported := value.Export()
+	if dedupeMCPFallback {
+		// Only the object a nested tool returned as an MCP call result carries
+		// the marker; a copy the script built, or an MCP-shaped object from any
+		// other tool, prints both fields like Rust's ordinary JSON.
+		if object, ok := value.(*sobek.Object); ok && codeModeMarkedResult(object, markedResults) {
+			if deduped, changed := DedupeMCPTextFallback(exported); changed {
+				exported = deduped
+			}
+		}
+	}
+	encoded, err := json.Marshal(exported)
 	if err == nil {
 		return string(encoded)
 	}
 	return value.String()
 }
 
+// codeModeMarkedResult reports whether the value is the object a nested call
+// returned with an MCP result format, rather than a copy the script created.
+func codeModeMarkedResult(object *sobek.Object, marked map[*sobek.Object]struct{}) bool {
+	_, ok := marked[object]
+	return ok
+}
 func codeModeIdentifier(value string) string {
 	var b strings.Builder
 	for index, char := range value {
@@ -2771,4 +2991,36 @@ func normalizeNestedExecOutput(value string) string {
 		value = value[marker+len("Output:\n"):]
 	}
 	return strings.TrimRight(value, "\n")
+}
+
+// installLazyCodeModeCatalogGlobal mirrors Rust #61845's
+// `set_lazy_data_property` for one catalog global: the first read builds the
+// value and replaces the accessor with a writable data property, so later
+// reads and writes behave like an ordinary global. A missing or failed build
+// surfaces as the same TypeError the Rust getter throws.
+func installLazyCodeModeCatalogGlobal(runtime *sobek.Runtime, name string, build func() (sobek.Value, error)) error {
+	if runtime == nil {
+		return fmt.Errorf("code mode runtime is nil")
+	}
+	global := runtime.GlobalObject()
+	replace := func(value sobek.Value) {
+		_ = global.DefineDataProperty(name, value, sobek.FLAG_TRUE, sobek.FLAG_TRUE, sobek.FLAG_TRUE)
+	}
+	getter := runtime.ToValue(func(sobek.FunctionCall) sobek.Value {
+		value, err := build()
+		if err != nil {
+			panic(runtime.NewTypeError(err.Error()))
+		}
+		replace(value)
+		return value
+	})
+	setter := runtime.ToValue(func(call sobek.FunctionCall) sobek.Value {
+		value := sobek.Undefined()
+		if len(call.Arguments) > 0 {
+			value = call.Argument(0)
+		}
+		replace(value)
+		return sobek.Undefined()
+	})
+	return global.DefineAccessorProperty(name, getter, setter, sobek.FLAG_TRUE, sobek.FLAG_TRUE)
 }

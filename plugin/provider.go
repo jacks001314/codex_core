@@ -67,21 +67,21 @@ type PluginManifestHooksWithResources struct {
 // PluginManifestInterfaceWithResources holds UI-facing plugin metadata with
 // authority-bound resources.
 type PluginManifestInterfaceWithResources struct {
-	DisplayName       string
-	ShortDescription  string
-	LongDescription   string
-	DeveloperName     string
-	Category          string
-	Capabilities      []string
-	WebsiteURL        string
-	PrivacyPolicyURL  string
+	DisplayName      string
+	ShortDescription string
+	LongDescription  string
+	DeveloperName    string
+	Category         string
+	Capabilities     []string
+	WebsiteURL       string
+	PrivacyPolicyURL string
 	TermsOfServiceURL string
-	DefaultPrompt     []string
-	BrandColor        string
-	ComposerIcon      *PluginResourceLocator
-	Logo              *PluginResourceLocator
-	LogoDark          *PluginResourceLocator
-	Screenshots       []PluginResourceLocator
+	DefaultPrompt    []string
+	BrandColor       string
+	ComposerIcon     *PluginResourceLocator
+	Logo             *PluginResourceLocator
+	LogoDark         *PluginResourceLocator
+	Screenshots      []PluginResourceLocator
 }
 
 // ResolvedPluginError represents an error when constructing a resolved plugin.

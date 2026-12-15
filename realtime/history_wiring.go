@@ -10,6 +10,18 @@ func (m *Manager) historyForLocked(threadID string) *RealtimeHistoryState {
 	state := m.history[threadID]
 	if state == nil {
 		state = &RealtimeHistoryState{}
+		now := m.now
+		if now != nil {
+			state.nowMS = func() int64 { return now().UnixMilli() }
+		}
+		if m.historyFrames != nil {
+			state.SetFramesEnabled(m.historyFrames(threadID))
+		} else {
+			state.SetFramesEnabled(false)
+		}
+		if m.historyClockFloor != nil {
+			state.RestoreObservationClockFloor(m.historyClockFloor(threadID))
+		}
 		m.history[threadID] = state
 	}
 	return state
@@ -26,9 +38,10 @@ func (m *Manager) historyFor(threadID string) *RealtimeHistoryState {
 }
 
 // SetHistoryItemSink installs the host callback that persists canonical
-// realtime items in event order. It runs before the matching lifecycle
-// notifications, mirroring Rust's append-then-notify ordering.
-func (m *Manager) SetHistoryItemSink(sink func(string, []RealtimeItem)) {
+// realtime items in event order. sealFrames asks the host to reach its
+// durability barrier before the matching lifecycle notifications are
+// acknowledged (Rust #61473 append-then-flush-then-notify ordering).
+func (m *Manager) SetHistoryItemSink(sink func(string, []RealtimeItem, bool) error) {
 	if m == nil {
 		return
 	}
@@ -49,6 +62,29 @@ func (m *Manager) SetHistoryEnabled(enabled func(string) bool) {
 	m.mu.Unlock()
 }
 
+// SetFrameEnrollment installs the host predicate that enrolls a thread in
+// canonical realtime frames. Enrollment is cached per thread at first use
+// (Rust #61473 Session::initialize_realtime_history).
+func (m *Manager) SetFrameEnrollment(enabled func(string) bool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.historyFrames = enabled
+	m.mu.Unlock()
+}
+
+// SetObservationClockFloorProvider installs the reader for the non-decreasing
+// observation clock floor persisted by a rollout or compaction checkpoint.
+func (m *Manager) SetObservationClockFloorProvider(provider func(string) *int64) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.historyClockFloor = provider
+	m.mu.Unlock()
+}
+
 // historyPublicationEnabled reports whether canonical history applies to the
 // thread.
 func (m *Manager) historyPublicationEnabled(threadID string) bool {
@@ -59,16 +95,17 @@ func (m *Manager) historyPublicationEnabled(threadID string) bool {
 }
 
 // persistHistoryItems hands the canonical items to the host sink.
-func (m *Manager) persistHistoryItems(threadID string, items []RealtimeItem) {
+func (m *Manager) persistHistoryItems(threadID string, items []RealtimeItem, sealFrames bool) error {
 	if len(items) == 0 {
-		return
+		return nil
 	}
 	m.mu.Lock()
 	sink := m.historyItemSink
 	m.mu.Unlock()
 	if sink != nil {
-		sink(threadID, items)
+		return sink(threadID, items, sealFrames)
 	}
+	return nil
 }
 
 // publishHistoryEffects emits the live transcript stream, persists the durable
@@ -78,7 +115,12 @@ func (m *Manager) publishHistoryEffects(threadID string, effects RealtimeEventEf
 		return nil
 	}
 	notifications := transcriptStreamNotifications(threadID, effects)
-	m.persistHistoryItems(threadID, effects.Items)
+	if err := m.persistHistoryItems(threadID, effects.Items, effects.SealFrames); err != nil {
+		// Rust acknowledges durable history only after the append (and, for
+		// sealed frames, flush) barrier. Keep the live transcript stream but
+		// suppress the lifecycle completion.
+		return notifications
+	}
 	return append(notifications, historyLifecycleNotifications(threadID, effects.Items)...)
 }
 
@@ -111,7 +153,14 @@ func transcriptStreamNotifications(threadID string, effects RealtimeEventEffects
 func historyLifecycleNotifications(threadID string, items []RealtimeItem) []Notification {
 	var notifications []Notification
 	for _, item := range items {
-		if item.Content.Kind != RealtimeItemKindTranscriptSegment {
+		// Turn-input acceptance and saved-input receipts are durable history, not
+		// live conversation items (Rust #61473, #62251).
+		if item.Content.Kind == RealtimeItemKindTurnInputAccepted ||
+			item.Content.Kind == RealtimeItemKindSessionInput ||
+			item.Content.Kind == RealtimeItemKindSessionEndInput {
+			continue
+		}
+		if item.Content.Kind != RealtimeItemKindTranscriptSegment && item.Content.Kind != RealtimeItemKindFrame {
 			notifications = append(notifications, Notification{
 				Method: NotificationItemStarted,
 				Params: ItemStartedNotification{ThreadID: threadID, Item: item},
@@ -171,6 +220,79 @@ func (m *Manager) observeTimelineEvent(threadID string, event Event) []Notificat
 	default:
 		return nil
 	}
+}
+
+// ReserveRealtimeHandoff claims the thread's live transcript for one handoff so
+// an overlapping handoff cannot consume the same speech twice (Rust #62288).
+func (m *Manager) ReserveRealtimeHandoff(threadID, id string) bool {
+	if m == nil {
+		return false
+	}
+	return m.historyFor(threadID).ReserveHandoff(id)
+}
+
+// ReleaseRealtimeHandoff frees a claim after a definite rejection so the speech
+// stays available for the next input.
+func (m *Manager) ReleaseRealtimeHandoff(threadID, id string) bool {
+	if m == nil {
+		return false
+	}
+	return m.historyFor(threadID).ReleaseHandoff(id)
+}
+
+// SeedRealtimeSessionEndSpeech restores persisted session-end speech ahead of
+// newly captured speech when a call reattaches (Rust #62299).
+func (m *Manager) SeedRealtimeSessionEndSpeech(threadID, text string, observedAtMS *int64) bool {
+	if m == nil {
+		return false
+	}
+	return m.historyFor(threadID).SeedSessionEndSpeech(text, observedAtMS)
+}
+
+// RecoverRealtimeSession restores durable, unconsumed speech from persisted
+// history when a transport reattaches (Rust #62288 recover_session). The
+// restored frames render ahead of newly captured speech until an input records
+// them.
+func (m *Manager) RecoverRealtimeSession(threadID, sessionID string, items []RealtimeItem) RealtimeSessionRecoveryStatus {
+	if m == nil {
+		return RealtimeSessionRecoveryClosed
+	}
+	return m.historyFor(threadID).RecoverSession(sessionID, items)
+}
+
+// PrepareRealtimeRecordedEntries prefixes durable recovered speech so model
+// input cannot be reordered across a reconnect.
+func (m *Manager) PrepareRealtimeRecordedEntries(threadID string, entries []TranscriptEntry) []TranscriptEntry {
+	if m == nil {
+		return entries
+	}
+	return m.historyFor(threadID).PrepareRecordedEntries(entries)
+}
+
+// ConsumeRealtimeRecoveredFrames drains restored speech after its input was
+// durably recorded.
+func (m *Manager) ConsumeRealtimeRecoveredFrames(threadID string) int {
+	if m == nil {
+		return 0
+	}
+	return m.historyFor(threadID).ConsumeRecoveredFrames()
+}
+
+// RealtimeHandoffCommitted reports whether recovered history already accepted
+// this handoff id.
+func (m *Manager) RealtimeHandoffCommitted(threadID, handoffID string) bool {
+	if m == nil {
+		return false
+	}
+	return m.historyFor(threadID).HandoffCommitted(handoffID)
+}
+
+// RealtimeRecoveredFrameIDs lists durable speech still waiting for an input.
+func (m *Manager) RealtimeRecoveredFrameIDs(threadID string) []string {
+	if m == nil {
+		return nil
+	}
+	return m.historyFor(threadID).RecoveredFrameIDs()
 }
 
 // BindTurnSession records which realtime session produced a turn. The app-server
@@ -258,4 +380,36 @@ func (m *Manager) ActiveRealtimeSessionID(threadID string) string {
 		return ""
 	}
 	return m.historyFor(threadID).ActiveSessionID()
+}
+
+// AttestedMediaCall reports the media connection the host attested for the
+// thread's live realtime conversation (Rust #65370). A conversation that was
+// replaced, closed, or never attested reports the zero value, so attribution
+// stays ambiguous instead of borrowing another connection's identity.
+func (m *Manager) AttestedMediaCall(threadID string) AttestedMediaCall {
+	if m == nil {
+		return AttestedMediaCall{}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	state := m.sessions[threadID]
+	if state == nil || state.ClosedAt != nil {
+		return AttestedMediaCall{}
+	}
+	return state.AttestedMediaCall
+}
+
+// AttestedTranscriptMediaCallID reports the media call id that may attribute
+// transcript input from logicalSessionID (Rust #65370 `live_media_call_id`).
+// Restored speech keeps its frame identity, so a reconnected transport's
+// attestation never covers it.
+func (m *Manager) AttestedTranscriptMediaCallID(threadID string, logicalSessionID string, sourceEventIDs []string) string {
+	if m == nil {
+		return ""
+	}
+	attested := m.AttestedMediaCall(threadID)
+	if attested.MediaCallID == "" {
+		return ""
+	}
+	return attested.MediaCallIDFor(logicalSessionID, sourceEventIDs, m.RealtimeRecoveredFrameIDs(threadID))
 }

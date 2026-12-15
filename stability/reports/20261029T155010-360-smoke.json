@@ -1,0 +1,44 @@
+{
+  "name": "smoke",
+  "started_at": "2026-10-29T15:50:10.3609237+08:00",
+  "ended_at": "2026-10-29T15:50:10.3609237+08:00",
+  "samples": [
+    {
+      "at": "2026-10-29T15:50:10.3598989+08:00",
+      "heap_alloc_bytes": 1485472,
+      "heap_inuse_bytes": 3293184,
+      "heap_sys_bytes": 7995392,
+      "heap_objects": 4859,
+      "goroutines": 2,
+      "rss_bytes": 20754432,
+      "rss_known": true,
+      "open_fds": 172,
+      "fds_known": true
+    }
+  ],
+  "disk": [
+    {
+      "at": "2026-10-29T15:50:10.3609237+08:00",
+      "root": "C:\\Users\\huoga\\AppData\\Local\\Temp\\TestMetricsDiskAndReportSmoke1848301673\\001",
+      "total_bytes": 5,
+      "files": 1,
+      "wal_bytes": 0,
+      "shm_bytes": 0,
+      "temp_files": 0,
+      "temp_bytes": 0
+    }
+  ],
+  "checks": [
+    {
+      "name": "sample.goroutines",
+      "passed": true,
+      "detail": "goroutines=2"
+    },
+    {
+      "name": "disk.files",
+      "passed": true,
+      "detail": "files=1"
+    }
+  ],
+  "passed": true
+}

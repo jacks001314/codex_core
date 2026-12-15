@@ -11,25 +11,23 @@ import (
 	"codex_core/eventmap"
 	"codex_core/model"
 	"codex_core/protocol"
-	"codex_core/retainedctx"
 	"codex_core/state"
 	"codex_core/tool"
+	"github.com/google/uuid"
 )
 
 type AgentLoopOptions struct {
-	Agent             model.AgentRunner
-	Dispatcher        *ToolDispatcher
-	SteerMailbox      *SteerMailbox
-	MaxTurns          int
-	Now               func() time.Time
-	ExecutedToolCalls *ExecutedToolCallRecorder
-	// MCPAttribution is the thread's cumulative MCP attribution recorder.
-	// Unlike ExecutedToolCalls it is not gated by the executed-tool-call
-	// metadata feature: Rust reports attribution on every request and only the
-	// provider's internal-metadata grant decides whether it reaches the body.
-	MCPAttribution          *ExecutedToolCallRecorder
+	Agent                   model.AgentRunner
+	Dispatcher              *ToolDispatcher
+	SteerMailbox            *SteerMailbox
+	MaxTurns                int
+	Now                     func() time.Time
+	ExecutedToolCalls       *ExecutedToolCallRecorder
 	ToolRegistrationMetrics ToolRegistrationMetricSink
-	ToolRegistrationCounts  func() tool.RegistrationCounts
+	// TurnMetrics receives the per-sampling-request timings, including the
+	// pre-sampling overhead (Rust #64799).
+	TurnMetrics            SamplingDurationMetricSink
+	ToolRegistrationCounts func() tool.RegistrationCounts
 	// DeferMailboxPreemption mirrors the `features.defer_mailbox_preemption`
 	// gate (#47913, UnderDevelopment, default off): when set, a response keeps
 	// its remaining tool calls even after a commentary/partial-answer boundary
@@ -47,6 +45,40 @@ type SamplingFollowUpContext struct {
 }
 
 type SamplingFollowUp func(*SamplingFollowUpContext) []any
+
+// CompletionHookContext describes a response that has reached the turn's
+// completion boundary. The hook runs after ordinary follow-up and mailbox
+// input have been exhausted, matching Rust's Stop/SubagentStop placement.
+type CompletionHookContext struct {
+	Response       *model.AgentResponse
+	Iteration      int
+	Model          string
+	PermissionMode string
+	StopHookActive bool
+	// PromptInput is the turn's first sampling request input, so a completion
+	// hook can describe the prompt the model was asked to answer. It is nil on
+	// the follow-up iterations a Stop hook's continuation produces, matching
+	// Rust's first-attempt capture in `run_legacy_after_agent_hook`.
+	PromptInput []any
+}
+
+// CompletionHookResult controls whether a terminal response is accepted or
+// sampled again with hook-supplied user input.
+type CompletionHookResult struct {
+	Continue   []any
+	ShouldStop bool
+}
+
+// CompletionHook runs Stop/SubagentStop at the final sampling boundary.
+type CompletionHook func(context.Context, *CompletionHookContext) (*CompletionHookResult, error)
+
+// SamplingSettlement settles one completed response's accounting before its
+// tool calls are dispatched (Rust #61577/#61958: the terminal response is
+// billed before `SessionBudgetExceeded` can fail the turn). An error is
+// terminal for the reporting turn, but the loop keeps the response's output,
+// usage and tool-call history in its result so the caller can persist them
+// before reporting the failure.
+type SamplingSettlement func(*SamplingFollowUpContext) error
 
 // StepInputItemsProvider supplies request-scoped context that must be rebuilt
 // from the model captured for each sampling step. The returned items join the
@@ -109,8 +141,8 @@ type AgentLoop struct {
 	steerMailbox            *SteerMailbox
 	now                     func() time.Time
 	executedToolCalls       *ExecutedToolCallRecorder
-	mcpAttribution          *ExecutedToolCallRecorder
 	toolRegistrationMetrics ToolRegistrationMetricSink
+	turnMetrics             SamplingDurationMetricSink
 	toolRegistrationCounts  func() tool.RegistrationCounts
 	deferMailboxPreemption  bool
 }
@@ -126,12 +158,17 @@ type AgentStepSettings struct {
 	ReasoningSummary string
 	ServiceTier      string
 	ClientMetadata   map[string]string
+	// RequestCountry replaces the trusted host country for later sampling steps.
+	// Nil preserves the current value (Rust #61535 TurnSettingsUpdate).
+	RequestCountry *protocol.RequestCountry
 	// HookPermissionMode is the step's effective approval policy in the hook
 	// vocabulary (Rust #45248 hook_permission_mode(step_context.settings)).
 	HookPermissionMode string
 }
 
 type AgentLoopRequest struct {
+	// SamplingInterrupt is installed only for an opted-in V2 child.
+	SamplingInterrupt       *SamplingInterrupt
 	Prompt                  string
 	Instructions            string
 	Model                   string
@@ -153,6 +190,7 @@ type AgentLoopRequest struct {
 	// preparing this turn's requests carry that intent (Rust #51517).
 	Ephemeral  bool
 	Originator string
+	UserAgent  string
 	// RequiredCyberAccessPrograms is the host-installed per-thread requirement
 	// (Rust #59754): every model request must send one of these programs.
 	RequiredCyberAccessPrograms []string
@@ -163,7 +201,11 @@ type AgentLoopRequest struct {
 	// trusted reasoning-effort configuration updates after accepted input.
 	PostPromptInputItems []any
 	SteerMailbox         *SteerMailbox
-	Tools                []any
+	// TurnTrigger and RealtimeHandoffProvenance classify the turn's initial input
+	// for tool attribution (Rust #65370). Both stay in memory.
+	TurnTrigger               string
+	RealtimeHandoffProvenance map[string]any `json:"-"`
+	Tools                     []any
 	// ToolsForStep rebuilds the tool list when a later sampling step selects a
 	// different model. It lets model-catalog Code Mode messages follow mid-turn
 	// model changes (Rust #47118).
@@ -174,9 +216,15 @@ type AgentLoopRequest struct {
 	// UnifiedImageBudgetForModel reports unified_image_budget_enabled for the
 	// model of the sampling step, so request image preparation follows it.
 	UnifiedImageBudgetForModel func(model string) bool
-	HostedTools                []any
-	Store                      bool
-	PreviousResponseID         string
+	// IncludeUsageAttribution keeps per-item usage attribution in the stream
+	// (threads with raw-event subscriptions, Rust #63219).
+	IncludeUsageAttribution bool
+	// SafeImageDecoder carries the safe_image_decoder feature into every
+	// sampling request.
+	SafeImageDecoder   bool
+	HostedTools        []any
+	Store              bool
+	PreviousResponseID string
 	// PreviousResponseFromPrewarm marks PreviousResponseID as the response a
 	// prewarm prepared, so only the first sampling request is tagged
 	// after_prewarm (Rust #48812).
@@ -206,9 +254,16 @@ type AgentLoopRequest struct {
 	// snake_case, empty when none was selected or the provider is not OpenAI).
 	// Rust carries it on the turn context and copies it into every Prompt
 	// (#44893), so it reaches the request body only for a ChatGPT account.
-	CyberAccessProgram      string
+	CyberAccessProgram string
+	// RequestCountry is the trusted host country captured for this turn's
+	// Responses requests (Rust #61535).
+	RequestCountry          protocol.RequestCountry
 	ClientMetadata          map[string]string
 	ClientMetadataTransform ClientMetadataTransform
+	// RefreshClientMetadata refreshes the request metadata right before a WebSocket
+	// generation frame is built, so same-turn Git results published during
+	// connection setup still reach the model (Rust #65158).
+	RefreshClientMetadata ClientMetadataTransform
 	// Trace is the W3C trace context of the request that started this turn
 	// (Rust's `request_trace`), forwarded to every model request the turn makes.
 	Trace *protocol.W3CTraceContext
@@ -218,6 +273,9 @@ type AgentLoopRequest struct {
 	// OnModelRequest observes each sampling request attempt (Rust #55144).
 	// Output is diagnostic only and cannot veto the request or alter context.
 	OnModelRequest ModelRequestHook
+	// OnInputPrepared receives the first sampling request after its prompt and
+	// harness-owned declaration prefix have been assembled.
+	OnInputPrepared func(input []any) error
 	// Tracer, when set, opens the turn loop's spans (Rust's per-turn
 	// instrumentation).
 	Tracer SpanTracer
@@ -225,6 +283,9 @@ type AgentLoopRequest struct {
 	// metadata of every step after the first (Rust Session::update_step_settings
 	// reaching a later sampling step).
 	StepSettings func() *AgentStepSettings
+	// StepSettingsContext awaits host I/O at later step boundaries. It takes
+	// precedence over StepSettings and can abort capture with ctx cancellation.
+	StepSettingsContext func(context.Context) (*AgentStepSettings, error)
 	// StepInputItems, when set, rebuilds request-scoped context for the model
 	// selected for this step (Rust context/world_state built from StepContext).
 	StepInputItems               StepInputItemsProvider
@@ -242,7 +303,14 @@ type AgentLoopRequest struct {
 	// root-agent turn (Rust #57201, default-off feature).
 	CriticalPathTiming bool
 	SamplingFollowUp   SamplingFollowUp
+	CompletionHook     CompletionHook
+	SamplingSettlement SamplingSettlement
 	SamplingCompaction SamplingCompaction
+	// WorkerSelfStop enables Rust #65025's V3 worker self-stop: a worker that
+	// targets itself with interrupt_agent finishes its tool batch and skips the
+	// automatic model follow-up unless a send_message call in that batch failed.
+	// Pending input can still request another model step.
+	WorkerSelfStop bool
 	// SamplingCheckpoint returns the highest persisted history identity visible
 	// before a regular inference request. It is captured before dispatch, so
 	// input appended while the request runs remains pending (Rust #59404).
@@ -255,7 +323,17 @@ type AgentLoopRequest struct {
 	OnTokenUsage                    TokenUsageCallback
 	StreamHandler                   model.ResponsesStreamHandler
 	ExecutedToolCallMetadataEnabled bool
-	OnSteerCommitted                func(count int)
+	// ConnectorResultBodyPassthroughEnabled mirrors
+	// features.connector_tool_result_passthrough. It keeps the executed-tool-call
+	// recorder alive for connector-only metadata even when ordinary metadata is
+	// disabled (Rust #62392).
+	ConnectorResultBodyPassthroughEnabled bool
+	OnSteerCommitted                      func(count int)
+	// OnSteerInputItems, when set, receives the items a steer delivered as they
+	// are admitted into the running turn. Rust records admitted input in the
+	// hook runtime before it reaches a sampling request (`hook_runtime`), so the
+	// host persists the same items here.
+	OnSteerInputItems func(items []any)
 	// ValidateSteerInput vets the items a steer delivered before they join the
 	// conversation. Returning an error fails the turn, mirroring Rust
 	// run_hooks_and_record_inputs(...)? on steered input (#58430).
@@ -264,16 +342,21 @@ type AgentLoopRequest struct {
 	// request so a long turn can refresh them between steps. An empty result
 	// means the instructions were cleared (Rust #44675).
 	InstructionsProvider func() string
-	// ReserveSearch holds the selected fallback search provider for the whole
-	// sampling request and its emitted tool calls. Releasing an unused offer
-	// leaves the thread free to recover hosted search on the next step.
-	ReserveSearch func() (func(), error)
 	// PreSamplingValidation, when set, runs before every sampling request of the
 	// turn; a non-nil error fails the turn before its model request (Rust #51157
 	// validates required environment skills there, as a fatal error). It mirrors
 	// Rust's `run_turn` placement: the step's world state is recorded first and
 	// the check runs immediately before inference.
 	PreSamplingValidation AgentPreSamplingValidation
+	// CheckWorkBudget refuses new model work once the shared rollout budget is
+	// exhausted (Rust RolloutBudget::check_start, #61582). It runs before every
+	// generation request and again before a completed response's tools start.
+	CheckWorkBudget func() error
+	// SettleBeforeToolDispatch charges the completed response and collects its
+	// follow-up context before any of its tool calls run. It mirrors Rust's
+	// `responses.process_mode = "after_complete_response"` (#61577); streaming
+	// keeps the follow-up after dispatch.
+	SettleBeforeToolDispatch bool
 	// OnIncompleteResponseUsage receives the usage a terminal incomplete
 	// response reported, before the loop returns that response's error (Rust
 	// #53670 `Session::record_incomplete_response_usage`). The model layer
@@ -293,32 +376,83 @@ type AgentLoopRequest struct {
 type AgentPreSamplingValidation func(ctx context.Context, iteration int) error
 
 // ModelRequestHookEvent describes one model request lifecycle milestone.
+// ThreadID, TurnID and CWD are supplied by the turn; Kind, RequestID,
+// AttemptNumber and ResponseID come from the model attempt that reported it
+// (Rust #61562/#61587).
 type ModelRequestHookEvent struct {
-	Phase    string
-	Status   string
-	Error    string
-	Model    string
-	ThreadID string
-	TurnID   string
-	CWD      string
-	Usage    *model.AgentUsage
+	Phase         string
+	Status        string
+	Kind          string
+	RequestID     string
+	AttemptNumber int
+	ResponseID    string
+	Error         string
+	Model         string
+	ThreadID      string
+	TurnID        string
+	CWD           string
+	Usage         *model.AgentUsage
 }
 
-// ModelRequestHook is one observation-only model request callback.
-type ModelRequestHook func(ctx context.Context, event ModelRequestHookEvent)
+// ModelRequestHook is one model request callback. Pre events are
+// observation-only; a post event may fail with a terminal accounting error.
+type ModelRequestHook func(ctx context.Context, event ModelRequestHookEvent) error
+
+// bridgeModelRequestHook adapts the model attempt hook to the turn event by
+// adding the thread, turn and cwd the model layer does not carry (Rust
+// #61562's ModelRequestHookInput).
+func bridgeModelRequestHook(hook ModelRequestHook, threadID, turnID, cwd string) model.ModelRequestHook {
+	if hook == nil {
+		return nil
+	}
+	return func(ctx context.Context, event model.ModelRequestHookEvent) error {
+		var usage *model.AgentUsage
+		if event.Usage != nil {
+			value := *event.Usage
+			usage = &value
+		}
+		return hook(ctx, ModelRequestHookEvent{
+			Phase:         event.Phase,
+			Status:        event.Status,
+			Kind:          string(event.Kind),
+			RequestID:     event.RequestID,
+			AttemptNumber: event.AttemptNumber,
+			ResponseID:    event.ResponseID,
+			Error:         event.Error,
+			Model:         event.Model,
+			ThreadID:      threadID,
+			TurnID:        turnID,
+			CWD:           cwd,
+			Usage:         usage,
+		})
+	}
+}
 
 type AgentLoopResult struct {
-	Response          *model.AgentResponse
-	Responses         []*model.AgentResponse
-	ToolExecutions    []ToolExecutionResult
-	InputItems        []any
-	SteerInputItems   []any
-	InitialInputCount int
-	Usage             model.AgentUsage
-	Iterations        int
-	TimingProfile     *Profile
-	SamplingFollowUps int
-	Compactions       int
+	SamplingInterrupted bool
+	Response            *model.AgentResponse
+	Responses           []*model.AgentResponse
+	ToolExecutions      []ToolExecutionResult
+	InputItems          []any
+	SteerInputItems     []any
+	InitialInputCount   int
+	Usage               model.AgentUsage
+	Iterations          int
+	TimingProfile       *Profile
+	SamplingFollowUps   int
+	// SettledResponses counts the completed responses whose bill the sampling
+	// settlement already posted (Rust #61958's posted charge). The caller must
+	// not charge those responses again when the turn ends without a retained
+	// response.
+	SettledResponses int
+	Compactions      int
+	// SamplingError is a terminal accounting failure discovered after a
+	// response completed (Rust #61958 `SessionBudgetExceeded` /
+	// `UsageAccountingFailed` from `record_rollout_budget_usage`). The turn's
+	// output and usage in this result are already settled; the caller persists
+	// them and then fails the turn with this error instead of discarding the
+	// completed response.
+	SamplingError error
 	// SampledThroughSequence is the highest input prefix acknowledged by a
 	// completed regular request during this turn.
 	SampledThroughSequence *uint64
@@ -338,6 +472,19 @@ func postPromptInputItemsForIteration(items []any, iteration int) []any {
 		return items
 	}
 	return nil
+}
+
+// firstPromptInputSnapshot mirrors the first sampling request's model input: the
+// recorded items, the turn's user message, then the post-prompt items. Rust reads
+// the same prompt when it captures the legacy notify messages.
+func firstPromptInputSnapshot(inputItems []any, prompt string, postPrompt []any) []any {
+	snapshot := make([]any, 0, len(inputItems)+1+len(postPrompt))
+	snapshot = append(snapshot, inputItems...)
+	if message := model.UserMessageInputItem(prompt); message != nil {
+		snapshot = append(snapshot, message)
+	}
+	snapshot = append(snapshot, postPrompt...)
+	return snapshot
 }
 
 func (r *AgentLoopResult) ModelResponses() []*model.AgentResponse {
@@ -378,8 +525,8 @@ func NewAgentLoop(options *AgentLoopOptions) *AgentLoop {
 		steerMailbox:            options.SteerMailbox,
 		now:                     now,
 		executedToolCalls:       options.ExecutedToolCalls,
-		mcpAttribution:          options.MCPAttribution,
 		toolRegistrationMetrics: options.ToolRegistrationMetrics,
+		turnMetrics:             options.TurnMetrics,
 		toolRegistrationCounts:  options.ToolRegistrationCounts,
 		deferMailboxPreemption:  options.DeferMailboxPreemption,
 	}
@@ -415,7 +562,44 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 	postPromptAppended := false
 	previousResponseID := strings.TrimSpace(request.PreviousResponseID)
 	clientMetadata := transformClientMetadata(request.ClientMetadata, request.ClientMetadataTransform)
+	refreshClientMetadata := request.RefreshClientMetadata
+	stopHookActive := false
+	// A replacement compaction discards the pending tool calls that triggered it
+	// and asks the model to plan again from the compacted history. If that fresh
+	// request is still above the proactive token limit, compacting it again before
+	// dispatching any tool makes no progress and can loop forever. Require one
+	// successful post-compaction tool batch before another replacement compaction.
+	postCompactionToolProgressRequired := false
+	// Rust records the legacy notify messages from the turn's first prompt, so a
+	// Stop hook's continuation never rewrites them.
+	var firstPromptInput []any
+	continueFromCompletionHook := func(hookCtx context.Context, response *model.AgentResponse, iteration int, stepModel string, permissionMode string) (bool, error) {
+		if request.CompletionHook == nil {
+			return false, nil
+		}
+		completion, err := request.CompletionHook(hookCtx, &CompletionHookContext{
+			Response:       response,
+			Iteration:      iteration,
+			Model:          stepModel,
+			PermissionMode: permissionMode,
+			StopHookActive: stopHookActive,
+			PromptInput:    firstPromptInput,
+		})
+		if err != nil {
+			return false, err
+		}
+		if completion == nil || len(completion.Continue) == 0 || completion.ShouldStop {
+			return false, nil
+		}
+		result.InputItems = append(result.InputItems, completion.Continue...)
+		stopHookActive = true
+		return true, nil
+	}
 	for iteration := 0; ; iteration++ {
+		if request.SamplingInterrupt.Requested() {
+			result.SamplingInterrupted = true
+			return result, nil
+		}
 		// Rust session/turn.rs accepts mailbox delivery for the current turn
 		// whenever a sampling request reported needs_follow_up: the turn is
 		// continuing, so mail queued after a terminal-looking item is consumed by
@@ -431,15 +615,29 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 		stepReasoningEffort := request.ReasoningEffort
 		stepReasoningSummary := request.ReasoningSummary
 		stepServiceTier := request.ServiceTier
+		stepRequestCountry := request.RequestCountry
 		stepHookPermissionMode := ""
-		if iteration > 0 && request.StepSettings != nil {
-			if settings := request.StepSettings(); settings != nil {
+		if iteration > 0 && (request.StepSettings != nil || request.StepSettingsContext != nil) {
+			var settings *AgentStepSettings
+			if request.StepSettingsContext != nil {
+				var err error
+				settings, err = request.StepSettingsContext(ctx)
+				if err != nil {
+					return nil, err
+				}
+			} else {
+				settings = request.StepSettings()
+			}
+			if settings != nil {
 				if modelID := strings.TrimSpace(settings.Model); modelID != "" {
 					stepModel = modelID
 				}
 				stepReasoningEffort = settings.ReasoningEffort
 				stepReasoningSummary = settings.ReasoningSummary
 				stepServiceTier = settings.ServiceTier
+				if settings.RequestCountry != nil {
+					stepRequestCountry = *settings.RequestCountry
+				}
 				if mode := strings.TrimSpace(settings.HookPermissionMode); mode != "" {
 					stepHookPermissionMode = mode
 				}
@@ -448,14 +646,30 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 				}
 			}
 		}
-		steer, steerErr := drainSteerChecked(l.steerMailbox, request)
-		if steerErr != nil {
-			return nil, steerErr
+		// Rust #61583: an exhausted shared budget no longer admits turn input,
+		// so queued mail stays pending instead of reopening the turn.
+		var steer *SteerDrainResult
+		var steerErr error
+		if workBudgetAllowsNewWork(request) {
+			steer, steerErr = drainSteerChecked(l.steerMailbox, request)
+			if steerErr != nil {
+				return nil, steerErr
+			}
 		}
 		if steer != nil {
 			if len(steer.InputItems) > 0 {
+				// Rust #65370: the drained input carries the attribution it was admitted
+				// with, and injected input has none, so it stays ambiguous.
+				if steer.InputOrigin.recordedInput() {
+					l.dispatcher.RecordInputOrigin(steer.InputOrigin)
+				} else {
+					l.dispatcher.RecordInputOrigin(unknownInputOrigin)
+				}
 				result.InputItems = append(result.InputItems, steer.InputItems...)
 				result.SteerInputItems = append(result.SteerInputItems, steer.InputItems...)
+				if request.OnSteerInputItems != nil {
+					request.OnSteerInputItems(steer.InputItems)
+				}
 				if count := userMessageInputItemCount(steer.InputItems); count > 0 && request.OnSteerCommitted != nil {
 					request.OnSteerCommitted(count)
 				}
@@ -497,7 +711,17 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 				return nil, err
 			}
 		}
-		sampling := timing.BeginSampling(l.now())
+		// Rust #61582: a rollout budget exhausted by another thread in the tree
+		// (or by a previous turn) refuses the generation before it is sent.
+		if request.CheckWorkBudget != nil {
+			if err := request.CheckWorkBudget(); err != nil {
+				return nil, err
+			}
+		}
+		sampling := timing.BeginSampling(l.now(), l.turnMetrics)
+		// Rust #65370: the attempt freezes the attribution captured with the history
+		// it sends, so input admitted after this point reaches the next attempt.
+		l.dispatcher.FreezeInputOrigin()
 		// Rust #50964: before each sampling request the client compares the full
 		// model-visible tool list with the list retained from the previous request
 		// (`ModelClientSession::inference_tools_changed`) and, when it changed, the
@@ -544,11 +768,17 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 		if stepActivity != nil {
 			stepCtx = tool.WithStepActivity(stepCtx, stepActivity)
 		}
+		// Rust #65025: the self-stop signal belongs to one sampling attempt, so a
+		// retried or later step cannot inherit an earlier worker's stop.
+		var workerSelfStop *tool.WorkerSelfStop
+		if request.WorkerSelfStop {
+			workerSelfStop = tool.NewWorkerSelfStop()
+			stepCtx = tool.WithWorkerSelfStop(stepCtx, workerSelfStop)
+		}
 		// Rust keeps `run_sampling_request` open until the step's in-flight tool
 		// futures have been drained, so the step's tool spans (mcp.tools.call and
 		// the tool records) nest under it. endSamplingRequestSpan closes the span
 		// exactly once on every path that leaves the step.
-		var releaseSearch func()
 		samplingSpanEnded := false
 		endSamplingRequestSpan := func() {
 			if samplingSpanEnded {
@@ -566,10 +796,6 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 			}
 			if samplingSpan != nil {
 				samplingSpan.End()
-			}
-			if releaseSearch != nil {
-				releaseSearch()
-				releaseSearch = nil
 			}
 		}
 		if samplingSpan != nil {
@@ -589,26 +815,14 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 		if iteration > 0 && request.ToolsForStep != nil {
 			stepTools = request.ToolsForStep(stepModel)
 		}
-		if request.ReserveSearch != nil {
-			var err error
-			releaseSearch, err = request.ReserveSearch()
-			if errors.Is(err, ErrSearchReservationUnavailable) {
-				stepTools = withoutModelWebSearchTools(stepTools)
-			} else if err != nil {
-				endSamplingRequestSpan()
-				return nil, err
-			}
-		}
-		if request.OnModelRequest != nil {
-			request.OnModelRequest(stepCtx, ModelRequestHookEvent{
-				Phase: "pre", Model: stepModel, ThreadID: request.ThreadID, TurnID: request.TurnID, CWD: request.CWD,
-			})
-		}
 		unifiedImageBudget := request.UnifiedImageBudget
 		if request.UnifiedImageBudgetForModel != nil {
 			unifiedImageBudget = request.UnifiedImageBudgetForModel(stepModel)
 		}
 		postPromptForIteration := postPromptInputItemsForIteration(postPromptItems, iteration)
+		if iteration == 0 {
+			firstPromptInput = firstPromptInputSnapshot(inputItems, prompt, postPromptForIteration)
+		}
 		var sampledThrough *uint64
 		if request.SamplingCheckpoint != nil {
 			if sequence, ok := request.SamplingCheckpoint(); ok {
@@ -616,7 +830,25 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 				sampledThrough = &value
 			}
 		}
-		response, err := l.agent.Run(stepCtx, &model.AgentRequest{
+		sampleCtx := stepCtx
+		toolCtx := stepCtx
+		streamHandler := combineResponsesStreamHandlers(request.StreamHandler, timingStreamHandler(timing, l.now))
+		var boundary *sampledItemBoundary
+		var cancelSample context.CancelFunc
+		if request.SamplingInterrupt != nil {
+			sampleCtx, cancelSample = context.WithCancel(stepCtx)
+			boundary = &sampledItemBoundary{stop: request.SamplingInterrupt, cancel: cancelSample}
+			var registerErr error
+			toolCtx, registerErr = request.SamplingInterrupt.Register(stepCtx, request.TurnID, boundary.interrupt)
+			if registerErr != nil {
+				cancelSample()
+				endSamplingRequestSpan()
+				return nil, registerErr
+			}
+			streamHandler = boundary.handler(streamHandler)
+			toolCtx = context.WithValue(toolCtx, itemBoundaryToolsKey{}, true)
+		}
+		response, err := l.agent.Run(sampleCtx, &model.AgentRequest{
 			Prompt:                       prompt,
 			Instructions:                 instructions,
 			InputItems:                   inputItems,
@@ -625,6 +857,8 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 			IncrementalTools:             request.IncrementalTools,
 			Model:                        stepModel,
 			UnifiedImageBudget:           unifiedImageBudget,
+			SafeImageDecoder:             request.SafeImageDecoder,
+			IncludeUsageAttribution:      request.IncludeUsageAttribution,
 			ProviderID:                   request.ProviderID,
 			TaskKind:                     request.TaskKind,
 			ThreadID:                     request.ThreadID,
@@ -632,6 +866,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 			TurnID:                       request.TurnID,
 			Ephemeral:                    request.Ephemeral,
 			Originator:                   request.Originator,
+			UserAgent:                    request.UserAgent,
 			Store:                        request.Store,
 			PreviousResponseID:           previousResponseID,
 			PreviousResponseFromPrewarm:  iteration == 0 && request.PreviousResponseFromPrewarm,
@@ -648,14 +883,34 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 			PromptCacheKey:               request.PromptCacheKey,
 			PromptCacheTTL:               request.PromptCacheTTL,
 			CyberAccessProgram:           request.CyberAccessProgram,
-			RequiredCyberAccessPrograms:  append([]string(nil), request.RequiredCyberAccessPrograms...),
-			ClientMetadata:               cloneStringMap(clientMetadata),
-			MCPAttribution:               l.mcpAttributionSnapshot(),
+			RequestCountry:               stepRequestCountry,
+			// Rust #61562/#61587: the model runner pairs Pre/PostModelRequest
+			// hooks per opened response stream. One sampling iteration is one
+			// generation, so its request id stays stable across retries.
+			SamplingKind:                model.SamplingKindSampling,
+			RequestID:                   uuid.NewString(),
+			OnModelRequest:              bridgeModelRequestHook(request.OnModelRequest, request.ThreadID, request.TurnID, request.CWD),
+			OnInputPrepared:             request.OnInputPrepared,
+			RequiredCyberAccessPrograms: append([]string(nil), request.RequiredCyberAccessPrograms...),
+			ClientMetadata:              cloneStringMap(clientMetadata),
+			RefreshClientMetadata:       refreshClientMetadata,
+			ToolResultsForInput: func(input []any, owner string) []model.ToolResultAttachment {
+				if l == nil || l.executedToolCalls == nil {
+					return nil
+				}
+				return l.executedToolCalls.ResultBodyAttachments(owner, input)
+			},
+			ScopeToolResultsForInput: func(input []any) []any {
+				if l == nil || l.executedToolCalls == nil {
+					return input
+				}
+				return l.executedToolCalls.ScopeToolResultsForInput(input)
+			},
 			Trace:                        request.Trace,
 			AttestationProvider:          request.AttestationProvider,
 			OutputSchema:                 request.OutputSchema,
 			DisableHostedImageGeneration: request.DisableHostedImageGeneration,
-			StreamHandler:                combineResponsesStreamHandlers(request.StreamHandler, timingStreamHandler(timing, l.now)),
+			StreamHandler:                streamHandler,
 			OnWireInputBounded: func(original, bounded []any) {
 				if l.executedToolCalls != nil {
 					l.executedToolCalls.InvalidateWireInventoryLoss(original, bounded)
@@ -679,26 +934,14 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 				result.InputItems = append(result.InputItems, item)
 			},
 		})
-		sampling.CloseAt(l.now())
-		if request.OnModelRequest != nil {
-			status := "completed"
-			errorText := ""
-			if err != nil {
-				status = "failed"
-				errorText = err.Error()
-				if stepCtx.Err() != nil {
-					status = "cancelled"
-				}
-			}
-			var usage *model.AgentUsage
-			if response != nil {
-				usage = &response.Usage
-			}
-			request.OnModelRequest(stepCtx, ModelRequestHookEvent{
-				Phase: "post", Status: status, Error: errorText, Model: stepModel,
-				ThreadID: request.ThreadID, TurnID: request.TurnID, CWD: request.CWD, Usage: usage,
-			})
+		if cancelSample != nil {
+			cancelSample()
 		}
+		if request.SamplingInterrupt.Requested() {
+			response = boundary.retain(response)
+			err = nil
+		}
+		sampling.CloseAt(l.now())
 		if response != nil && sampledThrough != nil {
 			value := *sampledThrough
 			response.SampledThroughSequence = &value
@@ -760,6 +1003,16 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 			if request.OnTokenUsage != nil {
 				request.OnTokenUsage(result.Usage)
 			}
+			// Rust #61958: a completion observed before the steer still pays its
+			// bill, and a turn-scoped accounting failure keeps the drained items
+			// and usage in the result.
+			if request.SamplingSettlement != nil {
+				result.SettledResponses++
+				if settleErr := request.SamplingSettlement(&SamplingFollowUpContext{Response: response, Usage: response.Usage, Iteration: iteration, HasToolCalls: false}); settleErr != nil {
+					result.SamplingError = settleErr
+					return result, nil
+				}
+			}
 			if responseID := strings.TrimSpace(response.ResponseID); responseID != "" {
 				previousResponseID = responseID
 			}
@@ -788,7 +1041,42 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 					result.InputItems = append(result.InputItems, abortedToolCallOutputItem(&item))
 				}
 			}
-			continue
+			// Rust #62639: a final answer retained during the drain can defer
+			// queue-only mail. Recheck the boundary instead of reopening the turn
+			// solely because the stream was interrupted; user steering still
+			// reopens the current turn.
+			if responseDefersMailboxDelivery(response) && !l.steerMailbox.HasPendingUserInput(request.ThreadID, request.TurnID) {
+				l.steerMailbox.SetMailboxDeliveryPhase(request.ThreadID, request.TurnID, state.MailboxNextTurn)
+			}
+			mailboxPreempted := l.steerMailbox.AcceptsMailboxDeliveryForCurrentTurn(request.ThreadID, request.TurnID) &&
+				(l.steerMailbox.HasPendingMailboxItems(request.ThreadID, request.TurnID) || l.steerMailbox.HasPendingUserInput(request.ThreadID, request.TurnID))
+			if mailboxPreempted {
+				continue
+			}
+			// Only queue-only mail waits, so the drained response answered the
+			// turn. Keep its usage and run the same follow-up hook a completed
+			// response gets before finishing.
+			if request.SamplingFollowUp != nil {
+				followUp := request.SamplingFollowUp(&SamplingFollowUpContext{Response: response, Usage: result.Usage, Iteration: iteration, HasToolCalls: false})
+				if len(followUp) > 0 {
+					result.InputItems = append(result.InputItems, followUp...)
+					result.SamplingFollowUps++
+					endSamplingRequestSpan()
+					continue
+				}
+			}
+			if continueSampling, completionErr := continueFromCompletionHook(stepCtx, response, iteration, stepModel, stepHookPermissionMode); completionErr != nil {
+				endSamplingRequestSpan()
+				return nil, completionErr
+			} else if continueSampling {
+				endSamplingRequestSpan()
+				continue
+			}
+			result.Response = response
+			profile := timing.CompleteProfile(l.now())
+			result.TimingProfile = &profile
+			endSamplingRequestSpan()
+			return result, nil
 		}
 		if l.executedToolCalls != nil {
 			l.executedToolCalls.CommitAttachment(executedToolCallAttachment)
@@ -842,6 +1130,56 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 		}
 
 		toolItems := toolAgentItems(response)
+		// Rust #61958: the completed response's bill is settled before any of
+		// its buffered tools may start, and a turn-scoped accounting failure
+		// keeps the response's output and usage in this result.
+		if request.SamplingSettlement != nil {
+			result.SettledResponses++
+			if settleErr := request.SamplingSettlement(&SamplingFollowUpContext{Response: response, Usage: response.Usage, Iteration: iteration, HasToolCalls: len(toolItems) > 0}); settleErr != nil {
+				result.SamplingError = settleErr
+				// Refused calls still publish aborted outputs so the persisted
+				// tool-call history stays complete for the next turn.
+				l.abortPendingToolItems(result, toolItems, "aborted before handler start: usage accounting failed")
+				endSamplingRequestSpan()
+				return result, nil
+			}
+		}
+		if request.SamplingInterrupt.Requested() {
+			l.abortInterruptedToolItems(result, toolItems)
+			result.SamplingInterrupted = true
+			profile := timing.CompleteProfile(l.now())
+			result.TimingProfile = &profile
+			endSamplingRequestSpan()
+			return result, nil
+		}
+		// Rust #61577: after_complete_response settles usage and synchronous
+		// post-hooks before releasing the response's tool calls. Go already
+		// holds the completed response here, so the follow-up (usage
+		// accounting and budget reminders) runs once before dispatch.
+		toolFollowUpSettled := false
+		if len(toolItems) > 0 && request.SettleBeforeToolDispatch && request.SamplingFollowUp != nil {
+			followUp := request.SamplingFollowUp(&SamplingFollowUpContext{Response: response, Usage: result.Usage, Iteration: iteration, HasToolCalls: true})
+			if len(followUp) > 0 {
+				result.InputItems = append(result.InputItems, followUp...)
+				result.SamplingFollowUps++
+			}
+			toolFollowUpSettled = true
+		}
+		// Rust #61582/#61577: the response that exhausts the shared budget must
+		// not start its buffered tools. Refused calls still publish aborted
+		// outputs so the tool-call history stays complete; the turn then fails
+		// with SessionBudgetExceeded after its accepted items are persisted.
+		if request.CheckWorkBudget != nil {
+			if err := request.CheckWorkBudget(); err != nil {
+				l.abortPendingToolItems(result, toolItems, "aborted before handler start: rollout budget exhausted")
+				// Rust TurnWork::accept_response fails the turn here, after the
+				// accepted items are persisted, so a crossing final response ends
+				// in SessionBudgetExceeded instead of completing.
+				result.SamplingError = err
+				endSamplingRequestSpan()
+				return result, nil
+			}
+		}
 		if request.OnAssistantMessage != nil && responseHasAssistantMessage(response) {
 			request.OnAssistantMessage(response, iteration, len(toolItems) > 0)
 		}
@@ -866,7 +1204,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 			endSamplingRequestSpan()
 			continue
 		}
-		if len(toolItems) > 0 && request.SamplingCompaction != nil {
+		if len(toolItems) > 0 && request.SamplingCompaction != nil && workBudgetAllowsNewWork(request) && !postCompactionToolProgressRequired {
 			// Rust #49262/#59245: the automatic compaction runs in its own
 			// `codex.compaction` phase span and timing segment.
 			compactionSpan := startTurnPhaseSpan(ctx, request, samplingSpan, CompactionPhaseSpanName, TurnPhaseCompaction, request.ThreadID, request.TurnID)
@@ -899,11 +1237,22 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 					result.Responses = nil
 					result.ToolExecutions = nil
 					previousResponseID = compacted.PreviousResponseID
+					postCompactionToolProgressRequired = true
 				}
 				result.Compactions++
+				if request.SamplingInterrupt.Requested() {
+					result.SamplingInterrupted = true
+					endSamplingRequestSpan()
+					return result, nil
+				}
 				endSamplingRequestSpan()
 				continue
 			}
+		}
+		if len(toolItems) == 0 && request.SamplingInterrupt.Unregister() {
+			result.SamplingInterrupted = true
+			endSamplingRequestSpan()
+			return result, nil
 		}
 		if len(toolItems) == 0 && request.SamplingFollowUp != nil {
 			followUp := request.SamplingFollowUp(&SamplingFollowUpContext{Response: response, Usage: result.Usage, Iteration: iteration, HasToolCalls: len(toolItems) > 0})
@@ -922,7 +1271,8 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 			// finalized answer with one more sampling request. A steered user
 			// message reopens the phase (SteerMailbox::Enqueue), so explicit
 			// same-turn work still continues the turn here.
-			if l.steerMailbox.AcceptsMailboxDeliveryForCurrentTurn(request.ThreadID, request.TurnID) {
+			if l.steerMailbox.AcceptsMailboxDeliveryForCurrentTurn(request.ThreadID, request.TurnID) &&
+				workBudgetAllowsNewWork(request) {
 				steer, steerErr := drainSteerChecked(l.steerMailbox, request)
 				if steerErr != nil {
 					endSamplingRequestSpan()
@@ -931,6 +1281,9 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 				if steer != nil && (len(steer.InputItems) > 0 || len(steer.ClientMetadata) > 0) {
 					result.InputItems = append(result.InputItems, steer.InputItems...)
 					result.SteerInputItems = append(result.SteerInputItems, steer.InputItems...)
+					if len(steer.InputItems) > 0 && request.OnSteerInputItems != nil {
+						request.OnSteerInputItems(steer.InputItems)
+					}
 					if len(steer.ClientMetadata) > 0 {
 						clientMetadata = transformClientMetadata(steer.ClientMetadata, request.ClientMetadataTransform)
 					}
@@ -943,6 +1296,13 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 			}
 		}
 		if len(toolItems) == 0 {
+			if continueSampling, completionErr := continueFromCompletionHook(stepCtx, response, iteration, stepModel, stepHookPermissionMode); completionErr != nil {
+				endSamplingRequestSpan()
+				return nil, completionErr
+			} else if continueSampling {
+				endSamplingRequestSpan()
+				continue
+			}
 			profile := timing.CompleteProfile(l.now())
 			result.TimingProfile = &profile
 			endSamplingRequestSpan()
@@ -963,16 +1323,25 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 		toolBlockingSpan := startTurnPhaseSpan(ctx, request, samplingSpan, ToolBlockingPhaseSpanName, TurnPhaseToolBlocking, request.ThreadID, request.TurnID)
 		batch := l.dispatcher.BatchTiming()
 		toolBlocking := timing.BeginToolBlocking(l.now(), batch)
-		executions, err := l.dispatcher.ExecuteToolItemsWithBatch(stepCtx, toolItems, batch)
+		executions, err := l.dispatcher.ExecuteToolItemsWithBatch(toolCtx, toolItems, batch)
 		toolBlocking.CloseAt(l.now())
 		if toolBlockingSpan != nil {
 			toolBlockingSpan.End()
 		}
 		endSamplingRequestSpan()
 		if err != nil {
-			return nil, err
+			// The completed model response and its usage remain part of the
+			// turn when a tool is cancelled. In particular, cancelling an
+			// approval aborts the turn only after Rust has recorded the tool call
+			// and token usage. Let the host persist that partial result before it
+			// records the interruption boundary.
+			if errors.Is(err, context.Canceled) || errors.Is(err, tool.ErrToolCancelled) {
+				l.abortPendingToolItems(result, toolItems, "aborted by user")
+			}
+			return result, err
 		}
 		result.ToolExecutions = append(result.ToolExecutions, executions...)
+		postCompactionToolProgressRequired = false
 		for i := range executions {
 			if executions[i].Response != nil {
 				result.InputItems = append(result.InputItems, executions[i].Response)
@@ -981,26 +1350,37 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 				result.InputItems = append(result.InputItems, executions[i].InputItems...)
 			}
 		}
-		if request.SamplingFollowUp != nil {
+		if request.SamplingInterrupt.Unregister() {
+			result.SamplingInterrupted = true
+			return result, nil
+		}
+		if request.SamplingFollowUp != nil && !toolFollowUpSettled {
 			followUp := request.SamplingFollowUp(&SamplingFollowUpContext{Response: response, Usage: result.Usage, Iteration: iteration, HasToolCalls: true})
 			if len(followUp) > 0 {
 				result.InputItems = append(result.InputItems, followUp...)
 				result.SamplingFollowUps++
 			}
 		}
+		// Rust #65025: the worker goes idle after this batch unless a send in it
+		// failed. Queued input still opens another model request.
+		if workerSelfStop != nil && workerSelfStop.StopsFollowUp() && !l.hasPendingTurnInput(request) {
+			profile := timing.CompleteProfile(l.now())
+			result.TimingProfile = &profile
+			return result, nil
+		}
 	}
 }
 
-// mcpAttributionSnapshot reports the thread's cumulative MCP attribution at the
-// sampling step about to issue a request (Rust
-// `ExecutedToolCalls::mcp_attribution_snapshot`). A loop without a recorder
-// reports nothing.
-func (l *AgentLoop) mcpAttributionSnapshot() *retainedctx.McpAttribution {
-	if l == nil || l.mcpAttribution == nil {
-		return nil
+// hasPendingTurnInput mirrors Rust InputQueue::has_pending_input for a V3
+// worker's self-stop: queued user input or accepted mail keeps the turn open.
+func (l *AgentLoop) hasPendingTurnInput(request *AgentLoopRequest) bool {
+	if l == nil || l.steerMailbox == nil || request == nil {
+		return false
 	}
-	snapshot := l.mcpAttribution.McpAttributionSnapshot()
-	return &snapshot
+	if !workBudgetAllowsNewWork(request) {
+		return false
+	}
+	return l.steerMailbox.HasPending(request.ThreadID, request.TurnID)
 }
 
 // mailboxPreemptionEventName mirrors the tracing event name Rust emits when a
@@ -1251,6 +1631,16 @@ func agentItemRecordsTTFT(item *model.AgentItem) bool {
 // drainSteerChecked drains the mailbox and lets the host reject the delivered
 // input before it joins the conversation (Rust #58430: uploaded audio is
 // rejected inside the turn runner). A rejection fails the turn.
+// workBudgetAllowsNewWork reports whether the shared rollout budget still
+// admits new work (Rust RolloutBudget::can_receive_turn_input and
+// Session::inline_compaction_allowed, #61583).
+func workBudgetAllowsNewWork(request *AgentLoopRequest) bool {
+	if request == nil || request.CheckWorkBudget == nil {
+		return true
+	}
+	return request.CheckWorkBudget() == nil
+}
+
 func drainSteerChecked(mailbox *SteerMailbox, request *AgentLoopRequest) (*SteerDrainResult, error) {
 	steer := drainSteer(mailbox, request)
 	if steer == nil || request == nil || request.ValidateSteerInput == nil || len(steer.InputItems) == 0 {
@@ -1293,6 +1683,36 @@ func toolAgentItems(response *model.AgentResponse) []model.AgentItem {
 		}
 	}
 	return out
+}
+
+// abortPendingToolItems records a completed response's tool calls in the turn
+// history and publishes aborted outputs for them without starting a handler.
+// Used when the response's settlement fails or the shared budget refuses new
+// work: the persisted history stays complete and the next request remains
+// valid (Rust #61577/#61582/#61958).
+func (l *AgentLoop) abortPendingToolItems(result *AgentLoopResult, toolItems []model.AgentItem, reason string) {
+	if result == nil || len(toolItems) == 0 {
+		return
+	}
+	for i := range toolItems {
+		result.InputItems = append(result.InputItems, &toolItems[i])
+	}
+	if l.dispatcher != nil {
+		executions := l.dispatcher.AbortToolItems(toolItems, reason)
+		result.ToolExecutions = append(result.ToolExecutions, executions...)
+		for i := range executions {
+			if executions[i].Response != nil {
+				result.InputItems = append(result.InputItems, executions[i].Response)
+			}
+			if len(executions[i].InputItems) > 0 {
+				result.InputItems = append(result.InputItems, executions[i].InputItems...)
+			}
+		}
+		return
+	}
+	for i := range toolItems {
+		result.InputItems = append(result.InputItems, abortedToolCallOutputItem(&toolItems[i]))
+	}
 }
 
 func isToolAgentItem(item *model.AgentItem) bool {

@@ -1,0 +1,140 @@
+{
+  "name": "soak-idle",
+  "commit": "fb6a01cf",
+  "started_at": "2026-10-29T16:46:31.7178193+08:00",
+  "ended_at": "2026-10-29T16:46:40.7261989+08:00",
+  "env": {
+    "duration": "5s",
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows",
+    "settle": "2s"
+  },
+  "metrics": {
+    "soak.goroutines_final": 6,
+    "soak.idle_ticks": 50,
+    "soak.open_fds_final": 248
+  },
+  "samples": [
+    {
+      "at": "2026-10-29T16:46:33.7254737+08:00",
+      "heap_alloc_bytes": 12360760,
+      "heap_inuse_bytes": 16670720,
+      "heap_sys_bytes": 354156544,
+      "heap_objects": 23823,
+      "goroutines": 6,
+      "rss_bytes": 46039040,
+      "rss_known": true,
+      "open_fds": 248,
+      "fds_known": true
+    },
+    {
+      "at": "2026-10-29T16:46:33.7254737+08:00",
+      "heap_alloc_bytes": 12361944,
+      "heap_inuse_bytes": 16670720,
+      "heap_sys_bytes": 354156544,
+      "heap_objects": 23840,
+      "goroutines": 8,
+      "rss_bytes": 46043136,
+      "rss_known": true,
+      "open_fds": 248,
+      "fds_known": true
+    },
+    {
+      "at": "2026-10-29T16:46:34.7259289+08:00",
+      "heap_alloc_bytes": 12362520,
+      "heap_inuse_bytes": 16670720,
+      "heap_sys_bytes": 354156544,
+      "heap_objects": 23848,
+      "goroutines": 8,
+      "rss_bytes": 46043136,
+      "rss_known": true,
+      "open_fds": 248,
+      "fds_known": true
+    },
+    {
+      "at": "2026-10-29T16:46:35.725966+08:00",
+      "heap_alloc_bytes": 12363040,
+      "heap_inuse_bytes": 16670720,
+      "heap_sys_bytes": 354156544,
+      "heap_objects": 23853,
+      "goroutines": 8,
+      "rss_bytes": 46043136,
+      "rss_known": true,
+      "open_fds": 248,
+      "fds_known": true
+    },
+    {
+      "at": "2026-10-29T16:46:36.7258173+08:00",
+      "heap_alloc_bytes": 12363176,
+      "heap_inuse_bytes": 16670720,
+      "heap_sys_bytes": 354156544,
+      "heap_objects": 23857,
+      "goroutines": 8,
+      "rss_bytes": 46043136,
+      "rss_known": true,
+      "open_fds": 248,
+      "fds_known": true
+    },
+    {
+      "at": "2026-10-29T16:46:37.7255307+08:00",
+      "heap_alloc_bytes": 12364208,
+      "heap_inuse_bytes": 16670720,
+      "heap_sys_bytes": 354156544,
+      "heap_objects": 23862,
+      "goroutines": 8,
+      "rss_bytes": 46043136,
+      "rss_known": true,
+      "open_fds": 248,
+      "fds_known": true
+    },
+    {
+      "at": "2026-10-29T16:46:38.7255896+08:00",
+      "heap_alloc_bytes": 12364344,
+      "heap_inuse_bytes": 16670720,
+      "heap_sys_bytes": 354156544,
+      "heap_objects": 23866,
+      "goroutines": 9,
+      "rss_bytes": 46043136,
+      "rss_known": true,
+      "open_fds": 248,
+      "fds_known": true
+    },
+    {
+      "at": "2026-10-29T16:46:40.7258304+08:00",
+      "heap_alloc_bytes": 12364480,
+      "heap_inuse_bytes": 16670720,
+      "heap_sys_bytes": 354156544,
+      "heap_objects": 23870,
+      "goroutines": 6,
+      "rss_bytes": 46043136,
+      "rss_known": true,
+      "open_fds": 248,
+      "fds_known": true
+    }
+  ],
+  "checks": [
+    {
+      "name": "soak.rss",
+      "passed": false,
+      "skipped": true,
+      "detail": "window shorter than 60s"
+    },
+    {
+      "name": "soak.goroutines",
+      "passed": true,
+      "detail": "+0 (budget +5)"
+    },
+    {
+      "name": "soak.open_fds",
+      "passed": true,
+      "detail": "+0 (budget +5)"
+    },
+    {
+      "name": "soak.idle_ticks",
+      "passed": true,
+      "detail": "ticks=50"
+    }
+  ],
+  "passed": true
+}

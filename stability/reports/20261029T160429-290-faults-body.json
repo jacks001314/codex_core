@@ -1,0 +1,28 @@
+{
+  "name": "faults-body",
+  "started_at": "2026-10-29T16:04:29.2900387+08:00",
+  "ended_at": "2026-10-29T16:04:29.2990685+08:00",
+  "checks": [
+    {
+      "name": "fault.abort_mid_stream.recovered",
+      "passed": true,
+      "detail": "requests=2"
+    },
+    {
+      "name": "fault.partial_frame.recovered",
+      "passed": true,
+      "detail": "requests=2"
+    },
+    {
+      "name": "fault.invalid_sse.rejected",
+      "passed": true,
+      "detail": "ok"
+    },
+    {
+      "name": "fault.proxy_drop.surfaced",
+      "passed": true,
+      "detail": "ok"
+    }
+  ],
+  "passed": true
+}

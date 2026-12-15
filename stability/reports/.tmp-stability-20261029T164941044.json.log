@@ -1,0 +1,76 @@
+{"Time":"2026-10-29T16:49:51.8908869+08:00","Action":"start","Package":"codex_go/stability/scenarios"}
+{"Time":"2026-10-29T16:49:51.9633131+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors"}
+{"Time":"2026-10-29T16:49:51.9633131+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors","Output":"=== RUN   TestFaultStreamStatusErrors\n"}
+{"Time":"2026-10-29T16:49:51.9633131+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors/rate_limit"}
+{"Time":"2026-10-29T16:49:51.9633131+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors/rate_limit","Output":"=== RUN   TestFaultStreamStatusErrors/rate_limit\n"}
+{"Time":"2026-10-29T16:49:51.9664807+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors/server_error"}
+{"Time":"2026-10-29T16:49:51.9664807+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors/server_error","Output":"=== RUN   TestFaultStreamStatusErrors/server_error\n"}
+{"Time":"2026-10-29T16:49:51.9680776+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors/slow_header"}
+{"Time":"2026-10-29T16:49:51.9680776+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors/slow_header","Output":"=== RUN   TestFaultStreamStatusErrors/slow_header\n"}
+{"Time":"2026-10-29T16:49:54.9826641+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors","Output":"--- PASS: TestFaultStreamStatusErrors (3.02s)\n"}
+{"Time":"2026-10-29T16:49:54.9826641+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors/rate_limit","Output":"    --- PASS: TestFaultStreamStatusErrors/rate_limit (0.00s)\n"}
+{"Time":"2026-10-29T16:49:54.9826641+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors/rate_limit","Elapsed":0}
+{"Time":"2026-10-29T16:49:54.9826641+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors/server_error","Output":"    --- PASS: TestFaultStreamStatusErrors/server_error (0.00s)\n"}
+{"Time":"2026-10-29T16:49:54.9826641+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors/server_error","Elapsed":0}
+{"Time":"2026-10-29T16:49:54.9826641+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors/slow_header","Output":"    --- PASS: TestFaultStreamStatusErrors/slow_header (3.00s)\n"}
+{"Time":"2026-10-29T16:49:54.9826641+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors/slow_header","Elapsed":3}
+{"Time":"2026-10-29T16:49:54.9826641+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors","Elapsed":3.02}
+{"Time":"2026-10-29T16:49:54.9826641+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures"}
+{"Time":"2026-10-29T16:49:54.9826641+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures","Output":"=== RUN   TestFaultStreamBodyFailures\n"}
+{"Time":"2026-10-29T16:49:54.9826641+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/abort_mid_stream"}
+{"Time":"2026-10-29T16:49:54.9826641+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/abort_mid_stream","Output":"=== RUN   TestFaultStreamBodyFailures/abort_mid_stream\n"}
+{"Time":"2026-10-29T16:49:54.9864328+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/partial_frame"}
+{"Time":"2026-10-29T16:49:54.9864328+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/partial_frame","Output":"=== RUN   TestFaultStreamBodyFailures/partial_frame\n"}
+{"Time":"2026-10-29T16:49:54.9898204+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/invalid_sse"}
+{"Time":"2026-10-29T16:49:54.9898204+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/invalid_sse","Output":"=== RUN   TestFaultStreamBodyFailures/invalid_sse\n"}
+{"Time":"2026-10-29T16:49:54.9911882+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/proxy_drop"}
+{"Time":"2026-10-29T16:49:54.9911882+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/proxy_drop","Output":"=== RUN   TestFaultStreamBodyFailures/proxy_drop\n"}
+{"Time":"2026-10-29T16:49:54.9943321+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures","Output":"--- PASS: TestFaultStreamBodyFailures (0.01s)\n"}
+{"Time":"2026-10-29T16:49:54.9943321+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/abort_mid_stream","Output":"    --- PASS: TestFaultStreamBodyFailures/abort_mid_stream (0.00s)\n"}
+{"Time":"2026-10-29T16:49:54.9943321+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/abort_mid_stream","Elapsed":0}
+{"Time":"2026-10-29T16:49:54.9943321+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/partial_frame","Output":"    --- PASS: TestFaultStreamBodyFailures/partial_frame (0.00s)\n"}
+{"Time":"2026-10-29T16:49:54.9943321+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/partial_frame","Elapsed":0}
+{"Time":"2026-10-29T16:49:54.9943321+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/invalid_sse","Output":"    --- PASS: TestFaultStreamBodyFailures/invalid_sse (0.00s)\n"}
+{"Time":"2026-10-29T16:49:54.9943321+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/invalid_sse","Elapsed":0}
+{"Time":"2026-10-29T16:49:54.9943321+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/proxy_drop","Output":"    --- PASS: TestFaultStreamBodyFailures/proxy_drop (0.00s)\n"}
+{"Time":"2026-10-29T16:49:54.9943321+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/proxy_drop","Elapsed":0}
+{"Time":"2026-10-29T16:49:54.9943321+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures","Elapsed":0.01}
+{"Time":"2026-10-29T16:49:54.9943321+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestFaultCancelMidStream"}
+{"Time":"2026-10-29T16:49:54.9943321+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultCancelMidStream","Output":"=== RUN   TestFaultCancelMidStream\n"}
+{"Time":"2026-10-29T16:49:55.1464957+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultCancelMidStream","Output":"--- PASS: TestFaultCancelMidStream (0.15s)\n"}
+{"Time":"2026-10-29T16:49:55.1464957+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestFaultCancelMidStream","Elapsed":0.15}
+{"Time":"2026-10-29T16:49:55.1464957+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestFaultOversizedResponse"}
+{"Time":"2026-10-29T16:49:55.1464957+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultOversizedResponse","Output":"=== RUN   TestFaultOversizedResponse\n"}
+{"Time":"2026-10-29T16:49:57.0340722+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultOversizedResponse","Output":"--- PASS: TestFaultOversizedResponse (1.89s)\n"}
+{"Time":"2026-10-29T16:49:57.0340722+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestFaultOversizedResponse","Elapsed":1.89}
+{"Time":"2026-10-29T16:49:57.0340722+08:00","Action":"output","Package":"codex_go/stability/scenarios","Output":"PASS\n"}
+{"Time":"2026-10-29T16:49:57.0439246+08:00","Action":"output","Package":"codex_go/stability/scenarios","Output":"ok  \tcodex_go/stability/scenarios\t5.153s\n"}
+{"Time":"2026-10-29T16:49:57.0439246+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Elapsed":5.153}
+{"Time":"2026-10-29T16:49:58.227319+08:00","Action":"start","Package":"codex_go/turn"}
+{"Time":"2026-10-29T16:49:58.2671226+08:00","Action":"run","Package":"codex_go/turn","Test":"TestFaultToolHandlerError"}
+{"Time":"2026-10-29T16:49:58.2676342+08:00","Action":"output","Package":"codex_go/turn","Test":"TestFaultToolHandlerError","Output":"=== RUN   TestFaultToolHandlerError\n"}
+{"Time":"2026-10-29T16:49:58.2849983+08:00","Action":"output","Package":"codex_go/turn","Test":"TestFaultToolHandlerError","Output":"--- PASS: TestFaultToolHandlerError (0.02s)\n"}
+{"Time":"2026-10-29T16:49:58.2849983+08:00","Action":"pass","Package":"codex_go/turn","Test":"TestFaultToolHandlerError","Elapsed":0.02}
+{"Time":"2026-10-29T16:49:58.2849983+08:00","Action":"run","Package":"codex_go/turn","Test":"TestFaultToolHandlerPanic"}
+{"Time":"2026-10-29T16:49:58.2849983+08:00","Action":"output","Package":"codex_go/turn","Test":"TestFaultToolHandlerPanic","Output":"=== RUN   TestFaultToolHandlerPanic\n"}
+{"Time":"2026-10-29T16:49:58.2855606+08:00","Action":"output","Package":"codex_go/turn","Test":"TestFaultToolHandlerPanic","Output":"--- PASS: TestFaultToolHandlerPanic (0.00s)\n"}
+{"Time":"2026-10-29T16:49:58.2855606+08:00","Action":"pass","Package":"codex_go/turn","Test":"TestFaultToolHandlerPanic","Elapsed":0}
+{"Time":"2026-10-29T16:49:58.2855606+08:00","Action":"run","Package":"codex_go/turn","Test":"TestFaultToolCancellation"}
+{"Time":"2026-10-29T16:49:58.2855606+08:00","Action":"output","Package":"codex_go/turn","Test":"TestFaultToolCancellation","Output":"=== RUN   TestFaultToolCancellation\n"}
+{"Time":"2026-10-29T16:49:58.2871255+08:00","Action":"output","Package":"codex_go/turn","Test":"TestFaultToolCancellation","Output":"--- PASS: TestFaultToolCancellation (0.00s)\n"}
+{"Time":"2026-10-29T16:49:58.2871255+08:00","Action":"pass","Package":"codex_go/turn","Test":"TestFaultToolCancellation","Elapsed":0}
+{"Time":"2026-10-29T16:49:58.2871255+08:00","Action":"run","Package":"codex_go/turn","Test":"TestFaultToolErrorSoak"}
+{"Time":"2026-10-29T16:49:58.2871255+08:00","Action":"output","Package":"codex_go/turn","Test":"TestFaultToolErrorSoak","Output":"=== RUN   TestFaultToolErrorSoak\n"}
+{"Time":"2026-10-29T16:49:58.2903103+08:00","Action":"output","Package":"codex_go/turn","Test":"TestFaultToolErrorSoak","Output":"--- PASS: TestFaultToolErrorSoak (0.00s)\n"}
+{"Time":"2026-10-29T16:49:58.2903103+08:00","Action":"pass","Package":"codex_go/turn","Test":"TestFaultToolErrorSoak","Elapsed":0}
+{"Time":"2026-10-29T16:49:58.2903103+08:00","Action":"output","Package":"codex_go/turn","Output":"PASS\n"}
+{"Time":"2026-10-29T16:49:58.2961066+08:00","Action":"output","Package":"codex_go/turn","Output":"ok  \tcodex_go/turn\t0.069s\n"}
+{"Time":"2026-10-29T16:49:58.2961066+08:00","Action":"pass","Package":"codex_go/turn","Elapsed":0.069}
+{"Time":"2026-10-29T16:49:59.1490574+08:00","Action":"start","Package":"codex_go/state"}
+{"Time":"2026-10-29T16:49:59.1880333+08:00","Action":"run","Package":"codex_go/state","Test":"TestFaultDiskFull"}
+{"Time":"2026-10-29T16:49:59.1880333+08:00","Action":"output","Package":"codex_go/state","Test":"TestFaultDiskFull","Output":"=== RUN   TestFaultDiskFull\n"}
+{"Time":"2026-10-29T16:49:59.2223693+08:00","Action":"output","Package":"codex_go/state","Test":"TestFaultDiskFull","Output":"--- PASS: TestFaultDiskFull (0.03s)\n"}
+{"Time":"2026-10-29T16:49:59.2223693+08:00","Action":"pass","Package":"codex_go/state","Test":"TestFaultDiskFull","Elapsed":0.03}
+{"Time":"2026-10-29T16:49:59.2223693+08:00","Action":"output","Package":"codex_go/state","Output":"PASS\n"}
+{"Time":"2026-10-29T16:49:59.2259665+08:00","Action":"output","Package":"codex_go/state","Output":"ok  \tcodex_go/state\t0.077s\n"}
+{"Time":"2026-10-29T16:49:59.2259665+08:00","Action":"pass","Package":"codex_go/state","Elapsed":0.077}

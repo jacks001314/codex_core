@@ -1,0 +1,41 @@
+{
+  "name": "large-thread-items",
+  "commit": "4dc51e5a",
+  "started_at": "2026-10-29T17:12:23.3472261+08:00",
+  "ended_at": "2026-10-29T17:12:23.3472261+08:00",
+  "env": {
+    "elapsed": "63.5553ms",
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows",
+    "items": "200000"
+  },
+  "metrics": {
+    "large.thread_items.append_ms": 63,
+    "large.thread_items.per_item_bytes": 370.81072,
+    "large.thread_items.retained_bytes": 74162144
+  },
+  "checks": [
+    {
+      "name": "large.thread_items.count",
+      "passed": true,
+      "detail": "messages=200000 want=200000"
+    },
+    {
+      "name": "large.thread_items.per_item_bytes",
+      "passed": true,
+      "detail": "per_item=370.8 retained=74162144 budget=512"
+    },
+    {
+      "name": "large.thread_items.peak_heap",
+      "passed": true,
+      "detail": "heap=76773464 budget=536870912"
+    },
+    {
+      "name": "large.thread_items.append_ms",
+      "passed": true,
+      "detail": "elapsed=63.5553ms budget=30s"
+    }
+  ],
+  "passed": true
+}

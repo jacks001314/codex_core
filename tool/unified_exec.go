@@ -54,6 +54,10 @@ var (
 	ErrUnifiedExecUnknownProcess   = errors.New("unknown process id")
 	ErrUnifiedExecProcessLimit     = errors.New("unified exec process limit reached")
 	ErrUnifiedExecStdinClosed      = errors.New("stdin is closed for this session; rerun exec_command with tty=true to keep stdin open")
+	// ErrUnifiedExecCancelled reports a terminal interaction whose turn was
+	// cancelled while its approval was pending (Rust #65036). The executor
+	// publishes it as an aborted call instead of a failed write.
+	ErrUnifiedExecCancelled        = errors.New("terminal interaction cancelled with its turn")
 	startUnifiedExecWindowsSandbox = startUnifiedExecWindowsSandboxCommand
 )
 
@@ -91,6 +95,13 @@ type UnifiedExecManager struct {
 	// spanSink opens the pipeline's lifecycle spans (Rust #45505); nil leaves
 	// the pipeline untraced.
 	spanSink UnifiedExecSpanSink
+	// launchFailureMu guards admission and draining for process-creation
+	// failure events. Close seals admission and waits for every publication
+	// that entered first (Rust #64346 launch_failure_writes).
+	launchFailureMu     sync.Mutex
+	launchFailureCond   *sync.Cond
+	launchFailureWrites int
+	launchFailureClosed bool
 }
 
 // WriteStdinApprovalRequest carries a terminal input review's inputs, mirroring
@@ -353,13 +364,21 @@ type unifiedExecProcess struct {
 	eventPending      []byte
 	emittedDeltas     int
 	exited            bool
-	exitCode          int
-	waitErr           error
-	timedOut          bool
-	sandboxDenied     bool
-	eventsStarted     bool
-	pendingEvents     []UnifiedExecEvent
-	endOnce           sync.Once
+	// processExited reports that the executor or OS process has exited. It
+	// can precede finalization while the output collector still records the
+	// exit code (Rust #62557 state.has_exited).
+	processExited bool
+	// exitCodeKnown makes the exit status and code one state. Rust #63896
+	// derives has_exited from the shared exit code, so callers never observe an
+	// exited process before its code is available.
+	exitCodeKnown bool
+	exitCode      int
+	waitErr       error
+	timedOut      bool
+	sandboxDenied bool
+	eventsStarted bool
+	pendingEvents []UnifiedExecEvent
+	endOnce       sync.Once
 }
 
 type unifiedExecSandboxProcess interface {
@@ -462,7 +481,7 @@ func (m *UnifiedExecManager) Exec(ctx context.Context, req *ShellRequest, callID
 		}, launchEnv)
 		if prepareErr != nil {
 			m.releaseProcessID(processID)
-			emitUnifiedExecLaunchFailure(req, callID, prepareErr)
+			m.emitUnifiedExecLaunchFailure(req, callID, prepareErr)
 			return nil, prepareErr
 		}
 		if prepared != nil {
@@ -470,6 +489,16 @@ func (m *UnifiedExecManager) Exec(ctx context.Context, req *ShellRequest, callID
 			launchEnv = prepared.Env
 		}
 		snapshotReader = reader
+	}
+	// Rust #64753: preparation can be cancelled, so the launch re-checks the
+	// caller's cancellation after preparation and before the shell starts. A
+	// cancelled launch reserves nothing and reports the ordinary abort result.
+	if err := ctx.Err(); err != nil {
+		if snapshotReader != nil {
+			_ = snapshotReader.Close()
+		}
+		m.releaseProcessID(processID)
+		return nil, err
 	}
 	cmd := osexec.Command(command[0], command[1:]...)
 	cmd.Dir = req.CWD
@@ -485,7 +514,7 @@ func (m *UnifiedExecManager) Exec(ctx context.Context, req *ShellRequest, callID
 	openSession.finish(err, ctx)
 	if err != nil {
 		m.releaseProcessID(processID)
-		emitUnifiedExecLaunchFailure(req, callID, err)
+		m.emitUnifiedExecLaunchFailure(req, callID, err)
 		return nil, err
 	}
 	process := &unifiedExecProcess{
@@ -580,7 +609,7 @@ func (m *UnifiedExecManager) execWindowsSandbox(ctx context.Context, req *ShellR
 	openSession.finish(err, ctx)
 	if err != nil {
 		m.releaseProcessID(processID)
-		emitUnifiedExecLaunchFailure(req, callID, err)
+		m.emitUnifiedExecLaunchFailure(req, callID, err)
 		return nil, err
 	}
 	process := &unifiedExecProcess{
@@ -748,7 +777,13 @@ func (m *UnifiedExecManager) execRemote(ctx context.Context, req *ShellRequest, 
 	if req.UnifiedExecProvisioned {
 		connectBudget = execserver.ProvisionedEnvironmentConnectTimeout()
 	}
-	connectCtx, cancel := context.WithTimeout(context.Background(), connectBudget)
+	// Rust #64753: an interrupt that arrives while the command waits for its
+	// executor connection cancels the wait instead of launching afterwards. The
+	// connect budget is otherwise unchanged.
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	connectCtx, cancel := context.WithTimeout(ctx, connectBudget)
 	defer cancel()
 	var client *execserver.Client
 	var err error
@@ -768,6 +803,14 @@ func (m *UnifiedExecManager) execRemote(ctx context.Context, req *ShellRequest, 
 		})
 	}
 	if err != nil {
+		m.releaseProcessID(processID)
+		return nil, err
+	}
+	// Rust #64753 (ExecServerError::StartCancelled): the executor connection can
+	// recover after the caller was cancelled. The recovered connection is closed
+	// instead of dispatching a command the interrupted turn cannot reach.
+	if err := ctx.Err(); err != nil {
+		_ = client.Close()
 		m.releaseProcessID(processID)
 		return nil, err
 	}
@@ -878,6 +921,20 @@ func (m *UnifiedExecManager) execRemote(ctx context.Context, req *ShellRequest, 
 	// Rust reports the executor's process start as a trace-safe event, because a
 	// sandbox retry can reuse the public id for a new executor process.
 	openSession.processStartRequested(processID, remoteID)
+	// Rust #61851 exec_server_params_for_request: capture only applies to a
+	// sandboxed launch, and only a local Linux sandbox can capture TCP itself.
+	managedNetwork := unifiedExecManagedNetworkContext(req.ManagedNetwork)
+	networkProxy := req.RemoteNetworkProxy
+	managedNetwork, networkProxy = trimUnifiedExecTransparentTCP(len(sandboxJSON) > 0, managedNetwork, networkProxy)
+	// Rust #64753: once dispatched the response is preserved, so the final
+	// cancellation check happens immediately before the start request.
+	if err := ctx.Err(); err != nil {
+		openSession.finish(err, ctx)
+		events.Close()
+		_ = client.Close()
+		m.releaseProcessID(processID)
+		return nil, err
+	}
 	startResponse, err := client.Start(startCtx, &execserver.ExecParams{
 		ProcessID:             remoteID,
 		Metadata:              unifiedExecWireMetadata(req, callID),
@@ -890,8 +947,8 @@ func (m *UnifiedExecManager) execRemote(ctx context.Context, req *ShellRequest, 
 		PipeStdin:             false,
 		Sandbox:               sandboxJSON,
 		EnforceManagedNetwork: req.EnforceManagedNetwork,
-		ManagedNetwork:        unifiedExecManagedNetworkContext(req.ManagedNetwork),
-		NetworkProxy:          req.RemoteNetworkProxy,
+		ManagedNetwork:        managedNetwork,
+		NetworkProxy:          networkProxy,
 	})
 	startCancel()
 	openSession.finish(err, ctx)
@@ -899,7 +956,7 @@ func (m *UnifiedExecManager) execRemote(ctx context.Context, req *ShellRequest, 
 		events.Close()
 		_ = client.Close()
 		m.releaseProcessID(processID)
-		emitUnifiedExecLaunchFailure(req, callID, err)
+		m.emitUnifiedExecLaunchFailure(req, callID, err)
 		return nil, err
 	}
 	process := &unifiedExecProcess{
@@ -1028,11 +1085,14 @@ func unifiedExecLaunchContext(ctx context.Context) (context.Context, context.Can
 
 // emitUnifiedExecLaunchFailure publishes the attempt and terminal failure when
 // process creation fails before a unified-exec session exists. No process id is
-// reported; approval rejection paths never reach this helper.
-func emitUnifiedExecLaunchFailure(req *ShellRequest, callID string, cause error) {
-	if req == nil || req.UnifiedExecEventSink == nil || cause == nil {
+// reported; approval rejection paths never reach this helper. An admitted
+// publication survives caller cancellation, while Close seals admission and
+// drains publications already in progress (Rust #64346).
+func (m *UnifiedExecManager) emitUnifiedExecLaunchFailure(req *ShellRequest, callID string, cause error) {
+	if m == nil || req == nil || req.UnifiedExecEventSink == nil || cause == nil || !m.beginLaunchFailureWrite() {
 		return
 	}
+	defer m.endLaunchFailureWrite()
 	startedAt := time.Now()
 	common := UnifiedExecEvent{
 		CallID:      callID,
@@ -1052,16 +1112,75 @@ func emitUnifiedExecLaunchFailure(req *ShellRequest, callID string, cause error)
 	req.UnifiedExecEventSink(end)
 }
 
+func (m *UnifiedExecManager) beginLaunchFailureWrite() bool {
+	if m == nil {
+		return false
+	}
+	m.launchFailureMu.Lock()
+	defer m.launchFailureMu.Unlock()
+	if m.launchFailureClosed {
+		return false
+	}
+	m.launchFailureWrites++
+	return true
+}
+
+func (m *UnifiedExecManager) endLaunchFailureWrite() {
+	if m == nil {
+		return
+	}
+	m.launchFailureMu.Lock()
+	if m.launchFailureWrites > 0 {
+		m.launchFailureWrites--
+	}
+	if m.launchFailureWrites == 0 && m.launchFailureCond != nil {
+		m.launchFailureCond.Broadcast()
+	}
+	m.launchFailureMu.Unlock()
+}
+
+func (m *UnifiedExecManager) closeAndDrainLaunchFailureWrites() {
+	if m == nil {
+		return
+	}
+	m.launchFailureMu.Lock()
+	if m.launchFailureCond == nil {
+		m.launchFailureCond = sync.NewCond(&m.launchFailureMu)
+	}
+	m.launchFailureClosed = true
+	for m.launchFailureWrites > 0 {
+		m.launchFailureCond.Wait()
+	}
+	m.launchFailureMu.Unlock()
+}
+
 func unifiedExecManagedNetworkContext(value *network.ProxyManagedNetworkSandboxContext) *execserver.ManagedNetworkSandboxContext {
 	if value == nil {
 		return nil
 	}
 	return &execserver.ManagedNetworkSandboxContext{
+		TransparentTCP:                 value.TransparentTCP,
 		LoopbackPorts:                  append([]uint16(nil), value.LoopbackPorts...),
 		AllowLocalBinding:              value.AllowLocalBinding,
 		AllowUnixSockets:               append([]string(nil), value.AllowUnixSockets...),
 		DangerouslyAllowAllUnixSockets: value.DangerouslyAllowAllUnixSockets,
 	}
+}
+
+// trimUnifiedExecTransparentTCP mirrors Rust #61851
+// exec_server_params_for_request: a prepared context uses the local sandbox, so
+// capture survives only for a sandboxed Linux launch, while a remote proxy can
+// capture on any sandboxed launch because the executor owns the final check.
+func trimUnifiedExecTransparentTCP(sandboxed bool, managed *execserver.ManagedNetworkSandboxContext, proxy *execserver.RemoteNetworkProxyLaunchConfig) (*execserver.ManagedNetworkSandboxContext, *execserver.RemoteNetworkProxyLaunchConfig) {
+	if managed != nil && !(sandboxed && runtime.GOOS == "linux") {
+		managed.TransparentTCP = false
+	}
+	if proxy != nil && !sandboxed {
+		trimmed := *proxy
+		trimmed.Proxy.TransparentTCP = false
+		proxy = &trimmed
+	}
+	return managed, proxy
 }
 
 func unifiedExecSandboxContext(req *ShellRequest) (*execserver.FileSystemSandboxContext, error) {
@@ -1327,7 +1446,8 @@ func (m *UnifiedExecManager) WriteStdin(ctx context.Context, args *WriteStdinArg
 	defer process.interactions.Add(-1)
 	process.interactionMu.Lock()
 	defer process.interactionMu.Unlock()
-	if args.Chars != "" {
+	hasInput := args.Chars != ""
+	if hasInput {
 		// Rust ProcessEntry::stdin_approval: every non-empty write is reviewed
 		// except a TTY-less interrupt, and the caller's permission comparison
 		// decides whether a review is actually required.
@@ -1359,6 +1479,12 @@ func (m *UnifiedExecManager) WriteStdin(ctx context.Context, args *WriteStdinArg
 				}
 			}
 		}
+		// Rust #65036: a Code Mode callback can outlive its turn while approval
+		// is pending. Cancel before a write can send stale input or consume the
+		// final output of an exited remote process. Empty polls still collect.
+		if ctx.Err() != nil || TurnCancellationRequested(ctx) {
+			return nil, ErrUnifiedExecCancelled
+		}
 		if !process.tty {
 			if args.Chars != unifiedExecInterrupt {
 				return nil, ErrUnifiedExecStdinClosed
@@ -1366,24 +1492,20 @@ func (m *UnifiedExecManager) WriteStdin(ctx context.Context, args *WriteStdinArg
 			if err := process.interrupt(); err != nil {
 				return nil, err
 			}
-		} else {
-			if err := process.writeStdin(args.Chars); err != nil {
-				if process.hasExited() {
-					// Continue to collect the exit metadata below.
-				} else {
-					return nil, err
-				}
-			}
-			time.Sleep(100 * time.Millisecond)
+		} else if err := process.writeStdin(args.Chars); err != nil && !process.hasExited() {
+			// Rust #65686: an accepted write opens the output collection window
+			// immediately. Only a failed write on a live terminal aborts; an
+			// exited process still reports its final output and exit below.
+			return nil, err
 		}
 	}
-	yield := m.clampWriteYield(args.YieldTimeMS, args.Chars == "")
+	yield := m.clampWriteYield(args.YieldTimeMS, !hasInput)
 	maxOutputTokens := clampShellMaxOutputTokens(args.MaxOutputTokens, policyMaxOutputTokens)
 	result, err = m.collect(ctx, process, yield, maxOutputTokens)
 	if err != nil {
 		return nil, err
 	}
-	if args.Chars != "" || result.ProcessID != nil {
+	if hasInput || result.ProcessID != nil {
 		processID := args.SessionID
 		if result.ProcessID != nil {
 			processID = *result.ProcessID
@@ -1402,6 +1524,7 @@ func (m *UnifiedExecManager) Close() error {
 	if m == nil {
 		return nil
 	}
+	m.closeAndDrainLaunchFailureWrites()
 	m.mu.Lock()
 	processes := make([]*unifiedExecProcess, 0, len(m.processes))
 	for id, process := range m.processes {
@@ -1575,6 +1698,11 @@ func (m *UnifiedExecManager) collect(ctx context.Context, process *unifiedExecPr
 	case <-timer.C:
 		stopReason = UnifiedExecStopReasonDeadline
 	case <-ctx.Done():
+		// Rust #64753 preserves the result of a command that already reported
+		// its exit, even when the interrupt arrives in the same window.
+		if process.hasExited() {
+			break
+		}
 	}
 	if err := m.waitForThreadElicitation(ctx, process.threadID); err != nil {
 		return nil, err
@@ -1770,6 +1898,7 @@ func (p *unifiedExecProcess) finishWithExit(err error, exitCode *int) {
 	} else if err != nil {
 		p.exitCode = -1
 	}
+	p.exitCodeKnown = true
 	var violationOutput *sandbox.SandboxExecOutput
 	var violationSandboxType sandbox.SandboxType
 	if p.sandboxType != nil {
@@ -2092,7 +2221,7 @@ func (p *unifiedExecProcess) writeStdin(input string) error {
 	remoteID := p.remoteID
 	p.remoteWrite++
 	writeID := p.remoteWrite
-	exited := p.exited
+	exited := p.exited || p.processExited
 	p.mu.Unlock()
 	if exited {
 		return ErrUnifiedExecStdinClosed
@@ -2107,6 +2236,9 @@ func (p *unifiedExecProcess) writeStdin(input string) error {
 			return err
 		}
 		if response.Status != "accepted" {
+			// Rust #62557: the executor rejected the write because the process
+			// is gone. Mark it exited and keep any exit code it already reported.
+			p.markProcessExited()
 			return ErrUnifiedExecStdinClosed
 		}
 		return nil
@@ -2156,15 +2288,29 @@ func (p *unifiedExecProcess) terminate() error {
 	p.mu.Unlock()
 	if remote != nil {
 		_, err := remote.Terminate(context.Background(), &execserver.TerminateParams{ProcessID: remoteID})
+		if err == nil {
+			// Termination confirms exit without reporting a new exit code; keep
+			// any status the output collector published meanwhile.
+			p.markProcessExited()
+		}
 		return err
 	}
 	if sandboxProcess != nil {
-		return sandboxProcess.Terminate()
-	}
-	if process == nil {
+		if err := sandboxProcess.Terminate(); err != nil {
+			return err
+		}
+		p.markProcessExited()
 		return nil
 	}
-	return terminateUnifiedExecProcess(process)
+	if process == nil {
+		p.markProcessExited()
+		return nil
+	}
+	if err := terminateUnifiedExecProcess(process); err != nil {
+		return err
+	}
+	p.markProcessExited()
+	return nil
 }
 
 func (p *unifiedExecProcess) enforceTimeout(timeout time.Duration) {
@@ -2184,7 +2330,23 @@ func (p *unifiedExecProcess) enforceTimeout(timeout time.Duration) {
 func (p *unifiedExecProcess) hasExited() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.exited
+	if !p.exitCodeKnown && p.cmd != nil && p.cmd.ProcessState != nil {
+		p.exitCode = unifiedExecExitCode(p.cmd.ProcessState, p.waitErr)
+		p.exitCodeKnown = true
+	}
+	return p.exitCodeKnown
+}
+
+// markProcessExited records an executor-confirmed exit without clearing the
+// exit code, sandbox denial, or failure message another handler may already
+// have published (Rust #62557).
+func (p *unifiedExecProcess) markProcessExited() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.processExited = true
+	p.mu.Unlock()
 }
 
 func (p *unifiedExecProcess) appendOutput(data []byte) {
@@ -2362,7 +2524,7 @@ func (p *unifiedExecProcess) snapshotAndDrain() (string, int, bool, int, error, 
 	if p.output != nil {
 		output, omittedBytes = p.output.DrainWithOmissionMarker()
 	}
-	return string(output), omittedBytes, p.exited, p.exitCode, p.waitErr, p.timedOut
+	return string(output), omittedBytes, p.exitCodeKnown, p.exitCode, p.waitErr, p.timedOut
 }
 
 type unifiedExecOutputWriter struct {

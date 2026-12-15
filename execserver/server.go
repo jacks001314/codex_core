@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -21,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"codex_core/envutil"
@@ -56,6 +58,7 @@ const (
 	MethodFSWriteFile             = "fs/writeFile"
 	MethodFSCreateDirectory       = "fs/createDirectory"
 	MethodFSGetMetadata           = "fs/getMetadata"
+	MethodFSGetMetadataBatch      = "fs/getMetadataBatch"
 	MethodFSWatchMissing          = "fs/watchMissing"
 	MethodFSMissingChanged        = "fs/missingChanged"
 	MethodFSCanonicalize          = "fs/canonicalize"
@@ -126,6 +129,12 @@ const FileWriteChunkSize = fileWriteChunkSize
 const FileReadChunkSize = fileReadChunkSize
 
 var execServerExitedProcessRetention = 30 * time.Second
+
+// execServerExitOutputGrace mirrors Rust #65017
+// (exec-server/src/local_process.rs): a reported exit waits only briefly for the
+// sandbox denial diagnostics that trailing output can carry. A detached child
+// keeps its output streams open, so the exit cannot wait for them to close.
+const execServerExitOutputGrace = 20 * time.Millisecond
 
 type RequestID struct {
 	value any
@@ -201,11 +210,15 @@ type response struct {
 type rpcError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
+	// Data carries the optional structured error payload. Rust parity:
+	// #61358 attaches a tagged ProcessStartErrorData here for process/start.
+	Data json.RawMessage `json:"data,omitempty"`
 }
 
 type requestFailure struct {
 	code    int
 	message string
+	data    json.RawMessage
 }
 
 func (e *requestFailure) Error() string {
@@ -232,6 +245,12 @@ type Server struct {
 	sessions           map[string]*serverSessionEntry
 	detachedSessionTTL time.Duration
 
+	// dispatchLimit is the maximum number of client requests processed
+	// concurrently on one connection (Rust #67263's `--concurrent-requests`, 32 by
+	// default; 1 keeps sequential dispatch). Filesystem mutations still follow
+	// arrival order through the write-order lanes.
+	dispatchLimit atomic.Int32
+
 	// forwardDestination mirrors Rust's exec-server Forwarder destination: when
 	// set, every accepted Noise relay stream is bridged to that WebSocket
 	// instead of being served by this executor (codex-rs/exec-server/src/forward.rs).
@@ -248,6 +267,15 @@ type Server struct {
 	// configured upstream proxy. It is carried into the executor-local managed
 	// network proxy launch; request policy still controls destination access.
 	proxyPrivateIPsViaUpstream bool
+	// linuxSandboxTransparentTCP mirrors Rust #61372
+	// ExecServerRuntimeOptions::linux_sandbox_transparent_tcp: route managed
+	// Linux command traffic through the transparent TCP adapter. Request policy
+	// is unaffected.
+	linuxSandboxTransparentTCP bool
+	// tcpUpstreamProxy mirrors Rust #61372
+	// ExecServerRuntimeOptions::tcp_upstream_proxy: the trusted mandatory HTTP
+	// CONNECT next hop for opaque SOCKS TCP. It is never read from a request.
+	tcpUpstreamProxy *network.TcpUpstreamProxy
 	// environmentConfigReader implements `environmentConfig/read`
 	// (execserver/environment_config_read.go). It is nil on a bare stub, which
 	// is why the advertised capability follows this field.
@@ -256,9 +284,18 @@ type Server struct {
 	// host resolved from its top-level user config (Rust #42716). It is
 	// trusted startup state, never read from a request.
 	allowedSymlinkedCodexHome string
-	v2Discovery               *v2DiscoveryManager
-	shellSnapshots            *shellSnapshotManager
-	credentialBrokers         network.RemoteCredentialBrokerCache
+	// codexLinuxSandboxExe is the host runtime's Linux sandbox launcher
+	// (Rust #61138 ExecServerRuntimeOptions::codex_linux_sandbox_exe). It is
+	// trusted executor startup state and only grants the helper executable
+	// itself; it never expands the workspace or network policy.
+	codexLinuxSandboxExe string
+	// linuxSandboxPIDNamespace is the trusted startup-only Linux PID namespace
+	// policy (Rust #47989 ExecServerRuntimeOptions). Repository config, command
+	// environments and request payloads never select it.
+	linuxSandboxPIDNamespace string
+	v2Discovery              *v2DiscoveryManager
+	shellSnapshots           *shellSnapshotManager
+	credentialBrokers        network.RemoteCredentialBrokerCache
 	// missingWatch holds the newest missing-path observation for this
 	// connection (Rust #57598 missing_watch.rs).
 	missingWatch missingWatchState
@@ -338,6 +375,56 @@ func (s *Server) proxyPrivateIPsViaUpstreamValue() bool {
 	return s.proxyPrivateIPsViaUpstream
 }
 
+// SetLinuxSandboxTransparentTCP records the trusted startup option that routes
+// managed Linux sandbox TCP through the transparent adapter (Rust #61372).
+func (s *Server) SetLinuxSandboxTransparentTCP(enabled bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.linuxSandboxTransparentTCP = enabled
+}
+
+func (s *Server) linuxSandboxTransparentTCPValue() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.linuxSandboxTransparentTCP
+}
+
+// SetTcpUpstreamProxy records the trusted executor-provisioned HTTP CONNECT
+// next hop for opaque SOCKS TCP (Rust #61372). The wire policy cannot set or
+// clear it.
+func (s *Server) SetTcpUpstreamProxy(proxy *network.TcpUpstreamProxy) {
+	if s == nil {
+		return
+	}
+	var cloned *network.TcpUpstreamProxy
+	if proxy != nil {
+		value := *proxy
+		cloned = &value
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tcpUpstreamProxy = cloned
+}
+
+func (s *Server) tcpUpstreamProxyValue() *network.TcpUpstreamProxy {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tcpUpstreamProxy == nil {
+		return nil
+	}
+	value := *s.tcpUpstreamProxy
+	return &value
+}
+
 // SetAllowedSymlinkedCodexHome records the host-resolved macOS Seatbelt
 // opt-out (Rust #42716). Other platforms ignore the value in sandbox setup.
 func (s *Server) SetAllowedSymlinkedCodexHome(path string) {
@@ -358,11 +445,53 @@ func (s *Server) allowedSymlinkedCodexHomeValue() string {
 	return s.allowedSymlinkedCodexHome
 }
 
+// SetCodexLinuxSandboxExe records the Linux sandbox launcher used by process
+// and filesystem-helper sandbox plans. Other platforms keep the value empty.
+func (s *Server) SetCodexLinuxSandboxExe(path string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.codexLinuxSandboxExe = strings.TrimSpace(path)
+}
+
+func (s *Server) codexLinuxSandboxExeValue() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.codexLinuxSandboxExe
+}
+
+// SetLinuxSandboxPIDNamespace records the trusted startup-only Linux PID
+// namespace policy (Rust #47989): "isolate" (default) or "inherit".
+func (s *Server) SetLinuxSandboxPIDNamespace(mode string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.linuxSandboxPIDNamespace = strings.TrimSpace(mode)
+}
+
+func (s *Server) linuxSandboxPIDNamespaceValue() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.linuxSandboxPIDNamespace
+}
+
 func (s *Server) applyFSSandboxRuntimeOptions(sandboxContext *FileSystemSandboxContext) {
 	if sandboxContext == nil {
 		return
 	}
 	sandboxContext.allowedSymlinkedCodexHome = s.allowedSymlinkedCodexHomeValue()
+	sandboxContext.codexLinuxSandboxExe = s.codexLinuxSandboxExeValue()
+	sandboxContext.linuxSandboxPIDNamespace = s.linuxSandboxPIDNamespaceValue()
 }
 
 // SetAllowedSymlinkedCodexHome attaches the trusted host-resolved macOS
@@ -375,8 +504,31 @@ func (c *FileSystemSandboxContext) SetAllowedSymlinkedCodexHome(path string) {
 	c.allowedSymlinkedCodexHome = strings.TrimSpace(path)
 }
 
+// SetCodexLinuxSandboxExe attaches the trusted Linux sandbox launcher to an
+// in-process filesystem sandbox context. Remote executors resolve their own
+// value; the field is never serialized.
+func (c *FileSystemSandboxContext) SetCodexLinuxSandboxExe(path string) {
+	if c == nil {
+		return
+	}
+	c.codexLinuxSandboxExe = strings.TrimSpace(path)
+}
+
+// SetLinuxSandboxPIDNamespace attaches the trusted startup-only Linux PID
+// namespace policy to an in-process filesystem sandbox context (Rust #47989).
+func (c *FileSystemSandboxContext) SetLinuxSandboxPIDNamespace(mode string) {
+	if c == nil {
+		return
+	}
+	c.linuxSandboxPIDNamespace = strings.TrimSpace(mode)
+}
+
 type fileHandleEntry struct {
 	file *os.File
+	// opening marks a reserved ID whose file is still being opened. The opener
+	// owns the slot until it installs the file or aborts, so closing the ID
+	// early frees the name without returning capacity (Rust #66615).
+	opening bool
 	// refs counts in-flight reads and writes that still hold the descriptor.
 	// Closing a handle releases its slot immediately, but the descriptor stays
 	// open until the last operation drops its pin (Rust #50162 Arc<File>).
@@ -474,6 +626,9 @@ type CapabilityRootsDiscoverResponse struct {
 type DiscoverV2CapabilitiesParams struct {
 	CWD     string                    `json:"cwd"`
 	Sandbox *FileSystemSandboxContext `json:"sandbox,omitempty"`
+	// ForceReload rescans the executor's files even when its watcher has not
+	// reported a change (Rust #62675 capabilities/discoverV2.forceReload).
+	ForceReload bool `json:"forceReload,omitempty"`
 }
 
 type DiscoverV2CapabilitiesResponse struct {
@@ -582,12 +737,18 @@ type EnvironmentCapabilities struct {
 	// NetworkProxyReviewDomains advertises that executor proxies enforce
 	// managed review domains before ordinary allows (Rust #56154).
 	NetworkProxyReviewDomains bool `json:"networkProxyReviewDomains,omitempty"`
-	CredentialMasking         bool `json:"credentialMasking,omitempty"`
+	// NetworkProxyTransparentTCP advertises that the executor can capture TCP
+	// for a managed Linux sandbox launch (Rust #61851).
+	NetworkProxyTransparentTCP bool `json:"networkProxyTransparentTCP,omitempty"`
+	CredentialMasking          bool `json:"credentialMasking,omitempty"`
 	// CredentialMaskingCustomProviders advertises that masking also accepts
 	// configured provider rules (Rust #56049).
 	CredentialMaskingCustomProviders bool `json:"credentialMaskingCustomProviders,omitempty"`
 	CapabilityDiscoverySandbox       bool `json:"capabilityDiscoverySandbox"`
-	CapabilityDiscoveryV2            bool `json:"capabilityDiscoveryV2"`
+	// FSMetadataBatch advertises ordered per-path metadata results in one
+	// request (Rust #63266).
+	FSMetadataBatch       bool `json:"fsMetadataBatch,omitempty"`
+	CapabilityDiscoveryV2 bool `json:"capabilityDiscoveryV2"`
 	// FSWatchMissing advertises `fs/watchMissing` on this physical connection
 	// (Rust #57598). Only Linux executors can observe missing paths.
 	FSWatchMissing bool `json:"fsWatchMissing,omitempty"`
@@ -658,12 +819,28 @@ type ShellSnapshotRequest struct {
 type ManagedNetworkSandboxContext struct {
 	LoopbackPorts     []uint16 `json:"loopbackPorts"`
 	AllowLocalBinding bool     `json:"allowLocalBinding"`
+	// TransparentTCP captures outbound TCP into the managed SOCKS5 proxy when
+	// the executor is a managed Linux sandbox (Rust #61851).
+	TransparentTCP bool `json:"transparentTcp,omitempty"`
 	// AllowUnixSockets and DangerouslyAllowAllUnixSockets carry the effective
 	// Unix socket policy from the proxy preparation (Rust #45534). The Linux
 	// sandbox helper allows standalone `AF_UNIX` sockets only for the explicit
 	// allow-all grant. Missing fields deserialize to the restrictive values.
 	AllowUnixSockets               []string `json:"allowUnixSockets"`
 	DangerouslyAllowAllUnixSockets bool     `json:"dangerouslyAllowAllUnixSockets"`
+}
+
+// requestsTransparentTCP reports whether the launch asks the executor to
+// capture TCP, either through its own proxy launch or a prepared managed
+// network context (Rust #61851 ExecParams::requests_transparent_tcp).
+func (p *ExecParams) requestsTransparentTCP() bool {
+	if p == nil {
+		return false
+	}
+	if p.NetworkProxy != nil && p.NetworkProxy.Proxy.TransparentTCP {
+		return true
+	}
+	return p.ManagedNetwork != nil && p.ManagedNetwork.TransparentTCP
 }
 
 type FileSystemSandboxContext struct {
@@ -683,6 +860,12 @@ type FileSystemSandboxContext struct {
 	// allowedSymlinkedCodexHome is trusted executor startup state, never a
 	// request field (Rust #42716).
 	allowedSymlinkedCodexHome string
+	// codexLinuxSandboxExe is trusted executor startup state, never a request
+	// field (Rust #61138 ExecServerRuntimeOptions).
+	codexLinuxSandboxExe string
+	// linuxSandboxPIDNamespace is trusted executor startup state, never a
+	// request field (Rust #47989 ExecServerRuntimeOptions).
+	linuxSandboxPIDNamespace string
 }
 
 type WindowsSandboxProxySettingsMode string
@@ -1109,6 +1292,7 @@ func NewServerWithHTTPClient(httpClient *http.Client) *Server {
 		v2Discovery:        newV2DiscoveryManager(),
 		shellSnapshots:     newShellSnapshotManager(),
 	}
+	server.SetConcurrentRequests(DefaultConcurrentRequests)
 	server.shellSnapshots.captureCommand = server.prepareShellSnapshotCaptureCommand
 	return server
 }
@@ -1132,8 +1316,11 @@ func newSessionServerWithRuntimeOptions(httpClient *http.Client, parent *Server)
 	if parent != nil {
 		server.SetPreferMXC(parent.preferMXCValue())
 		server.SetProxyPrivateIPsViaUpstream(parent.proxyPrivateIPsViaUpstreamValue())
+		server.SetLinuxSandboxTransparentTCP(parent.linuxSandboxTransparentTCPValue())
+		server.SetTcpUpstreamProxy(parent.tcpUpstreamProxyValue())
 		server.SetEnvironmentConfigReader(parent.environmentConfigReaderForRead())
 		server.SetAllowedSymlinkedCodexHome(parent.allowedSymlinkedCodexHomeValue())
+		server.SetLinuxSandboxPIDNamespace(parent.linuxSandboxPIDNamespaceValue())
 		if identity := parent.executorRegistrationIdentityValue(); identity != nil {
 			server.SetExecutorRegistrationIdentity(identity.environmentID, identity.registrationID)
 		}
@@ -1153,7 +1340,7 @@ func (s *Server) prepareShellSnapshotCaptureCommand(params *ExecParams, command 
 	captureParams := *params
 	captureParams.Argv = append([]string(nil), command...)
 	captureParams.TTY = false
-	prepared, cwd, _, err := prepareExecProcess(&captureParams, s.allowedSymlinkedCodexHomeValue())
+	prepared, cwd, _, err := prepareExecProcessWithRuntimeOptions(&captureParams, s.execProcessRuntimeOptions())
 	return prepared, cwd, err
 }
 
@@ -1330,7 +1517,7 @@ func (s *Server) shutdown() {
 	handles := make([]*os.File, 0, len(s.handles))
 	for _, handle := range s.handles {
 		handle.retired = true
-		if handle.refs == 0 {
+		if handle.file != nil && handle.refs == 0 {
 			handles = append(handles, handle.file)
 		}
 	}
@@ -1381,15 +1568,38 @@ func (s *Server) shutdownSessions() {
 	}
 }
 
+// DefaultConcurrentRequests is the exec-server CLI's default for
+// `--concurrent-requests` (Rust #67263 RequestDispatchMode::DEFAULT_CONCURRENT_REQUESTS).
+const DefaultConcurrentRequests = 32
+
+// SetConcurrentRequests configures how many client requests one connection
+// processes concurrently. A limit of 1 dispatches them sequentially, which is
+// what `--concurrent-requests 1` selects (Rust #67263).
+func (s *Server) SetConcurrentRequests(limit int) {
+	if limit < 1 {
+		limit = 1
+	}
+	s.dispatchLimit.Store(int32(limit))
+}
+
+// concurrentRequestsLimit reports the configured per-connection limit,
+// falling back to the CLI default for a zero-value server.
+func (s *Server) concurrentRequestsLimit() int {
+	if limit := int(s.dispatchLimit.Load()); limit > 0 {
+		return limit
+	}
+	return DefaultConcurrentRequests
+}
+
 func (s *Server) Serve(ctx context.Context, stdin io.Reader, stdout io.Writer) error {
-	return s.serveStream(ctx, stdin, stdout, true, false)
+	return s.serveStream(ctx, stdin, stdout, true, s.concurrentRequestsLimit())
 }
 
 func (s *Server) serveConnectionStream(ctx context.Context, stdin io.Reader, stdout io.Writer) error {
-	return s.serveStream(ctx, stdin, stdout, false, true)
+	return s.serveStream(ctx, stdin, stdout, false, s.concurrentRequestsLimit())
 }
 
-func (s *Server) serveStream(ctx context.Context, stdin io.Reader, stdout io.Writer, shutdownSessions bool, concurrentRequests bool) error {
+func (s *Server) serveStream(ctx context.Context, stdin io.Reader, stdout io.Writer, shutdownSessions bool, dispatchLimit int) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1436,6 +1646,18 @@ func (s *Server) serveStream(ctx context.Context, stdin io.Reader, stdout io.Wri
 		}
 	}
 	defer detach()
+	protocolState := protocolStateFromContext(notifyCtx)
+	// Rust #67159: writes to one target are delivered in arrival order even though
+	// the rest of the connection dispatches concurrently.
+	writeOrder := &execServerWriteOrder{}
+	// Rust #67263: the CLI processes up to `--concurrent-requests` requests per
+	// connection (32 by default) and only dispatches inline when it is 1 or when
+	// the handshake has not finished yet.
+	concurrentDispatch := dispatchLimit > 1
+	var dispatchSlots chan struct{}
+	if concurrentDispatch {
+		dispatchSlots = make(chan struct{}, dispatchLimit)
+	}
 	for scanner.Scan() {
 		line := bytes.TrimSpace(scanner.Bytes())
 		if len(line) == 0 {
@@ -1453,10 +1675,13 @@ func (s *Server) serveStream(ctx context.Context, stdin io.Reader, stdout io.Wri
 		}
 		hasID, idErr := lineHasTopLevelID(requestData)
 		var envelope struct {
-			Method string `json:"method"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
 		}
 		_ = json.Unmarshal(requestData, &envelope)
-		if idErr != nil || !hasID || envelope.Method == MethodInitialize || !concurrentRequests {
+		// Finish the handshake before concurrent requests can observe session state
+		// (Rust request_dispatcher `method == INITIALIZE_METHOD || !initialized`).
+		if idErr != nil || !hasID || envelope.Method == MethodInitialize || !concurrentDispatch || !connectionHandshakeComplete(protocolState) {
 			out, ok, timing := s.dispatchLine(notifyCtx, requestData, "exec-server stdio")
 			if !ok {
 				continue
@@ -1472,11 +1697,10 @@ func (s *Server) serveStream(ctx context.Context, stdin io.Reader, stdout io.Wri
 			}
 			continue
 		}
-		requests.Add(1)
-		go func() {
-			defer requests.Done()
+		requestDataCopy := requestData
+		dispatch := func() {
 			requestCtx, afterResponse := withAfterResponseActions(notifyCtx)
-			out, ok, timing := s.dispatchLine(requestCtx, requestData, "exec-server stdio")
+			out, ok, timing := s.dispatchLine(requestCtx, requestDataCopy, "exec-server stdio")
 			if !ok {
 				return
 			}
@@ -1492,6 +1716,30 @@ func (s *Server) serveStream(ctx context.Context, stdin io.Reader, stdout io.Wri
 				}
 				writeMu.Unlock()
 			}
+		}
+		if target, ordered := execServerWriteTargetFor(envelope.Method, envelope.Params); ordered {
+			// Chain on the read loop so the lane follows arrival order; only this
+			// target waits, so other processes and file writes still run.
+			previousWrite, writeDone := writeOrder.enqueue(target)
+			releaseSlot := acquireDispatchSlot(dispatchSlots)
+			requests.Add(1)
+			go func() {
+				defer releaseSlot()
+				defer requests.Done()
+				defer writeOrder.release(target, writeDone)
+				if previousWrite != nil {
+					<-previousWrite
+				}
+				dispatch()
+			}()
+			continue
+		}
+		releaseSlot := acquireDispatchSlot(dispatchSlots)
+		requests.Add(1)
+		go func() {
+			defer releaseSlot()
+			defer requests.Done()
+			dispatch()
 		}()
 	}
 	detach()
@@ -1502,6 +1750,16 @@ func (s *Server) serveStream(ctx context.Context, stdin io.Reader, stdout io.Wri
 	writeMu.Lock()
 	defer writeMu.Unlock()
 	return notifyErr
+}
+
+// acquireDispatchSlot waits for a per-connection dispatch permit and returns
+// the release function. A nil channel means unbounded dispatch.
+func acquireDispatchSlot(slots chan struct{}) func() {
+	if slots == nil {
+		return func() {}
+	}
+	slots <- struct{}{}
+	return func() { <-slots }
 }
 
 func clientMessageClosesConnection(ctx context.Context, line []byte) bool {
@@ -1735,7 +1993,7 @@ func (s *Server) handleRequest(ctx context.Context, req *request) (any, error) {
 			return nil, err
 		}
 		s.applyFSSandboxRuntimeOptions(params.Sandbox)
-		result, err := readFileContext(ctx, &params)
+		result, err := readFile(ctx, &params)
 		return result, mapFSRequestError(err)
 	case MethodFSOpen:
 		var params FSOpenParams
@@ -1777,7 +2035,7 @@ func (s *Server) handleRequest(ctx context.Context, req *request) (any, error) {
 			return nil, err
 		}
 		s.applyFSSandboxRuntimeOptions(params.Sandbox)
-		result, err := writeFile(&params)
+		result, err := writeFile(ctx, &params)
 		return result, mapFSRequestError(err)
 	case MethodFSCreateDirectory:
 		var params FSCreateDirectoryParams
@@ -1788,7 +2046,7 @@ func (s *Server) handleRequest(ctx context.Context, req *request) (any, error) {
 			return nil, err
 		}
 		s.applyFSSandboxRuntimeOptions(params.Sandbox)
-		result, err := createDirectory(&params)
+		result, err := createDirectory(ctx, &params)
 		return result, mapFSRequestError(err)
 	case MethodFSGetMetadata:
 		var params FSGetMetadataParams
@@ -1799,7 +2057,20 @@ func (s *Server) handleRequest(ctx context.Context, req *request) (any, error) {
 			return nil, err
 		}
 		s.applyFSSandboxRuntimeOptions(params.Sandbox)
-		result, err := getMetadata(&params)
+		result, err := getMetadata(ctx, &params)
+		return result, mapFSRequestError(err)
+	case MethodFSGetMetadataBatch:
+		var params FSGetMetadataBatchParams
+		if err := decodeParams(req.Params, &params); err != nil {
+			return nil, err
+		}
+		for _, path := range params.Paths {
+			if err := validateFSWirePath("paths", path, params.Sandbox); err != nil {
+				return nil, err
+			}
+		}
+		s.applyFSSandboxRuntimeOptions(params.Sandbox)
+		result, err := getMetadataBatch(ctx, &params)
 		return result, mapFSRequestError(err)
 	case MethodFSWatchMissing:
 		var params FSWatchMissingParams
@@ -1826,7 +2097,7 @@ func (s *Server) handleRequest(ctx context.Context, req *request) (any, error) {
 			return nil, err
 		}
 		s.applyFSSandboxRuntimeOptions(params.Sandbox)
-		result, err := canonicalize(&params)
+		result, err := canonicalize(ctx, &params)
 		return result, mapFSRequestError(err)
 	case MethodFSReadDirectory:
 		var params FSReadDirectoryParams
@@ -1837,7 +2108,7 @@ func (s *Server) handleRequest(ctx context.Context, req *request) (any, error) {
 			return nil, err
 		}
 		s.applyFSSandboxRuntimeOptions(params.Sandbox)
-		result, err := readDirectory(&params)
+		result, err := readDirectory(ctx, &params)
 		return result, mapFSRequestError(err)
 	case MethodFSWalk:
 		var params FSWalkParams
@@ -1848,7 +2119,7 @@ func (s *Server) handleRequest(ctx context.Context, req *request) (any, error) {
 			return nil, err
 		}
 		s.applyFSSandboxRuntimeOptions(params.Sandbox)
-		result, err := walkPath(&params)
+		result, err := walkPath(ctx, &params)
 		return result, mapFSRequestError(err)
 	case MethodFSRemove:
 		var params FSRemoveParams
@@ -1859,7 +2130,7 @@ func (s *Server) handleRequest(ctx context.Context, req *request) (any, error) {
 			return nil, err
 		}
 		s.applyFSSandboxRuntimeOptions(params.Sandbox)
-		result, err := removePath(&params)
+		result, err := removePath(ctx, &params)
 		return result, mapFSRequestError(err)
 	case MethodFSCopy:
 		var params FSCopyParams
@@ -1873,7 +2144,7 @@ func (s *Server) handleRequest(ctx context.Context, req *request) (any, error) {
 		if err := validateWirePathURI(params.DestinationPath); err != nil {
 			return nil, requestError(-32602, "invalid params: destinationPath must be an absolute file URI: "+err.Error())
 		}
-		result, err := copyPath(&params)
+		result, err := copyPath(ctx, &params)
 		return result, mapFSRequestError(err)
 	case MethodHTTPRequest:
 		var params HTTPRequestParams
@@ -1901,7 +2172,7 @@ func execServerMethodFamily(method string) string {
 	case MethodHTTPRequest:
 		return "http"
 	case MethodFSReadFile, MethodFSOpen, MethodFSReadBlock, MethodFSWriteBlock, MethodFSClose, MethodFSWriteFile, MethodFSCreateDirectory,
-		MethodFSGetMetadata, MethodFSWatchMissing, MethodFSCanonicalize, MethodFSReadDirectory, MethodFSWalk, MethodFSRemove, MethodFSCopy:
+		MethodFSGetMetadata, MethodFSGetMetadataBatch, MethodFSWatchMissing, MethodFSCanonicalize, MethodFSReadDirectory, MethodFSWalk, MethodFSRemove, MethodFSCopy:
 		return "filesystem"
 	default:
 		return ""
@@ -1947,6 +2218,9 @@ func (s *Server) startProcess(ctx context.Context, params *ExecParams) (*ExecRes
 				captureEnv = source
 			}
 			for key, value := range originalEnv {
+				if generatedChildOnlyCAEnvOverride(key, value) {
+					continue
+				}
 				captureEnv[key] = value
 			}
 			credentialPairs = preparedProxy.PrepareSnapshotCredentialMask(captureEnv)
@@ -2085,7 +2359,7 @@ func (s *Server) startProcess(ctx context.Context, params *ExecParams) (*ExecRes
 		execServerPrepareSandboxSpan,
 		execServerProcessSpanAttributes(params.ProcessID, nil),
 	)
-	command, cwd, sandboxType, err := prepareExecProcess(params, s.allowedSymlinkedCodexHomeValue())
+	command, cwd, sandboxType, err := prepareExecProcessWithRuntimeOptions(params, s.execProcessRuntimeOptions())
 	if prepareSpan != nil {
 		prepareSpan.End()
 	}
@@ -2132,7 +2406,7 @@ func (s *Server) startProcess(ctx context.Context, params *ExecParams) (*ExecRes
 		if startErr != nil {
 			state.telemetry.spawnFailed(sandboxType)
 			s.releaseStartingProcess(params.ProcessID, state)
-			return nil, startErr
+			return nil, processStartSpawnFailure(startErr)
 		}
 		if supported {
 			// Rust #41436: answer blocking terminal queries from the PTY and
@@ -2288,7 +2562,7 @@ func (s *Server) startProcess(ctx context.Context, params *ExecParams) (*ExecRes
 		_ = stdoutWriter.Close()
 		_ = stderrReader.Close()
 		_ = stderrWriter.Close()
-		return nil, err
+		return nil, processStartSpawnFailure(err)
 	}
 	// The child owns its duplicated ends now; the parent's copies must close or
 	// the capture goroutines never see EOF.
@@ -2341,10 +2615,14 @@ func (s *Server) startProcess(ctx context.Context, params *ExecParams) (*ExecRes
 		}()
 		select {
 		case <-drained:
-		case <-time.After(2 * time.Second):
-			_ = stdoutReader.Close()
-			_ = stderrReader.Close()
-			<-drained
+		case <-time.After(execServerExitOutputGrace):
+			// Streams closed but their capture goroutines have not returned yet:
+			// the final chunk is already recorded, so waiting cannot stall. With
+			// streams still open, a descendant owns the pipe: publish the exit and
+			// let the streams close (and report process/closed) on their own.
+			if state.openStreamCount() == 0 {
+				<-drained
+			}
 		}
 		state.finish(err)
 	}()
@@ -2449,7 +2727,16 @@ func (s *Server) releaseStartingProcess(processID string, state *processState) {
 }
 
 func (s *Server) prepareExecutorNetworkProxy(ctx context.Context, params *ExecParams) (*ExecParams, *network.PreparedProxyManagedNetwork, context.CancelFunc, error) {
-	if params == nil || params.NetworkProxy == nil {
+	if params == nil {
+		return params, nil, nil, nil
+	}
+	if params.NetworkProxy == nil {
+		// Rust #61372: a mandatory TCP upstream requires an executor-local
+		// managed proxy; it cannot ride a caller-supplied managed-network
+		// context or an enforcement request with no proxy launch.
+		if (params.EnforceManagedNetwork || params.ManagedNetwork != nil) && s.tcpUpstreamProxyValue() != nil {
+			return nil, nil, nil, requestError(-32602, "a mandatory TCP upstream requires an executor-local managed proxy")
+		}
 		return params, nil, nil, nil
 	}
 	launch := params.NetworkProxy
@@ -2477,6 +2764,7 @@ func (s *Server) prepareExecutorNetworkProxy(ctx context.Context, params *ExecPa
 	// permitted private IPs may use the upstream proxy. The wire policy (and a
 	// remote controller launch) cannot enable it.
 	proxyConfig.PrivateIPsViaUpstream = s.proxyPrivateIPsViaUpstreamValue()
+	proxyConfig.TcpUpstreamProxy = s.tcpUpstreamProxyValue()
 	proxyConfig.EnvironmentID = stringValue(launch.EnvironmentID)
 	proxyConfig.CredentialBroker = s.credentialBrokers.BrokerIfEnabled(
 		proxyConfig.EnvironmentID,
@@ -2579,13 +2867,19 @@ func (s *Server) prepareExecutorNetworkProxy(ctx context.Context, params *ExecPa
 	}
 	preparedParams.Env = prepared.EnvSnapshot()
 	if launch.Proxy.CredentialMasking {
-		if credentialMaskingSupportedShell(params, preparedParams.Env) {
+		// Rust #62050 ShellStartupCredentials::apply: only a plain `bash -c`
+		// startup masks here; a protected zsh snapshot and every unsupported
+		// startup keep the child's real credentials.
+		switch shellStartupCredentialsForCommand(params, preparedParams.Env) {
+		case shellStartupMaskedCommand:
 			if err := prepared.HandleUnmaskedCredentials(preparedParams.Env, network.CredentialMaskingFailureWarn); err != nil {
 				_ = prepared.Close()
 				policyCancel()
 				return nil, nil, nil, requestError(-32602, err.Error())
 			}
-		} else {
+		case shellStartupProtectedSnapshot:
+			prepared.RestoreUnbrokeredEnvironment(preparedParams.Env)
+		default:
 			slog.Warn("credential masking is unavailable for this shell startup; preserving shell profiles and snapshots and running with unmasked credentials")
 			prepared.RestoreUnbrokeredEnvironment(preparedParams.Env)
 		}
@@ -2601,24 +2895,77 @@ func (s *Server) prepareExecutorNetworkProxy(ctx context.Context, params *ExecPa
 	return &preparedParams, prepared, policyCancel, nil
 }
 
-func credentialMaskingSupportedShell(params *ExecParams, env map[string]string) bool {
-	if params == nil || params.Arg0 != nil || len(params.Argv) != 3 {
+// shellStartupCredentials mirrors Rust #62050's ShellStartupCredentials: how the
+// proxy handles brokered credentials while an executor shell starts.
+type shellStartupCredentials int
+
+const (
+	// shellStartupProtectedSnapshot replays a trusted zsh login snapshot whose
+	// captured state masks credentials after it is built.
+	shellStartupProtectedSnapshot shellStartupCredentials = iota
+	// shellStartupMaskedCommand masks the credentials of a plain `bash -c`
+	// whose startup files the executor controls.
+	shellStartupMaskedCommand
+	// shellStartupUnmaskedCommand keeps the child's real credentials.
+	shellStartupUnmaskedCommand
+)
+
+// shellStartupCredentialsForCommand classifies the original shell environment
+// before proxy preparation rewrites it (Rust
+// ShellStartupCredentials::for_command).
+func shellStartupCredentialsForCommand(params *ExecParams, env map[string]string) shellStartupCredentials {
+	if params == nil {
+		return shellStartupUnmaskedCommand
+	}
+	var snapshot *ShellInfo
+	if params.ShellSnapshot != nil {
+		snapshot = &params.ShellSnapshot.Shell
+	}
+	return classifyShellStartup(params.Argv, params.Arg0, snapshot, env, shellStartupPlatformSupportsCredentials())
+}
+
+// shellStartupPlatformSupportsCredentials matches Rust's
+// `cfg!(any(target_os = "linux", target_os = "macos"))` guard.
+func shellStartupPlatformSupportsCredentials() bool {
+	return runtime.GOOS == "linux" || runtime.GOOS == "darwin"
+}
+
+// classifyShellStartup implements Rust's classification with the platform guard
+// passed in so the unix semantics stay testable on every host.
+func classifyShellStartup(argv []string, arg0 *string, snapshot *ShellInfo, env map[string]string, unix bool) shellStartupCredentials {
+	if arg0 != nil || !unix {
+		return shellStartupUnmaskedCommand
+	}
+	if snapshot != nil {
+		// Only this exact login invocation can be replayed from a protected
+		// snapshot; any other snapshot startup stays unmasked.
+		if supportsCredentialSnapshot(argv, snapshot.Name, snapshot.Path) {
+			return shellStartupProtectedSnapshot
+		}
+		return shellStartupUnmaskedCommand
+	}
+	if supportsMaskedBashCommand(argv, env) {
+		return shellStartupMaskedCommand
+	}
+	return shellStartupUnmaskedCommand
+}
+
+// supportsCredentialSnapshot reports whether the launch replays the exact zsh
+// login command a protected snapshot was captured for.
+func supportsCredentialSnapshot(argv []string, shellName string, shellPath string) bool {
+	if shellName != "zsh" || len(argv) != 3 || argv[1] != "-lc" || argv[0] != shellPath {
 		return false
 	}
-	shellName := filepath.Base(strings.TrimSpace(params.Argv[0]))
-	switch {
-	case shellName == "bash":
-		if params.ShellSnapshot != nil || params.Argv[1] != "-c" {
-			return false
-		}
-	case shellName == "zsh":
-		// Rust #54432: Zsh login commands can mask credentials when the
-		// executor replays a trusted shell snapshot. A bare Zsh launch is left
-		// unmasked because its startup files are not controlled here.
-		if params.ShellSnapshot == nil || params.Argv[1] != "-lc" {
-			return false
-		}
-	default:
+	return filepath.Base(strings.TrimSpace(argv[0])) == "zsh"
+}
+
+// supportsMaskedBashCommand reports a plain `bash -c` whose startup files come
+// from the executor rather than an inherited profile.
+func supportsMaskedBashCommand(argv []string, env map[string]string) bool {
+	if len(argv) != 3 || argv[1] != "-c" {
+		return false
+	}
+	if filepath.Base(strings.TrimSpace(argv[0])) != "bash" {
 		return false
 	}
 	for _, key := range []string{"BASH_ENV", "ENV", "SSH_CLIENT", "SSH2_CLIENT"} {
@@ -2638,6 +2985,22 @@ func stripManagedProxyEnv(env map[string]string) {
 	delete(env, network.ProxyAllowLocalBindingEnvKey)
 }
 
+// generatedChildOnlyCAEnvOverride reports whether a caller supplied a managed
+// proxy bundle path for a child-only CA variable. Rust #61349 keeps such
+// generated defaults out of shell snapshots so a login shell's explicit value
+// can take precedence.
+func generatedChildOnlyCAEnvOverride(key string, value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, childKey := range network.ProxyChildOnlyCAEnvKeys {
+		if key == childKey {
+			return network.IsManagedMITMCATrustBundlePath(value)
+		}
+	}
+	return false
+}
+
 func stringValue(value *string) string {
 	if value == nil {
 		return ""
@@ -2646,7 +3009,54 @@ func stringValue(value *string) string {
 }
 
 func prepareExecProcess(params *ExecParams, allowedSymlinkedCodexHome string) ([]string, string, sandbox.SandboxType, error) {
+	return prepareExecProcessWithTransparentTCP(params, allowedSymlinkedCodexHome, false)
+}
+
+// execProcessRuntimeOptions carries the trusted executor startup state that
+// shapes sandbox launches (Rust exec-server ExecServerRuntimeOptions). None of
+// it can be set by repository config, a command environment or a request.
+type execProcessRuntimeOptions struct {
+	AllowedSymlinkedCodexHome string
+	TransparentTCP            bool
+	LinuxSandboxPIDNamespace  string
+}
+
+func (s *Server) execProcessRuntimeOptions() execProcessRuntimeOptions {
+	if s == nil {
+		return execProcessRuntimeOptions{}
+	}
+	return execProcessRuntimeOptions{
+		AllowedSymlinkedCodexHome: s.allowedSymlinkedCodexHomeValue(),
+		TransparentTCP:            s.linuxSandboxTransparentTCPValue(),
+		LinuxSandboxPIDNamespace:  s.linuxSandboxPIDNamespaceValue(),
+	}
+}
+
+// prepareExecProcessWithTransparentTCP adds the executor's trusted transparent
+// TCP switch (Rust #61372 ExecServerRuntimeOptions::linux_sandbox_transparent_tcp).
+func prepareExecProcessWithTransparentTCP(params *ExecParams, allowedSymlinkedCodexHome string, transparentTCP bool) ([]string, string, sandbox.SandboxType, error) {
+	return prepareExecProcessWithRuntimeOptions(params, execProcessRuntimeOptions{
+		AllowedSymlinkedCodexHome: allowedSymlinkedCodexHome,
+		TransparentTCP:            transparentTCP,
+	})
+}
+
+// prepareExecProcessWithRuntimeOptions applies the trusted executor startup
+// options, including the startup-only Linux PID namespace policy (Rust #47989).
+func prepareExecProcessWithRuntimeOptions(params *ExecParams, opts execProcessRuntimeOptions) ([]string, string, sandbox.SandboxType, error) {
+	allowedSymlinkedCodexHome := opts.AllowedSymlinkedCodexHome
 	command := append([]string(nil), params.Argv...)
+	// Rust #61372/#61851 keep the capture request and the executor's trusted
+	// startup switch apart: only the request-derived flag gates the launch and
+	// forces managed-network enforcement, while the startup switch rides on the
+	// sandbox plan and takes effect only for a managed launch
+	// (sandboxing::Linux::prepare). Folding them together here rejected native
+	// launches and stamped --transparent-tcp onto unmanaged commands.
+	transparentTCP := params.requestsTransparentTCP()
+	if transparentTCP && (runtime.GOOS != "linux" || !hasJSONValue(params.Sandbox)) {
+		return nil, "", sandbox.SandboxTypeNone, requestError(-32602, "transparent TCP requires a managed Linux sandbox")
+	}
+	enforceManagedNetwork := params.EnforceManagedNetwork || transparentTCP
 	cwd, err := nativeExecServerPath(params.CWD, "cwd")
 	if err != nil {
 		return nil, "", sandbox.SandboxTypeNone, err
@@ -2713,36 +3123,39 @@ func prepareExecProcess(params *ExecParams, allowedSymlinkedCodexHome string) ([
 		// validated managed-network CA bundle the sandboxed child must read.
 		SandboxReadableRoots:      execServerRuntimeReadablePaths(params),
 		UseLegacyLandlock:         sandboxContext.UseLegacyLandlock,
-		AllowNetworkForProxy:      params.EnforceManagedNetwork,
+		AllowNetworkForProxy:      enforceManagedNetwork,
 		ManagedNetworkJSON:        managedNetworkJSON,
+		TransparentTCP:            opts.TransparentTCP,
+		LinuxSandboxPIDNamespace:  sandbox.LinuxSandboxPIDNamespace(opts.LinuxSandboxPIDNamespace),
 		AllowedSymlinkedCodexHome: allowedSymlinkedCodexHome,
 		Command:                   command,
 	})
 	if err != nil {
-		return nil, "", sandbox.SandboxTypeNone, requestError(-32602, fmt.Sprintf("failed to prepare process sandbox: %v", err))
+		return nil, "", sandbox.SandboxTypeNone, processSandboxPreparationFailure(err)
 	}
 	if err := plan.UnsupportedError(); err != nil {
-		return nil, "", sandbox.SandboxTypeNone, requestError(-32602, "sandbox intent cannot be enforced on this executor")
+		return nil, "", sandbox.SandboxTypeNone, processSandboxUnavailableFailure("sandbox intent cannot be enforced on this executor")
 	}
 	if profile.Disabled {
-		return nil, "", sandbox.SandboxTypeNone, requestError(-32602, "sandbox intent cannot be enforced on this executor")
+		return nil, "", sandbox.SandboxTypeNone, processSandboxUnavailableFailure("sandbox intent cannot be enforced on this executor")
 	}
 	runSandboxIntegrityChecks(plan, string(sandboxContext.SandboxOverride), cwd, plan.Command, params.Env)
 	plan.CWD = cwd
 	_ = sandboxCWD
 	if runtime.GOOS == "linux" && sandboxCWD != cwd {
-		wrapped, wrapErr := sandbox.CreateLinuxSandboxCommandArgsForPermissionProfileJSONWithSandboxExeAndManagedNetwork(
-			"",
-			command,
-			cwd,
-			profileJSON,
-			sandboxCWD,
-			sandboxContext.UseLegacyLandlock,
-			params.EnforceManagedNetwork,
-			managedNetworkJSON,
-		)
+		wrapped, wrapErr := sandbox.CreateLinuxSandboxCommandArgsForLinuxSandboxOptions(sandbox.LinuxSandboxCommandArgsOptions{
+			Command:              command,
+			CommandCWD:           cwd,
+			ProfileJSON:          profileJSON,
+			SandboxPolicyCWD:     sandboxCWD,
+			UseLegacyLandlock:    sandboxContext.UseLegacyLandlock,
+			AllowNetworkForProxy: enforceManagedNetwork,
+			ManagedNetworkJSON:   managedNetworkJSON,
+			TransparentTCP:       opts.TransparentTCP,
+			PIDNamespace:         sandbox.LinuxSandboxPIDNamespace(sandboxContext.linuxSandboxPIDNamespace),
+		})
 		if wrapErr != nil {
-			return nil, "", sandbox.SandboxTypeNone, requestError(-32602, fmt.Sprintf("failed to prepare process sandbox: %v", wrapErr))
+			return nil, "", sandbox.SandboxTypeNone, processSandboxPreparationFailure(wrapErr)
 		}
 		plan.Command = wrapped
 	}
@@ -2768,10 +3181,10 @@ func execServerRuntimeReadablePaths(params *ExecParams) []string {
 			}
 		}
 	}
-	if params != nil {
-		for _, key := range []string{"CODEX_CA_CERTIFICATE", "SSL_CERT_FILE"} {
+	if params != nil && params.ManagedNetwork != nil {
+		for _, key := range append(append([]string{}, network.ProxyCustomCAEnvKeys...), network.ProxyChildOnlyCAEnvKeys...) {
 			path := strings.TrimSpace(params.Env[key])
-			if path == "" || !filepath.IsAbs(path) {
+			if path == "" || !filepath.IsAbs(path) || !network.IsManagedMITMCATrustBundlePath(path) {
 				continue
 			}
 			paths = append(paths, filepath.Clean(path))
@@ -2953,19 +3366,18 @@ func (s *Server) lookup(processID string) *processState {
 	return s.processes[processID]
 }
 
-func readFile(params *FSReadFileParams) (*FSReadFileResponse, error) {
-	return readFileContext(context.Background(), params)
+func readFile(ctx context.Context, params *FSReadFileParams) (*FSReadFileResponse, error) {
+	return readFileContext(ctx, params)
 }
 
 // readFileContext reads a regular file in bounded chunks and checks the request
 // context before each chunk. Rust #49696: a caller that goes away cancels the
 // read between chunks instead of waiting for the whole file, while the 512 MiB
 // limit, the symlink options, and the regular-file validation stay unchanged.
-// In-process callers keep the context-free readFile entry point, because Go's
-// helper APIs carry no cancellation context.
+// In-process callers without a request context pass context.Background().
 func readFileContext(ctx context.Context, params *FSReadFileParams) (*FSReadFileResponse, error) {
 	var sandboxed FSReadFileResponse
-	if ran, err := runSandboxedFSOperation(params.Sandbox, MethodFSReadFile, params, &sandboxed); ran {
+	if ran, err := runSandboxedFSOperation(ctx, params.Sandbox, MethodFSReadFile, params, &sandboxed); ran {
 		if err != nil {
 			return nil, err
 		}
@@ -3042,6 +3454,19 @@ func (s *Server) openFile(params *FSOpenParams) (*FSOpenResponse, error) {
 	if err := validateFileHandleID(params.HandleID); err != nil {
 		return nil, err
 	}
+	// Rust #66615 reserves the handle ID before dispatch admission, so an
+	// fs/close for this ID can cancel an open that has not touched the
+	// filesystem yet instead of acknowledging a close it cannot honor.
+	registration, err := s.reserveFileHandleOpen(params.HandleID)
+	if err != nil {
+		return nil, err
+	}
+	installed := false
+	defer func() {
+		if !installed {
+			registration.abort()
+		}
+	}()
 	// Rust #50177: `replace` creates or truncates the file for positional
 	// writes; `read` (the default) preserves the read-only open.
 	mode := strings.ToLower(strings.TrimSpace(params.Mode))
@@ -3074,37 +3499,77 @@ func (s *Server) openFile(params *FSOpenParams) (*FSOpenResponse, error) {
 			return nil, requestError(-32600, fmt.Sprintf("fs/open path %s traverses symlink %s", params.Path, linkPath))
 		}
 	}
-	// Reject an obvious duplicate before reserving capacity (Rust #50162).
-	s.mu.Lock()
-	_, exists := s.handles[params.HandleID]
-	s.mu.Unlock()
-	if exists {
-		return nil, requestError(-32600, fmt.Sprintf("file handle `%s` already exists", params.HandleID))
-	}
-	// Reserve a slot before opening so in-flight opens, not just registered
-	// handles, count against the per-connection limit.
-	if !s.reserveFileSlot() {
-		return nil, requestError(-32600, fmt.Sprintf("at most %d file handles may be open per connection", maxOpenFiles))
-	}
 	openFile := openRegularFileForRead
 	if mode == fsOpenModeReplace {
 		openFile = openRegularFileForWrite
 	}
 	file, err := openFile(path)
 	if err != nil {
-		s.releaseFileSlot()
 		return nil, err
 	}
-	s.mu.Lock()
-	if _, ok := s.handles[params.HandleID]; ok {
-		s.mu.Unlock()
+	if err := registration.install(file); err != nil {
 		_ = file.Close()
-		s.releaseFileSlot()
-		return nil, requestError(-32600, fmt.Sprintf("file handle `%s` already exists", params.HandleID))
+		return nil, err
 	}
-	s.handles[params.HandleID] = &fileHandleEntry{file: file}
-	s.mu.Unlock()
+	installed = true
 	return &FSOpenResponse{HandleID: params.HandleID}, nil
+}
+
+// fileOpenRegistration mirrors Rust #66615's FileOpenRegistration: the handle
+// table owns the reserved ID and slot until the open installs its file or
+// aborts. A close in between frees the ID immediately, while the opener keeps
+// the slot until its I/O finishes.
+type fileOpenRegistration struct {
+	server   *Server
+	handleID string
+	entry    *fileHandleEntry
+}
+
+// reserveFileHandleOpen claims handleID and one file slot for a pending open.
+func (s *Server) reserveFileHandleOpen(handleID string) (*fileOpenRegistration, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.handles[handleID]; exists {
+		return nil, requestError(-32600, fmt.Sprintf("file handle `%s` already exists", handleID))
+	}
+	if !s.reserveFileSlot() {
+		return nil, requestError(-32600, fmt.Sprintf("at most %d file handles may be open per connection", maxOpenFiles))
+	}
+	entry := &fileHandleEntry{opening: true}
+	s.handles[handleID] = entry
+	return &fileOpenRegistration{server: s, handleID: handleID, entry: entry}, nil
+}
+
+// install publishes the opened file for the reserved ID. A close that retired
+// the reservation first makes this fail, so an open that started before the
+// close cannot install a handle afterwards.
+func (r *fileOpenRegistration) install(file *os.File) error {
+	server := r.server
+	server.mu.Lock()
+	current := server.handles[r.handleID] == r.entry && r.entry.opening
+	if current {
+		r.entry.file = file
+		r.entry.opening = false
+	}
+	server.mu.Unlock()
+	if current {
+		return nil
+	}
+	// The reservation was closed while the file was opening, so the opener owns
+	// the slot and returns it here.
+	server.releaseFileSlot()
+	return requestError(-32600, fmt.Sprintf("file handle `%s` was closed while opening", r.handleID))
+}
+
+// abort returns the reservation after a failed open.
+func (r *fileOpenRegistration) abort() {
+	server := r.server
+	server.mu.Lock()
+	if server.handles[r.handleID] == r.entry && r.entry.opening {
+		delete(server.handles, r.handleID)
+	}
+	server.mu.Unlock()
+	server.releaseFileSlot()
 }
 
 // reserveFileSlot reserves one of the bounded per-connection file slots.
@@ -3132,7 +3597,7 @@ func (s *Server) acquireFileHandle(handleID string) (*fileHandleEntry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry := s.handles[handleID]
-	if entry == nil {
+	if entry == nil || entry.file == nil {
 		return nil, requestError(-32004, fmt.Sprintf("unknown file handle `%s`", handleID))
 	}
 	entry.refs++
@@ -3177,7 +3642,11 @@ func (s *Server) retireFileHandle(handleID string) bool {
 	if entry == nil {
 		return false
 	}
-	s.releaseFileSlot()
+	// A reservation whose file is still opening keeps its slot with the opener,
+	// which returns it once its I/O finishes (Rust #66615).
+	if !entry.opening {
+		s.releaseFileSlot()
+	}
 	if closeFile != nil {
 		_ = closeFile.Close()
 	}
@@ -3197,7 +3666,9 @@ func (s *Server) retireFileHandleIfCurrent(handleID string, entry *fileHandleEnt
 	if !removed {
 		return false
 	}
-	s.releaseFileSlot()
+	if !entry.opening {
+		s.releaseFileSlot()
+	}
 	if closeFile != nil {
 		_ = closeFile.Close()
 	}
@@ -3313,9 +3784,9 @@ func validateFileHandleID(handleID string) error {
 	return nil
 }
 
-func writeFile(params *FSWriteFileParams) (*FSWriteFileResponse, error) {
+func writeFile(ctx context.Context, params *FSWriteFileParams) (*FSWriteFileResponse, error) {
 	var sandboxed FSWriteFileResponse
-	if ran, err := runSandboxedFSOperation(params.Sandbox, MethodFSWriteFile, params, &sandboxed); ran {
+	if ran, err := runSandboxedFSOperation(ctx, params.Sandbox, MethodFSWriteFile, params, &sandboxed); ran {
 		if err != nil {
 			return nil, err
 		}
@@ -3325,7 +3796,11 @@ func writeFile(params *FSWriteFileParams) (*FSWriteFileResponse, error) {
 	if err != nil {
 		return nil, err
 	}
-	if params != nil && params.FollowSymlinks != nil && !*params.FollowSymlinks {
+	followSymlinks := true
+	if params != nil && params.FollowSymlinks != nil {
+		followSymlinks = *params.FollowSymlinks
+	}
+	if !followSymlinks {
 		if linkPath, err := noFollowSymlinkComponent(path); err != nil {
 			return nil, err
 		} else if linkPath != "" {
@@ -3336,15 +3811,18 @@ func writeFile(params *FSWriteFileParams) (*FSWriteFileResponse, error) {
 	if err != nil {
 		return nil, fmt.Errorf("fs/writeFile requires valid base64 dataBase64: %w", err)
 	}
-	if err := os.WriteFile(path, data, 0o666); err != nil {
+	// Rust #66664: both write modes use a nonblocking regular-file open and
+	// truncate only after validating it, so a FIFO destination cannot wait for a
+	// reader and a rejected replacement cannot destroy the existing file.
+	if err := writeRegularFileContents(path, data, followSymlinks); err != nil {
 		return nil, err
 	}
 	return &FSWriteFileResponse{}, nil
 }
 
-func createDirectory(params *FSCreateDirectoryParams) (*FSCreateDirectoryResponse, error) {
+func createDirectory(ctx context.Context, params *FSCreateDirectoryParams) (*FSCreateDirectoryResponse, error) {
 	var sandboxed FSCreateDirectoryResponse
-	if ran, err := runSandboxedFSOperation(params.Sandbox, MethodFSCreateDirectory, params, &sandboxed); ran {
+	if ran, err := runSandboxedFSOperation(ctx, params.Sandbox, MethodFSCreateDirectory, params, &sandboxed); ran {
 		if err != nil {
 			return nil, err
 		}
@@ -3369,9 +3847,16 @@ func createDirectory(params *FSCreateDirectoryParams) (*FSCreateDirectoryRespons
 	return &FSCreateDirectoryResponse{}, nil
 }
 
-func getMetadata(params *FSGetMetadataParams) (*FSGetMetadataResponse, error) {
+func getMetadata(ctx context.Context, params *FSGetMetadataParams) (*FSGetMetadataResponse, error) {
+	return getMetadataFollow(ctx, params, true)
+}
+
+// getMetadataFollow resolves one path's metadata with Rust's
+// GetMetadataOptions.follow_symlinks: when false the link itself is reported
+// (Rust #63266 local_file_system::get_metadata).
+func getMetadataFollow(ctx context.Context, params *FSGetMetadataParams, followSymlinks bool) (*FSGetMetadataResponse, error) {
 	var sandboxed FSGetMetadataResponse
-	if ran, err := runSandboxedFSOperation(params.Sandbox, MethodFSGetMetadata, params, &sandboxed); ran {
+	if ran, err := runSandboxedFSOperation(ctx, params.Sandbox, MethodFSGetMetadata, params, &sandboxed); ran {
 		if err != nil {
 			return nil, err
 		}
@@ -3384,6 +3869,16 @@ func getMetadata(params *FSGetMetadataParams) (*FSGetMetadataResponse, error) {
 	linkInfo, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
+	}
+	if !followSymlinks {
+		return &FSGetMetadataResponse{
+			IsDirectory:  linkInfo.IsDir(),
+			IsFile:       linkInfo.Mode().IsRegular(),
+			IsSymlink:    linkInfo.Mode()&os.ModeSymlink != 0,
+			Size:         linkInfo.Size(),
+			CreatedAtMS:  createdAtMillisForPath(linkInfo, path),
+			ModifiedAtMS: linkInfo.ModTime().UnixMilli(),
+		}, nil
 	}
 	info, statErr := os.Stat(path)
 	if statErr != nil {
@@ -3399,9 +3894,9 @@ func getMetadata(params *FSGetMetadataParams) (*FSGetMetadataResponse, error) {
 	}, nil
 }
 
-func canonicalize(params *FSCanonicalizeParams) (*FSCanonicalizeResponse, error) {
+func canonicalize(ctx context.Context, params *FSCanonicalizeParams) (*FSCanonicalizeResponse, error) {
 	var sandboxed FSCanonicalizeResponse
-	if ran, err := runSandboxedFSOperation(params.Sandbox, MethodFSCanonicalize, params, &sandboxed); ran {
+	if ran, err := runSandboxedFSOperation(ctx, params.Sandbox, MethodFSCanonicalize, params, &sandboxed); ran {
 		if err != nil {
 			return nil, err
 		}
@@ -3422,9 +3917,9 @@ func canonicalize(params *FSCanonicalizeParams) (*FSCanonicalizeResponse, error)
 	return &FSCanonicalizeResponse{Path: uri.String()}, nil
 }
 
-func readDirectory(params *FSReadDirectoryParams) (*FSReadDirectoryResponse, error) {
+func readDirectory(ctx context.Context, params *FSReadDirectoryParams) (*FSReadDirectoryResponse, error) {
 	var sandboxed FSReadDirectoryResponse
-	if ran, err := runSandboxedFSOperation(params.Sandbox, MethodFSReadDirectory, params, &sandboxed); ran {
+	if ran, err := runSandboxedFSOperation(ctx, params.Sandbox, MethodFSReadDirectory, params, &sandboxed); ran {
 		if err != nil {
 			return nil, err
 		}
@@ -3453,9 +3948,9 @@ func readDirectory(params *FSReadDirectoryParams) (*FSReadDirectoryResponse, err
 	return &FSReadDirectoryResponse{Entries: out}, nil
 }
 
-func removePath(params *FSRemoveParams) (*FSRemoveResponse, error) {
+func removePath(ctx context.Context, params *FSRemoveParams) (*FSRemoveResponse, error) {
 	var sandboxed FSRemoveResponse
-	if ran, err := runSandboxedFSOperation(params.Sandbox, MethodFSRemove, params, &sandboxed); ran {
+	if ran, err := runSandboxedFSOperation(ctx, params.Sandbox, MethodFSRemove, params, &sandboxed); ran {
 		if err != nil {
 			return nil, err
 		}
@@ -3484,9 +3979,9 @@ func removePath(params *FSRemoveParams) (*FSRemoveResponse, error) {
 	return &FSRemoveResponse{}, nil
 }
 
-func copyPath(params *FSCopyParams) (*FSCopyResponse, error) {
+func copyPath(ctx context.Context, params *FSCopyParams) (*FSCopyResponse, error) {
 	var sandboxed FSCopyResponse
-	if ran, err := runSandboxedFSOperation(params.Sandbox, MethodFSCopy, params, &sandboxed); ran {
+	if ran, err := runSandboxedFSOperation(ctx, params.Sandbox, MethodFSCopy, params, &sandboxed); ran {
 		if err != nil {
 			return nil, err
 		}
@@ -3535,9 +4030,9 @@ func copyPath(params *FSCopyParams) (*FSCopyResponse, error) {
 	return &FSCopyResponse{}, nil
 }
 
-func walkPath(params *FSWalkParams) (*FSWalkResponse, error) {
+func walkPath(ctx context.Context, params *FSWalkParams) (*FSWalkResponse, error) {
 	var sandboxed FSWalkResponse
-	if ran, err := runSandboxedFSOperation(params.Sandbox, MethodFSWalk, params, &sandboxed); ran {
+	if ran, err := runSandboxedFSOperation(ctx, params.Sandbox, MethodFSWalk, params, &sandboxed); ran {
 		if err != nil {
 			return nil, err
 		}
@@ -3704,6 +4199,7 @@ func doHTTPRequest(ctx context.Context, params *HTTPRequestParams, configuredCli
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		logHTTPSendFailure(requestCtx, method, err)
 		return nil, requestError(-32603, "http/request failed: "+err.Error())
 	}
 	headers := make([]HTTPHeader, 0, len(resp.Header))
@@ -3749,6 +4245,49 @@ func doHTTPRequest(ctx context.Context, params *HTTPRequestParams, configuredCli
 	return response, nil
 }
 
+// logHTTPSendFailure mirrors Rust's route-aware client `log_send_error`
+// (exec-server/src/client/route_aware_http_client.rs): the RPC result collapses
+// every send failure into one message, so the timeout and connect classification
+// is only observable in the diagnostic log.
+func logHTTPSendFailure(ctx context.Context, method string, err error) {
+	slog.Warn("http/request send failed",
+		"http_method", method,
+		"error_is_timeout", httpSendErrorIsTimeout(ctx, err),
+		"error_is_connect", httpSendErrorIsConnect(err),
+		"error", httpSendErrorText(err),
+	)
+}
+
+// httpSendErrorIsTimeout reports whether the deadline elapsed or the transport
+// reported the failure itself as a timeout (reqwest's is_timeout).
+func httpSendErrorIsTimeout(ctx context.Context, err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// httpSendErrorIsConnect reports whether the request failed while connecting,
+// which is where DNS resolution and dial errors surface (reqwest's is_connect).
+func httpSendErrorIsConnect(err error) bool {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
+
+// httpSendErrorText renders the send failure without the request URL, matching
+// Rust's `without_url()` so the diagnostic never carries the full endpoint.
+func httpSendErrorText(err error) string {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		return urlErr.Err.Error()
+	}
+	return err.Error()
+}
 func streamHTTPResponseBody(requestID string, body io.ReadCloser, notify processNotifier, release func(), cancel context.CancelFunc) {
 	if cancel != nil {
 		defer cancel()
@@ -3968,6 +4507,13 @@ func (p *processState) finishStream() {
 		p.closeNetworkResources()
 		p.scheduleRetention()
 	}
+}
+
+// openStreamCount reports how many output streams the process still owns.
+func (p *processState) openStreamCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.openStreams
 }
 
 func (p *processState) appendLocked(stream string, data []byte) outputChunk {
@@ -4234,7 +4780,7 @@ func errorResponse(id RequestID, code int, message string) response {
 func errorResponseForRequest(id RequestID, err error) response {
 	var failure *requestFailure
 	if errors.As(err, &failure) {
-		return errorResponse(id, failure.code, failure.message)
+		return response{ID: id, Error: &rpcError{Code: failure.code, Message: failure.message, Data: failure.data}}
 	}
 	return errorResponse(id, -32603, err.Error())
 }
@@ -4277,13 +4823,17 @@ func localEnvironmentInfo() *EnvironmentInfo {
 		UserHomeDir:          userHomeDir,
 		TemporaryDirectories: localTemporaryDirectories(cwdPath),
 		Capabilities: EnvironmentCapabilities{
-			NetworkProxyLaunch:               true,
-			NetworkProxyReviewDomains:        true,
+			NetworkProxyLaunch:        true,
+			NetworkProxyReviewDomains: true,
+			// Rust #61851: only Linux executors can capture managed sandbox TCP.
+			NetworkProxyTransparentTCP:       runtime.GOOS == "linux",
 			CredentialMasking:                credentialMasking,
 			CredentialMaskingCustomProviders: credentialMasking,
 			CapabilityDiscoverySandbox:       true,
 			CapabilityDiscoveryV2:            true,
-			FSWatchMissing:                   runtime.GOOS == "linux",
+			// Rust #63266: the executor serves ordered metadata batches.
+			FSMetadataBatch: true,
+			FSWatchMissing:  runtime.GOOS == "linux",
 			// Rust #40376: the local exec server advertises executor-managed
 			// shell snapshots on Unix and keeps reporting them unsupported
 			// elsewhere (EnvironmentInfo::local uses cfg!(unix)).
@@ -4702,6 +5252,11 @@ func normalizeFSSandboxForWire(sandboxContext *FileSystemSandboxContext) (*FileS
 }
 
 func copyFile(source string, destination string, mode os.FileMode) error {
+	// Rust #66664: copying into a FIFO waits for a reader, so an existing FIFO
+	// destination (including through a symlink) is rejected up front.
+	if err := rejectCopyFIFODestination(destination); err != nil {
+		return err
+	}
 	sourceFile, err := os.Open(source)
 	if err != nil {
 		return err

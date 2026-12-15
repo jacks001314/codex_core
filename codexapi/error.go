@@ -14,7 +14,13 @@ const (
 	ErrorStream                APIErrorKind = "stream"
 	ErrorContextWindowExceeded APIErrorKind = "contextWindowExceeded"
 	ErrorQuotaExceeded         APIErrorKind = "quotaExceeded"
-	ErrorUsageNotIncluded      APIErrorKind = "usageNotIncluded"
+	// Spend-limit kinds mirror Rust #62329's APISpendLimitExceeded scopes so
+	// clients can tell an API key, project, or organization limit apart from a
+	// generic quota failure. All three are terminal even with Retry-After.
+	ErrorAPIKeySpendLimitExceeded       APIErrorKind = "apiKeySpendLimitExceeded"
+	ErrorProjectSpendLimitExceeded      APIErrorKind = "projectSpendLimitExceeded"
+	ErrorOrganizationSpendLimitExceeded APIErrorKind = "organizationSpendLimitExceeded"
+	ErrorUsageNotIncluded               APIErrorKind = "usageNotIncluded"
 	// ErrorSessionBudgetExceeded is the provider's terminal `budget_reached`
 	// failure (Rust #59228).
 	ErrorSessionBudgetExceeded       APIErrorKind = "sessionBudgetExceeded"
@@ -49,6 +55,11 @@ const (
 	// `access_program_not_enabled` (Rust #60476): the provider denied the access
 	// program required by the request.
 	ErrorAccessProgramNotEnabled APIErrorKind = "accessProgramNotEnabled"
+	// ErrorStrongSessionRequired is the terminal failure for
+	// `daybreak_red_strong_session_required` (Rust #67964). The current sign-in
+	// cannot authorize the requested access program, so retrying with the same
+	// session cannot succeed.
+	ErrorStrongSessionRequired APIErrorKind = "strongSessionRequired"
 	// ErrorInferenceHookDenied is the terminal failure for a workspace
 	// inference-hook denial (Rust #60511). Retries, compaction model fallbacks
 	// and guardian review stop on it.
@@ -57,6 +68,28 @@ const (
 	// `content_policy_violation` (Rust #60479). It keeps the provider status and
 	// message instead of being retried as a generic API error.
 	ErrorContentPolicyViolation APIErrorKind = "contentPolicyViolation"
+)
+
+// CodexErrorSubreason is a producer-supplied reason retained for diagnostics
+// (Rust #65356). It refines an APIErrorKind without replacing it, and turn
+// analytics records it only when it explains the turn's terminal failure.
+type CodexErrorSubreason string
+
+const (
+	// SubreasonModelNotInAccessibleCatalog marks a model-not-found failure whose
+	// HTTP 400 named a model outside the accessible catalog.
+	SubreasonModelNotInAccessibleCatalog CodexErrorSubreason = "model_not_in_accessible_catalog"
+	// SubreasonUnsupportedValue marks an HTTP 400 invalid-request failure whose
+	// provider code was `unsupported_value`.
+	SubreasonUnsupportedValue CodexErrorSubreason = "unsupported_value"
+	// SubreasonRouteRateLimitExceeded marks a route-specific HTTP 429 that
+	// exhausted its retries.
+	SubreasonRouteRateLimitExceeded CodexErrorSubreason = "route_rate_limit_exceeded"
+	// SubreasonRequestAuthorizationDenied marks a provider's explicit refusal to
+	// authorize the request: an HTTP 403 whose body carried
+	// `request_authorization_denied` (Rust #65570). It refines the ordinary
+	// unexpected-status failure, so retries and reporting stay unchanged.
+	SubreasonRequestAuthorizationDenied CodexErrorSubreason = "request_authorization_denied"
 )
 
 type APIError struct {
@@ -76,6 +109,10 @@ type APIError struct {
 	UsageLimitLimitName            *string    `json:"usageLimitLimitName,omitempty"`
 	UsageLimitPromoMessage         *string    `json:"usageLimitPromoMessage,omitempty"`
 	UsageLimitRateLimitReachedType *string    `json:"usageLimitRateLimitReachedType,omitempty"`
+	// Subreason is the producer-supplied diagnostic reason Rust keeps beside the
+	// error kind (Rust #65356). It stays unset for every failure that does not
+	// supply one.
+	Subreason CodexErrorSubreason `json:"subreason,omitempty"`
 	// Misalignment carries the optional public explanation and continuation
 	// instruction for a misalignment policy block (Rust #40952). It is exposed
 	// to live clients but never serialized into rollout storage.
@@ -97,6 +134,7 @@ type APIErrorDetails struct {
 	Kind                           APIErrorKind
 	Status                         int
 	Message                        string
+	Subreason                      CodexErrorSubreason
 	UsageLimitWindowMinutes        *uint16
 	UsageLimitPlanType             *string
 	UsageLimitResetsAt             *time.Time
@@ -140,6 +178,12 @@ func (e *APIError) Error() string {
 		return "Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying."
 	case ErrorQuotaExceeded:
 		return "Quota exceeded. Check your plan and billing details."
+	case ErrorAPIKeySpendLimitExceeded:
+		return "Your API key has reached its spend limit."
+	case ErrorProjectSpendLimitExceeded:
+		return "Your API project has reached its spend limit."
+	case ErrorOrganizationSpendLimitExceeded:
+		return "Your API organization has reached its spend limit."
 	case ErrorUsageNotIncluded:
 		return "To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus."
 	case ErrorSessionBudgetExceeded:
@@ -185,7 +229,7 @@ func (e *APIError) Error() string {
 		// Rust's CodexErrorDetails::InvalidAudioInput displays the provider
 		// message verbatim; classification supplies the fallback text.
 		return e.Message
-	case ErrorWorkspaceAccessDenied, ErrorAccessProgramNotEnabled, ErrorContentPolicyViolation, ErrorInferenceHookDenied:
+	case ErrorWorkspaceAccessDenied, ErrorAccessProgramNotEnabled, ErrorStrongSessionRequired, ErrorContentPolicyViolation, ErrorInferenceHookDenied:
 		// Rust's CodexErrorDetails::WorkspaceAccessDenied,
 		// AccessProgramNotEnabled and ContentPolicyViolation all display the
 		// provider message verbatim, matching #[error("{0}")].
@@ -200,6 +244,7 @@ func NewAPIErrorWithDetails(details APIErrorDetails) *APIError {
 		Kind:                           details.Kind,
 		Status:                         details.Status,
 		Message:                        details.Message,
+		Subreason:                      details.Subreason,
 		UsageLimitWindowMinutes:        details.UsageLimitWindowMinutes,
 		UsageLimitPlanType:             details.UsageLimitPlanType,
 		UsageLimitResetsAt:             details.UsageLimitResetsAt,
@@ -221,6 +266,7 @@ func (e *APIError) Details() APIErrorDetails {
 		Kind:                           e.Kind,
 		Status:                         e.Status,
 		Message:                        e.Message,
+		Subreason:                      e.Subreason,
 		UsageLimitWindowMinutes:        e.UsageLimitWindowMinutes,
 		UsageLimitPlanType:             e.UsageLimitPlanType,
 		UsageLimitResetsAt:             e.UsageLimitResetsAt,
@@ -228,6 +274,30 @@ func (e *APIError) Details() APIErrorDetails {
 		UsageLimitPromoMessage:         e.UsageLimitPromoMessage,
 		UsageLimitRateLimitReachedType: e.UsageLimitRateLimitReachedType,
 	}
+}
+
+// ErrorSubreason returns the producer-supplied diagnostic reason, when the
+// failure recorded one (Rust CodexErr::subreason).
+func (e *APIError) ErrorSubreason() CodexErrorSubreason {
+	if e == nil {
+		return ""
+	}
+	if e.details != nil && e.details.Subreason != "" {
+		return e.details.Subreason
+	}
+	return e.Subreason
+}
+
+// WithSubreason retains the producer-supplied diagnostic reason (Rust
+// CodexErr::with_subreason).
+func (e *APIError) WithSubreason(subreason CodexErrorSubreason) *APIError {
+	if e != nil {
+		e.Subreason = subreason
+		if e.details != nil {
+			e.details.Subreason = subreason
+		}
+	}
+	return e
 }
 
 func (e *APIError) WithRetryDelay(delay time.Duration) *APIError {

@@ -1,0 +1,22 @@
+{"Time":"2026-10-29T16:37:10.0087613+08:00","Action":"start","Package":"codex_go/stability/scenarios"}
+{"Time":"2026-10-29T16:37:10.0087613+08:00","Action":"start","Package":"codex_go/state"}
+{"Time":"2026-10-29T16:37:10.0740263+08:00","Action":"run","Package":"codex_go/state","Test":"TestDiskWALCheckpoint"}
+{"Time":"2026-10-29T16:37:10.0740263+08:00","Action":"output","Package":"codex_go/state","Test":"TestDiskWALCheckpoint","Output":"=== RUN   TestDiskWALCheckpoint\n"}
+{"Time":"2026-10-29T16:37:10.0961944+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestDiskTempCleanup"}
+{"Time":"2026-10-29T16:37:10.0961944+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestDiskTempCleanup","Output":"=== RUN   TestDiskTempCleanup\n"}
+{"Time":"2026-10-29T16:37:10.1265649+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestDiskTempCleanup","Output":"2026/10/29 16:37:10 INFO rollout compression worker finished trigger=rpc scanned=1 compressed=1 skipped=0 failed=0 metadata_read_failures=0\n"}
+{"Time":"2026-10-29T16:37:10.1286408+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestDiskTempCleanup","Output":"2026/10/29 16:37:10 INFO rollout compression worker finished trigger=rpc scanned=0 compressed=0 skipped=0 failed=0 metadata_read_failures=0\n"}
+{"Time":"2026-10-29T16:37:10.1317469+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestDiskTempCleanup","Output":"--- PASS: TestDiskTempCleanup (0.04s)\n"}
+{"Time":"2026-10-29T16:37:10.1322663+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestDiskTempCleanup","Elapsed":0.04}
+{"Time":"2026-10-29T16:37:10.1322663+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestDiskGrowth1KTurns"}
+{"Time":"2026-10-29T16:37:10.1322663+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestDiskGrowth1KTurns","Output":"=== RUN   TestDiskGrowth1KTurns\n"}
+{"Time":"2026-10-29T16:37:10.1983877+08:00","Action":"output","Package":"codex_go/state","Test":"TestDiskWALCheckpoint","Output":"--- PASS: TestDiskWALCheckpoint (0.13s)\n"}
+{"Time":"2026-10-29T16:37:10.2008777+08:00","Action":"pass","Package":"codex_go/state","Test":"TestDiskWALCheckpoint","Elapsed":0.13}
+{"Time":"2026-10-29T16:37:10.2008777+08:00","Action":"output","Package":"codex_go/state","Output":"PASS\n"}
+{"Time":"2026-10-29T16:37:10.2058373+08:00","Action":"output","Package":"codex_go/state","Output":"ok  \tcodex_go/state\t0.197s\n"}
+{"Time":"2026-10-29T16:37:10.2058373+08:00","Action":"pass","Package":"codex_go/state","Elapsed":0.197}
+{"Time":"2026-10-29T16:37:10.2393947+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestDiskGrowth1KTurns","Output":"--- PASS: TestDiskGrowth1KTurns (0.11s)\n"}
+{"Time":"2026-10-29T16:37:10.2415815+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestDiskGrowth1KTurns","Elapsed":0.11}
+{"Time":"2026-10-29T16:37:10.2415815+08:00","Action":"output","Package":"codex_go/stability/scenarios","Output":"PASS\n"}
+{"Time":"2026-10-29T16:37:10.2465988+08:00","Action":"output","Package":"codex_go/stability/scenarios","Output":"ok  \tcodex_go/stability/scenarios\t0.237s\n"}
+{"Time":"2026-10-29T16:37:10.2465988+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Elapsed":0.238}

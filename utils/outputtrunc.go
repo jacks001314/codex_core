@@ -44,6 +44,31 @@ type FunctionCallOutputContentItem struct {
 	EncryptedContent string
 }
 
+// MeasuredFunctionCallOutputContentItem pairs one content item with the token
+// charge its producer measured. Audio keeps its charge through truncation and
+// storage; other parts carry zero (Rust `truncate_measured_tool_output`).
+type MeasuredFunctionCallOutputContentItem struct {
+	Item        FunctionCallOutputContentItem
+	AudioTokens int
+}
+
+// MeasuredFunctionOutputPartWithData pairs one measured part with caller-owned
+// preparation data that must follow the part through every budget pass (Rust
+// `truncate_measured_tool_output_with_metadata`). A part dropped by the budget
+// releases its data with the part.
+type MeasuredFunctionOutputPartWithData[T any] struct {
+	Item        FunctionCallOutputContentItem
+	AudioTokens int
+	Data        T
+}
+
+// measuredOutputPart is the shared shape of the measured budget passes.
+type measuredOutputPart[T any] struct {
+	Item        FunctionCallOutputContentItem
+	AudioTokens int
+	Data        T
+}
+
 func BytesPolicy(limit int) TruncationPolicy {
 	return TruncationPolicy{Mode: PolicyBytes, Limit: limit}
 }
@@ -267,13 +292,85 @@ func TruncateFunctionOutputItemsWithPolicy(items []FunctionCallOutputContentItem
 	return truncateOutputItems(items, policy, audioutil.EstimateAudioTokenCount, nil)
 }
 
+// TruncateMeasuredFunctionOutputItems applies the mixed-output policy to owned,
+// premeasured parts without decoding audio again.
+func TruncateMeasuredFunctionOutputItems(items []MeasuredFunctionCallOutputContentItem, policy TruncationPolicy) []MeasuredFunctionCallOutputContentItem {
+	measured := make([]measuredOutputPart[struct{}], len(items))
+	for i := range items {
+		measured[i] = measuredOutputPart[struct{}]{Item: items[i].Item, AudioTokens: items[i].AudioTokens}
+	}
+	truncated := truncateMeasuredOutputIter(measured, policy, nil)
+	out := make([]MeasuredFunctionCallOutputContentItem, len(truncated))
+	for i := range truncated {
+		out[i] = MeasuredFunctionCallOutputContentItem{Item: truncated[i].Item, AudioTokens: truncated[i].AudioTokens}
+	}
+	return out
+}
+
+// TruncateMeasuredFunctionOutputPartsWithData keeps each retained part paired
+// with the preparation data its caller attached, so a dropped clip never shifts
+// a later recording into its slot.
+func TruncateMeasuredFunctionOutputPartsWithData[T any](items []MeasuredFunctionOutputPartWithData[T], policy TruncationPolicy) []MeasuredFunctionOutputPartWithData[T] {
+	measured := make([]measuredOutputPart[T], len(items))
+	for i := range items {
+		measured[i] = measuredOutputPart[T]{Item: items[i].Item, AudioTokens: items[i].AudioTokens, Data: items[i].Data}
+	}
+	truncated := truncateMeasuredOutputIter(measured, policy, nil)
+	out := make([]MeasuredFunctionOutputPartWithData[T], len(truncated))
+	for i := range truncated {
+		out[i] = MeasuredFunctionOutputPartWithData[T]{Item: truncated[i].Item, AudioTokens: truncated[i].AudioTokens, Data: truncated[i].Data}
+	}
+	return out
+}
+
 func truncateOutputItems(
 	items []FunctionCallOutputContentItem,
 	policy TruncationPolicy,
 	estimateAudioTokenCount func(string) int,
 	boundaries []OutputBoundary,
 ) []FunctionCallOutputContentItem {
-	out := make([]FunctionCallOutputContentItem, 0, len(items))
+	measured := make([]MeasuredFunctionCallOutputContentItem, len(items))
+	for i := range items {
+		charge := 0
+		if items[i].Kind == ContentInputAudio {
+			charge = audioutil.MaxFileAudioTokens
+			if items[i].FileID == "" && estimateAudioTokenCount != nil {
+				charge = estimateAudioTokenCount(items[i].AudioURL)
+			}
+		}
+		measured[i] = MeasuredFunctionCallOutputContentItem{Item: items[i], AudioTokens: charge}
+	}
+	truncated := truncateMeasuredOutputItems(measured, policy, boundaries)
+	out := make([]FunctionCallOutputContentItem, 0, len(truncated))
+	for i := range truncated {
+		out = append(out, truncated[i].Item)
+	}
+	return out
+}
+
+func truncateMeasuredOutputItems(
+	items []MeasuredFunctionCallOutputContentItem,
+	policy TruncationPolicy,
+	boundaries []OutputBoundary,
+) []MeasuredFunctionCallOutputContentItem {
+	measured := make([]measuredOutputPart[struct{}], len(items))
+	for i := range items {
+		measured[i] = measuredOutputPart[struct{}]{Item: items[i].Item, AudioTokens: items[i].AudioTokens}
+	}
+	truncated := truncateMeasuredOutputIter(measured, policy, boundaries)
+	out := make([]MeasuredFunctionCallOutputContentItem, len(truncated))
+	for i := range truncated {
+		out[i] = MeasuredFunctionCallOutputContentItem{Item: truncated[i].Item, AudioTokens: truncated[i].AudioTokens}
+	}
+	return out
+}
+
+func truncateMeasuredOutputIter[T any](
+	items []measuredOutputPart[T],
+	policy TruncationPolicy,
+	boundaries []OutputBoundary,
+) []measuredOutputPart[T] {
+	out := make([]measuredOutputPart[T], 0, len(items))
 	remainingBudget := (&policy).ByteBudget()
 	if policy.Mode == PolicyTokens {
 		remainingBudget = (&policy).TokenBudget()
@@ -283,7 +380,8 @@ func truncateOutputItems(
 	nextBoundary := 0
 
 	for i := range items {
-		item := &items[i]
+		item := &items[i].Item
+		audioTokens := items[i].AudioTokens
 		itemOut := len(out)
 		itemPolicy := TruncationPolicy{Mode: policy.Mode, Limit: remainingBudget}
 		var textEdit *TextTruncation
@@ -313,20 +411,16 @@ func truncateOutputItems(
 				} else {
 					truncated := *item
 					truncated.Text = snippet
-					out = append(out, truncated)
+					out = append(out, measuredOutputPart[T]{Item: truncated})
 				}
 				remainingBudget = 0
 			}
 		case ContentInputImage, ContentEncryptedContent:
 			keep = true
 		case ContentInputAudio:
-			tokenCost := audioutil.MaxFileAudioTokens
-			if item.FileID == "" && estimateAudioTokenCount != nil {
-				tokenCost = estimateAudioTokenCount(item.AudioURL)
-			}
-			cost := tokenCost
+			cost := audioTokens
 			if policy.Mode == PolicyBytes {
-				cost = ApproxBytesForTokens(tokenCost)
+				cost = ApproxBytesForTokens(audioTokens)
 			}
 			if cost <= remainingBudget {
 				remainingBudget -= cost
@@ -345,7 +439,7 @@ func truncateOutputItems(
 			nextBoundary++
 		}
 		if keep {
-			out = append(out, *item)
+			out = append(out, items[i])
 		}
 	}
 	// End boundaries precede generated omission counts: counts are not original
@@ -356,15 +450,19 @@ func truncateOutputItems(
 	}
 
 	if omittedTextItems > 0 {
-		out = append(out, FunctionCallOutputContentItem{
-			Kind: ContentInputText,
-			Text: fmt.Sprintf("[omitted %d text items ...]", omittedTextItems),
+		out = append(out, measuredOutputPart[T]{
+			Item: FunctionCallOutputContentItem{
+				Kind: ContentInputText,
+				Text: fmt.Sprintf("[omitted %d text items ...]", omittedTextItems),
+			},
 		})
 	}
 	if omittedAudioItems > 0 {
-		out = append(out, FunctionCallOutputContentItem{
-			Kind: ContentInputText,
-			Text: fmt.Sprintf("[omitted %d audio items ...]", omittedAudioItems),
+		out = append(out, measuredOutputPart[T]{
+			Item: FunctionCallOutputContentItem{
+				Kind: ContentInputText,
+				Text: fmt.Sprintf("[omitted %d audio items ...]", omittedAudioItems),
+			},
 		})
 	}
 	return out

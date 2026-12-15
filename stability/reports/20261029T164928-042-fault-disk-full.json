@@ -1,0 +1,57 @@
+{
+  "name": "fault-disk-full",
+  "started_at": "2026-10-29T16:49:28.0429985+08:00",
+  "ended_at": "2026-10-29T16:49:28.0548951+08:00",
+  "env": {
+    "full_error": "database or disk is full (13)",
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows",
+    "inserted_before_full": "27",
+    "limited_pages": "20",
+    "page_size": "4096"
+  },
+  "metrics": {
+    "fault.disk.full.rows_committed": 27
+  },
+  "disk": [
+    {
+      "at": "2026-10-29T16:49:28.0548951+08:00",
+      "root": "C:\\Users\\huoga\\AppData\\Local\\Temp\\TestFaultDiskFull1720771305\\001",
+      "total_bytes": 36896,
+      "files": 3,
+      "wal_bytes": 32,
+      "shm_bytes": 32768,
+      "temp_files": 0,
+      "temp_bytes": 0
+    }
+  ],
+  "checks": [
+    {
+      "name": "fault.disk.full.errored",
+      "passed": true,
+      "detail": "inserted=27 without a write error"
+    },
+    {
+      "name": "fault.disk.full.error_indicates_full",
+      "passed": true,
+      "detail": "err=database or disk is full (13)"
+    },
+    {
+      "name": "fault.disk.full.db_readable",
+      "passed": true,
+      "detail": "err=\u003cnil\u003e rows=27 want=27"
+    },
+    {
+      "name": "fault.disk.full.recovers_after_space",
+      "passed": true,
+      "detail": "err=\u003cnil\u003e"
+    },
+    {
+      "name": "fault.disk.full.no_orphan_temp",
+      "passed": true,
+      "detail": "temp_files=0"
+    }
+  ],
+  "passed": true
+}

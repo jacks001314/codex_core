@@ -1,0 +1,62 @@
+{
+  "name": "disk-temp-cleanup",
+  "commit": "34fcc28d",
+  "started_at": "2026-10-29T16:43:41.2653568+08:00",
+  "ended_at": "2026-10-29T16:43:41.2669139+08:00",
+  "env": {
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows",
+    "rollout": "C:\\Users\\huoga\\AppData\\Local\\Temp\\TestDiskTempCleanup1142389433\\001\\sessions\\2026\\10\\29\\rollout-2026-10-29T00-00-00-thread-temp-cleanup.jsonl",
+    "temp_files_after": "0"
+  },
+  "metrics": {
+    "disk.temp_files_after": 0,
+    "disk.total_bytes_after": 50
+  },
+  "disk": [
+    {
+      "at": "2026-10-29T16:43:41.2669139+08:00",
+      "root": "C:\\Users\\huoga\\AppData\\Local\\Temp\\codex-temp-cleanup-3474201477",
+      "total_bytes": 50,
+      "files": 2,
+      "wal_bytes": 0,
+      "shm_bytes": 0,
+      "temp_files": 0,
+      "temp_bytes": 0
+    }
+  ],
+  "checks": [
+    {
+      "name": "disk.temp_cleanup.stale_removed",
+      "passed": true,
+      "detail": "path=C:\\Users\\huoga\\AppData\\Local\\Temp\\TestDiskTempCleanup1142389433\\001\\sessions\\2026\\10\\29\\rollout-compress-stale.tmp"
+    },
+    {
+      "name": "disk.temp_cleanup.fresh_kept",
+      "passed": true,
+      "detail": "path=C:\\Users\\huoga\\AppData\\Local\\Temp\\TestDiskTempCleanup1142389433\\001\\sessions\\2026\\10\\29\\rollout-compress-fresh.tmp"
+    },
+    {
+      "name": "disk.temp_cleanup.rollout_compressed",
+      "passed": true,
+      "detail": "path=C:\\Users\\huoga\\AppData\\Local\\Temp\\TestDiskTempCleanup1142389433\\001\\sessions\\2026\\10\\29\\rollout-2026-10-29T00-00-00-thread-temp-cleanup.jsonl.zst"
+    },
+    {
+      "name": "disk.temp_cleanup.source_removed",
+      "passed": true,
+      "detail": "path=C:\\Users\\huoga\\AppData\\Local\\Temp\\TestDiskTempCleanup1142389433\\001\\sessions\\2026\\10\\29\\rollout-2026-10-29T00-00-00-thread-temp-cleanup.jsonl"
+    },
+    {
+      "name": "disk.temp_cleanup.temp_files",
+      "passed": true,
+      "detail": "temp_files=0 budget=0"
+    },
+    {
+      "name": "disk.temp_cleanup.wal",
+      "passed": true,
+      "detail": "wal=0 budget=67108864"
+    }
+  ],
+  "passed": true
+}

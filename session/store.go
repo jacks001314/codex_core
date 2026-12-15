@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -54,6 +56,9 @@ var (
 	// retryable failure. An unclassified (internal) failure carries no such
 	// information and must not be read as either category.
 	ErrOutcomeUnknown = errors.New("thread store write outcome unknown")
+	// ErrListCancelled reports that an observed listing stopped because the
+	// caller no longer needs the result (Rust #62132 search_threads_observed).
+	ErrListCancelled = errors.New("thread list cancelled")
 )
 
 const (
@@ -104,6 +109,19 @@ type Item struct {
 	Metadata         map[string]any `json:"metadata,omitempty"`
 	CreatedAtOrdinal uint64         `json:"created_at_ordinal,omitempty"`
 	UpdatedAtOrdinal uint64         `json:"updated_at_ordinal,omitempty"`
+	// FileBackedToolAudioPending marks a freshly constructed function or custom
+	// tool output whose inline audio must pass through the attachment store
+	// before persistence (Rust #61394 `prepare_new_items`). It is never
+	// serialized: a replayed item already carries file references.
+	FileBackedToolAudioPending bool `json:"-"`
+	// ProducerBoundedToolAudio reports that the tool producer already applied
+	// its own output budget (Rust `producer_bounded_tool_audio`). It bounds the
+	// repair placeholder when storage replaces a retained clip. Never serialized.
+	ProducerBoundedToolAudio bool `json:"-"`
+	// ToolAudioHistoryPolicy carries the model truncation policy that produced
+	// this fresh tool output so the append boundary can apply it after audio
+	// validation when file-backed audio is disabled. Never serialized.
+	ToolAudioHistoryPolicy *utils.TruncationPolicy `json:"-"`
 }
 
 func (s *Store) ListItems(threadID ThreadID, options ListItemsOptions) (*ItemPage, error) {
@@ -293,6 +311,10 @@ type Metadata struct {
 	// recovered turn's trigger, parent, root and initiating agent path. Older
 	// records omit it.
 	TurnAttribution *TurnAttribution `json:"turn_attribution,omitempty"`
+	// SubagentHistoryStartOrdinal marks the first rollout ordinal that belongs
+	// to a spawned subagent's own history. A copied child persists its
+	// inherited model context before this ordinal (Rust #61833).
+	SubagentHistoryStartOrdinal *uint64 `json:"subagent_history_start_ordinal,omitempty"`
 }
 
 // BaseInstructionsProvenance records whether persisted instructions were explicit or
@@ -313,7 +335,13 @@ type TurnSnapshot struct {
 	Status string `json:"status"`
 	// RootTurnID attributes the turn to the root turn that initiated it
 	// (Rust #44611). Older records omit it.
-	RootTurnID     string `json:"root_turn_id,omitempty"`
+	RootTurnID string `json:"root_turn_id,omitempty"`
+	// ClientTurnID is the opaque caller-supplied ID recorded on the turn's
+	// lifecycle events (Rust #65807). It is independent of the nested
+	// TurnAttribution.ClientTurnID: this snapshot is the reconstructed thread
+	// history metadata, while the attribution remains the persisted provenance
+	// carried on turn_started. Older records omit it.
+	ClientTurnID   string `json:"client_turn_id,omitempty"`
 	StartedAt      *int64 `json:"started_at,omitempty"`
 	CompletedAt    *int64 `json:"completed_at,omitempty"`
 	DurationMS     *int64 `json:"duration_ms,omitempty"`
@@ -327,6 +355,10 @@ type QueuedSubmission struct {
 	ID                  string `json:"id"`
 	Input               []any  `json:"input"`
 	ClientUserMessageID string `json:"client_user_message_id"`
+	// ClientTurnID is the opaque client ID for the turn this submission starts
+	// (Rust #65369). Rust keeps it on the queued `UserInput` payload so an edit
+	// or reordering preserves it and dispatch passes it to the started turn.
+	ClientTurnID string `json:"client_turn_id,omitempty"`
 }
 
 type Record struct {
@@ -353,8 +385,12 @@ type Record struct {
 	Items                  []Item           `json:"items,omitempty"`
 	FromRollout            bool             `json:"-"`
 	ItemCount              int              `json:"-"`
-	InheritedItems         int              `json:"-"`
-	InheritedTurns         int              `json:"-"`
+	// DaybreakProgramPropagationEnrolled is the session-local enrollment of a
+	// live root thread (Rust helper_daybreak::Enrollment, #62879). It is never
+	// persisted: a stored record reports null and a cold resume starts false.
+	DaybreakProgramPropagationEnrolled *bool `json:"-"`
+	InheritedItems                     int   `json:"-"`
+	InheritedTurns                     int   `json:"-"`
 }
 
 // HistoryPosition freezes the materialized prefix inherited by a paginated
@@ -437,6 +473,10 @@ type ListOptions struct {
 	// Rust's ThreadListParams::excluded_thread_ids (#51595). Empty means no
 	// exclusions.
 	ExcludedThreadIDs []ThreadID
+	// IncludedThreadIDs restricts the listing to these threads before the page
+	// size is applied (Rust #61446). Nil means unrestricted, while a pointer to
+	// an empty slice matches nothing.
+	IncludedThreadIDs *[]ThreadID
 	// HistoryAccount limits local discovery to threads visible to the current
 	// ChatGPT login (Rust #58918). Nil leaves the listing unscoped.
 	HistoryAccount *HistoryAccount
@@ -527,7 +567,12 @@ type ForkOptions struct {
 	Ephemeral      bool
 	HistoryBase    *HistoryPosition
 	HistoryBaseSet bool
-	Now            time.Time
+	// CopyHistory persists the inherited history as the child's own records
+	// instead of referencing the source (Rust ForkPersistence::CopiedDeferred).
+	// Paginated subagent spawns use this so the child never depends on the
+	// parent rollout.
+	CopyHistory bool
+	Now         time.Time
 }
 
 type ForkBoundaryKind string
@@ -547,6 +592,9 @@ type PrepareForkParams struct {
 	Mode     ForkMode
 	LastN    int
 	Boundary ForkBoundary
+	// CopyHistory keeps the inherited items local to the child instead of
+	// recording a history_base reference.
+	CopyHistory bool
 }
 
 // ForkSourceReservation keeps a source thread alive until a prepared fork is
@@ -562,10 +610,17 @@ type heldForkSourceReservation struct{}
 func (heldForkSourceReservation) Release() {}
 
 type PreparedFork struct {
-	SourceID     ThreadID
-	HistoryBase  *HistoryPosition
-	Items        []Item
-	RolloutTurns []TurnSnapshot
+	SourceID    ThreadID
+	HistoryBase *HistoryPosition
+	// LastInheritedTurnID names the last turn included in the inherited prefix
+	// (Rust #65111), so a store creating the child can reuse the boundary the
+	// preparation already resolved instead of resolving it again.
+	LastInheritedTurnID string
+	Items               []Item
+	RolloutTurns        []TurnSnapshot
+	// CopiedHistory records that the child persists its inherited items as its
+	// own rollout prefix (Rust ForkPersistence::Copied/CopiedDeferred).
+	CopiedHistory bool
 
 	sourceReservation ForkSourceReservation
 	revalidateSource  bool
@@ -618,6 +673,10 @@ type Store struct {
 	writerLocksOnce       sync.Once
 	writerLockCoordinator *writerLockCoordinator
 	customSections        []ThreadSection
+	// readCount counts the record-read entry points below. It lets lifecycle
+	// tests prove that a loaded ephemeral thread never consults the thread store
+	// (Rust #65767/#65770) without depending on filesystem error shapes.
+	readCount atomic.Uint64
 }
 
 var storeRootLocks sync.Map
@@ -647,6 +706,16 @@ func storeRootKey(root string) string {
 
 func (s *Store) Root() string {
 	return s.root
+}
+
+// ReadCount reports how many record-read entry points this store has served.
+// The counter backs the ephemeral lifecycle regression tests; it carries no
+// behavioral meaning for production callers.
+func (s *Store) ReadCount() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.readCount.Load()
 }
 
 // SetPhysicalHistoryResolver installs the rollout-backed reader used for
@@ -755,9 +824,81 @@ func (s *Store) createLocked(record *Record) error {
 }
 
 func (s *Store) Load(threadID ThreadID) (*Record, error) {
+	s.readCount.Add(1)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.loadLocked(threadID)
+}
+
+// ReadMetadata reads the canonical record fields that precede the items array
+// without decoding the history payload. Store writes fields in struct order,
+// with Items last, so large legacy snapshots remain a cheap metadata fallback
+// for state-backed operations.
+func (s *Store) ReadMetadata(threadID ThreadID, includeArchived bool) (*Record, error) {
+	if s == nil {
+		return nil, ErrThreadNotFound
+	}
+	s.readCount.Add(1)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	path, err := s.Path(threadID)
+	if err != nil {
+		return nil, err
+	}
+	file, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("%w: %s", ErrThreadNotFound, threadID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	decoder := json.NewDecoder(file)
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, err
+	}
+	if delimiter, ok := token.(json.Delim); !ok || delimiter != '{' {
+		return nil, errors.New("session record must be a JSON object")
+	}
+	fields := map[string]json.RawMessage{}
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, ok := keyToken.(string)
+		if !ok {
+			return nil, errors.New("session record contains a non-string field name")
+		}
+		if key == "items" {
+			break
+		}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return nil, err
+		}
+		fields[key] = value
+	}
+	encoded, err := json.Marshal(fields)
+	if err != nil {
+		return nil, err
+	}
+	var record Record
+	if err := json.Unmarshal(encoded, &record); err != nil {
+		return nil, err
+	}
+	if record.ID == "" {
+		record.ID = threadID
+	}
+	if err := validateThreadID(record.ID); err != nil {
+		return nil, err
+	}
+	if record.Archived && !includeArchived {
+		return nil, fmt.Errorf("%w: %s", ErrThreadArchived, threadID)
+	}
+	normalizeRecordSection(&record)
+	return &record, nil
 }
 
 // Revert replaces a loaded paginated thread's durable history with the prefix
@@ -1008,6 +1149,7 @@ func (s *Store) loadLocked(threadID ThreadID) (*Record, error) {
 }
 
 func (s *Store) Read(threadID ThreadID, includeArchived bool, includeHistory bool) (*Record, error) {
+	s.readCount.Add(1)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.readLocked(threadID, includeArchived, includeHistory)
@@ -1020,7 +1162,9 @@ func (s *Store) readLocked(threadID ThreadID, includeArchived bool, includeHisto
 	}
 	if !includeHistory {
 		record.Items = nil
+		return record, nil
 	}
+	sanitizeReferencedAgentForkItems(record)
 	return record, nil
 }
 
@@ -1162,7 +1306,7 @@ func (s *Store) MoveThreadToSection(threadID ThreadID, sectionID *string, before
 	if beforeThreadID != nil && *beforeThreadID == threadID {
 		return nil, fmt.Errorf("thread %s cannot be moved before itself", threadID)
 	}
-	records, err := s.loadAllLocked()
+	records, err := s.loadAllLocked(false)
 	if err != nil {
 		return nil, err
 	}
@@ -1471,7 +1615,7 @@ func (s *Store) Unarchive(threadID ThreadID) (*Record, error) {
 func (s *Store) Delete(threadID ThreadID) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	records, err := s.loadAllLocked()
+	records, err := s.loadAllLocked(false)
 	if err != nil {
 		return err
 	}
@@ -1499,7 +1643,7 @@ func (s *Store) SubtreeThreadIDs(root ThreadID) ([]ThreadID, error) {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	records, err := s.loadAllLocked()
+	records, err := s.loadAllLocked(false)
 	if err != nil {
 		return nil, err
 	}
@@ -1551,7 +1695,7 @@ func ArchiveNotificationOrder(ids []ThreadID) []ThreadID {
 func (s *Store) List(options ListOptions) (*Page, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	records, err := s.loadAllLocked()
+	records, err := s.loadAllLocked(options.IncludeHistory)
 	if err != nil {
 		return nil, err
 	}
@@ -1561,7 +1705,7 @@ func (s *Store) List(options ListOptions) (*Page, error) {
 func (s *Store) AllRecords() ([]Record, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.loadAllLocked()
+	return s.loadAllLocked(true)
 }
 
 func (s *Store) ListSections(cursor string, limit int) ([]ThreadSection, string, error) {
@@ -1684,17 +1828,69 @@ func (s *Store) DeleteSection(sectionID string) error {
 }
 
 func ListRecords(records []Record, options ListOptions) (*Page, error) {
+	return ListRecordsObserved(records, options, nil)
+}
+
+// DefaultListObserverBatchSize bounds one reported batch when the caller does
+// not pick a size. It mirrors Rust's search progress result limit (#62132
+// local/search_progress.rs).
+const DefaultListObserverBatchSize = 8
+
+// ListObserver receives matched records while an observed listing scans them,
+// before the authoritative page is sorted and paginated (Rust #62132
+// ThreadSearchObserver). Reported rows are a best-effort subset discovered in
+// scan order; the final page still decides membership, ordering and cursors.
+type ListObserver struct {
+	// Report receives one batch of matches in discovery order. Returning false
+	// stops further reporting without stopping the scan.
+	Report func(batch []Record) bool
+	// Stopped reports whether the caller abandoned the request; a true value
+	// ends the scan with ErrListCancelled.
+	Stopped func() bool
+	// MaxRows bounds how many matched rows are reported. Zero reports all.
+	MaxRows int
+	// BatchSize bounds one reported batch. Zero uses
+	// DefaultListObserverBatchSize.
+	BatchSize int
+}
+
+// ListRecordsObserved mirrors ListRecords and additionally reports matched
+// records as they are discovered, so a caller can surface provisional results
+// before the authoritative page exists (Rust #62132 search_threads_observed).
+func ListRecordsObserved(records []Record, options ListOptions, observer *ListObserver) (*Page, error) {
+	// Rust normalizes the query's cwd filters once (thread-store list_threads
+	// passes normalize_cwd_for_state_db over them) and compares canonical
+	// strings, so a scan costs one normalization per record and per filter
+	// rather than one per pair.
+	cwdMatcher := utils.NewPathMatcher(options.CWDs)
 	filtered := make([]Record, 0, len(records))
+	progress := newListObserverProgress(observer)
 	for i := range records {
+		if listObserverStopped(observer) {
+			return nil, ErrListCancelled
+		}
 		record := records[i]
-		if !matchesListOptions(&record, &options, records) {
+		if !matchesListOptions(&record, &options, records, cwdMatcher) {
 			continue
 		}
 		if !options.IncludeHistory {
-			record.ItemCount = len(record.Items)
+			// A summary load counts the items without materializing them, so
+			// keep that count unless this record carries its history in memory.
+			if record.Items != nil || record.ItemCount == 0 {
+				record.ItemCount = len(record.Items)
+			}
 			record.Items = nil
 		}
 		filtered = append(filtered, record)
+		if progress != nil {
+			progress.add(record)
+		}
+	}
+	if listObserverStopped(observer) {
+		return nil, ErrListCancelled
+	}
+	if progress != nil {
+		progress.flush()
 	}
 	sortRecords(filtered, options.SortKey, options.SortDirection)
 	start, legacyCursor, err := listStartIndex(filtered, options)
@@ -1728,6 +1924,72 @@ func ListRecords(records []Record, options ListOptions) (*Page, error) {
 	}, nil
 }
 
+// listObserverProgress batches matched records for a ListObserver and enforces
+// the caller's reporting bounds.
+type listObserverProgress struct {
+	observer  *ListObserver
+	batchSize int
+	pending   []Record
+	reported  int
+	quiet     bool
+}
+
+func newListObserverProgress(observer *ListObserver) *listObserverProgress {
+	if observer == nil || observer.Report == nil {
+		return nil
+	}
+	batchSize := observer.BatchSize
+	if batchSize <= 0 {
+		batchSize = DefaultListObserverBatchSize
+	}
+	return &listObserverProgress{observer: observer, batchSize: batchSize}
+}
+
+// listObserverStopped reports whether the observer abandoned the request.
+// Cancellation is independent of progress reporting, so an observer that only
+// watches for abandonment still stops the scan.
+func listObserverStopped(observer *ListObserver) bool {
+	return observer != nil && observer.Stopped != nil && observer.Stopped()
+}
+
+func (p *listObserverProgress) add(record Record) {
+	if p == nil || p.quiet {
+		return
+	}
+	if p.observer.MaxRows > 0 && p.reported+len(p.pending) >= p.observer.MaxRows {
+		p.quiet = true
+		p.pending = nil
+		return
+	}
+	p.pending = append(p.pending, record)
+	if len(p.pending) >= p.batchSize {
+		p.flush()
+	}
+}
+
+func (p *listObserverProgress) flush() {
+	if p == nil {
+		return
+	}
+	if p.quiet || len(p.pending) == 0 {
+		p.pending = nil
+		return
+	}
+	batch := p.pending
+	p.pending = nil
+	if max := p.observer.MaxRows; max > 0 && p.reported+len(batch) > max {
+		batch = batch[:max-p.reported]
+	}
+	if len(batch) == 0 {
+		p.quiet = true
+		return
+	}
+	p.reported += len(batch)
+	if !p.observer.Report(batch) {
+		p.quiet = true
+	}
+}
+
 func (s *Store) Fork(sourceID ThreadID, options ForkOptions) (*Record, error) {
 	s.mu.Lock()
 	source, err := s.readLocked(sourceID, true, true)
@@ -1749,10 +2011,20 @@ func (s *Store) Fork(sourceID ThreadID, options ForkOptions) (*Record, error) {
 
 func (s *Store) ForkRecord(source *Record, options ForkOptions) (*Record, error) {
 	s.mu.Lock()
-	prepared, err := s.PrepareFork(source, prepareForkParamsFromOptions(options))
-	if err != nil {
-		s.mu.Unlock()
-		return nil, err
+	var prepared *PreparedFork
+	var err error
+	if options.HistoryBaseSet && source != nil && strings.EqualFold(strings.TrimSpace(source.Metadata.HistoryMode), "paginated") {
+		// Rust prepares the physical history boundary in the thread-history
+		// store before it creates a reference-backed child. The source record is
+		// metadata-only on that path; inherited items must not be materialized a
+		// second time in the JSON store.
+		prepared = &PreparedFork{SourceID: source.ID, HistoryBase: cloneHistoryPosition(options.HistoryBase)}
+	} else {
+		prepared, err = s.PrepareFork(source, prepareForkParamsFromOptions(options))
+		if err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
 	}
 	prepared.WithSourceReservation(heldForkSourceReservation{})
 	record, err := s.finalizePreparedForkLocked(source, prepared, options)
@@ -1838,6 +2110,12 @@ func (s *Store) finalizePreparedForkLocked(source *Record, prepared *PreparedFor
 		title = source.Title
 	}
 	sessionID := options.SessionID
+	// Rust #62314: a prepared fork that references the source's stored history
+	// keeps the root session id, so ancestor context is attributed to the root
+	// review; a fork that copies its inherited items starts its own session.
+	if sessionID == "" && prepared.HistoryBase != nil && !prepared.CopiedHistory {
+		sessionID = strings.TrimSpace(source.SessionID)
+	}
 	if sessionID == "" {
 		sessionID = string(newID)
 	}
@@ -1845,6 +2123,9 @@ func (s *Store) finalizePreparedForkLocked(source *Record, prepared *PreparedFor
 	metadata.RolloutTurns = cloneTurnSnapshots(prepared.RolloutTurns)
 	if prepared.HistoryBase != nil {
 		metadata.Extra["history_base"] = historyPositionMetadata(prepared.HistoryBase)
+	}
+	if lastInheritedTurnID := strings.TrimSpace(prepared.LastInheritedTurnID); lastInheritedTurnID != "" {
+		metadata.Extra["last_inherited_turn_id"] = lastInheritedTurnID
 	}
 	record := &Record{
 		ID:             newID,
@@ -1944,8 +2225,14 @@ func (s *Store) PrepareFork(source *Record, params PrepareForkParams) (*Prepared
 	if len(snapshots) == 0 {
 		snapshots = syntheticForkTurnSnapshots(items, lastTurnID != "")
 	}
+	// Rust #64704: a fork closes the turn that never finished, so the child sees
+	// it as interrupted instead of inheriting a running turn.
+	closeUnfinishedForkTurn(snapshots)
+	paginated := strings.EqualFold(strings.TrimSpace(source.Metadata.HistoryMode), "paginated")
 	var historyBase *HistoryPosition
-	if strings.EqualFold(strings.TrimSpace(source.Metadata.HistoryMode), "paginated") {
+	// Rust ForkPersistence::Copied/CopiedDeferred persists the inherited items
+	// as the child's own records, so no history_base reference is recorded.
+	if paginated && !params.CopyHistory {
 		historyBase = &HistoryPosition{
 			ThreadID: source.ID,
 			ItemEnd:  len(items),
@@ -1953,11 +2240,24 @@ func (s *Store) PrepareFork(source *Record, params PrepareForkParams) (*Prepared
 		}
 	}
 	return &PreparedFork{
-		SourceID:     source.ID,
-		HistoryBase:  historyBase,
-		Items:        items,
-		RolloutTurns: snapshots,
+		SourceID:            source.ID,
+		HistoryBase:         historyBase,
+		LastInheritedTurnID: lastTurnSnapshotID(snapshots),
+		Items:               items,
+		RolloutTurns:        snapshots,
+		CopiedHistory:       params.CopyHistory && paginated,
 	}, nil
+}
+
+// lastTurnSnapshotID reports the last persisted turn in a prepared prefix, the
+// boundary Rust forwards from PreparedFork to CreateThreadParams (#65111).
+func lastTurnSnapshotID(snapshots []TurnSnapshot) string {
+	for index := len(snapshots) - 1; index >= 0; index-- {
+		if id := strings.TrimSpace(snapshots[index].ID); id != "" {
+			return id
+		}
+	}
+	return ""
 }
 
 func prepareForkParamsFromOptions(options ForkOptions) PrepareForkParams {
@@ -1969,7 +2269,7 @@ func prepareForkParamsFromOptions(options ForkOptions) PrepareForkParams {
 	} else if beforeTurnID != "" {
 		boundary = ForkBoundary{Kind: ForkBoundaryBeforeTurn, TurnID: beforeTurnID}
 	}
-	return PrepareForkParams{Mode: options.Mode, LastN: options.LastN, Boundary: boundary}
+	return PrepareForkParams{Mode: options.Mode, LastN: options.LastN, Boundary: boundary, CopyHistory: options.CopyHistory}
 }
 
 func cloneTurnSnapshots(values []TurnSnapshot) []TurnSnapshot {
@@ -1983,7 +2283,7 @@ func cloneTurnSnapshots(values []TurnSnapshot) []TurnSnapshot {
 	return out
 }
 
-func (s *Store) loadAllLocked() ([]Record, error) {
+func (s *Store) loadAllLocked(includeHistory bool) ([]Record, error) {
 	entries, err := os.ReadDir(s.root)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -2001,8 +2301,17 @@ func (s *Store) loadAllLocked() ([]Record, error) {
 			return nil, err
 		}
 		var record Record
-		if err := json.Unmarshal(data, &record); err != nil {
-			return nil, fmt.Errorf("%s: %w", entry.Name(), err)
+		if includeHistory {
+			if err := json.Unmarshal(data, &record); err != nil {
+				return nil, fmt.Errorf("%s: %w", entry.Name(), err)
+			}
+		} else {
+			var summary recordSummary
+			if err := json.Unmarshal(data, &summary); err != nil {
+				return nil, fmt.Errorf("%s: %w", entry.Name(), err)
+			}
+			record = summary.Record
+			record.ItemCount = int(summary.Items)
 		}
 		if record.ID == "" {
 			record.ID = ThreadID(strings.TrimSuffix(entry.Name(), ".json"))
@@ -2014,6 +2323,88 @@ func (s *Store) loadAllLocked() ([]Record, error) {
 		records = append(records, record)
 	}
 	return records, nil
+}
+
+// recordSummary decodes the discovery fields of a persisted thread record while
+// counting — but not materializing — its items. Listing paths only need the
+// metadata, and replaying items for every stored thread is what made the resume
+// picker read hundreds of megabytes.
+type recordSummary struct {
+	Record
+	Items itemCounter `json:"items,omitempty"`
+}
+
+// itemCounter counts a JSON array's top-level elements without allocating the
+// element payloads.
+type itemCounter int
+
+func (c *itemCounter) UnmarshalJSON(data []byte) error {
+	*c = itemCounter(countJSONArrayElements(data))
+	return nil
+}
+
+func countJSONArrayElements(data []byte) int {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) < 2 || trimmed[0] != '[' {
+		return 0
+	}
+	count := 0
+	depth := 0
+	inString := false
+	escaped := false
+	// The slot right after '[' starts an element.
+	expectValue := true
+	for i := 1; i < len(trimmed); i++ {
+		ch := trimmed[i]
+		if inString {
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inString = false
+			}
+			continue
+		}
+		if isJSONSpace(ch) {
+			continue
+		}
+		if depth > 0 {
+			switch ch {
+			case '"':
+				inString = true
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
+			continue
+		}
+		switch ch {
+		case ']':
+			return count
+		case ',':
+			expectValue = true
+		case '"':
+			inString = true
+			count++
+			expectValue = false
+		case '{', '[':
+			depth++
+			count++
+			expectValue = false
+		default:
+			if expectValue {
+				count++
+				expectValue = false
+			}
+		}
+	}
+	return count
+}
+
+func isJSONSpace(ch byte) bool {
+	return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'
 }
 
 func writeStoreFileAtomically(path string, data []byte) error {
@@ -2046,7 +2437,10 @@ func writeStoreFileAtomically(path string, data []byte) error {
 	return os.Rename(temporaryPath, path)
 }
 
-func matchesListOptions(record *Record, options *ListOptions, all []Record) bool {
+func matchesListOptions(record *Record, options *ListOptions, all []Record, cwdMatcher utils.PathMatcher) bool {
+	if options.IncludedThreadIDs != nil && !containsThreadID(*options.IncludedThreadIDs, record.ID) {
+		return false
+	}
 	if record.Archived != options.Archived {
 		return false
 	}
@@ -2080,7 +2474,7 @@ func matchesListOptions(record *Record, options *ListOptions, all []Record) bool
 		// on the scan path, so an explicitly empty cwd array matches nothing.
 		return false
 	}
-	if len(options.CWDs) > 0 && !recordMatchesCWDs(record.Metadata.CWD, options.CWDs) {
+	if cwdMatcher.Len() > 0 && !cwdMatcher.Matches(record.Metadata.CWD) {
 		return false
 	}
 	if len(options.Sources) > 0 && !recordMatchesAllowedSources(record.Metadata.Source, options.Sources) {
@@ -2105,39 +2499,6 @@ func matchesListOptions(record *Record, options *ListOptions, all []Record) bool
 		return false
 	}
 	return true
-}
-
-func recordMatchesCWDs(cwd string, filters []string) bool {
-	if len(filters) == 0 {
-		return true
-	}
-	for _, filter := range filters {
-		if normalizedCWDEqual(cwd, filter) {
-			return true
-		}
-	}
-	return false
-}
-
-func normalizedCWDEqual(left string, right string) bool {
-	left = normalizedCWD(left)
-	right = normalizedCWD(right)
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(left, right)
-	}
-	return left == right
-}
-
-func normalizedCWD(value string) string {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return ""
-	}
-	value = filepath.Clean(value)
-	if absolute, err := filepath.Abs(value); err == nil {
-		value = absolute
-	}
-	return filepath.Clean(value)
 }
 
 func recordMatchesAllowedSources(source string, allowed []string) bool {
@@ -2852,6 +3213,7 @@ func cloneTurnAttribution(attribution *TurnAttribution) *TurnAttribution {
 		return nil
 	}
 	clone := *attribution
+	clone.ClientTurnID = cloneStringPointer(attribution.ClientTurnID)
 	clone.TurnTrigger = cloneStringPointer(attribution.TurnTrigger)
 	clone.ParentTurnID = cloneStringPointer(attribution.ParentTurnID)
 	clone.InitiatingAgentPath = cloneStringPointer(attribution.InitiatingAgentPath)
@@ -2921,6 +3283,22 @@ func forkTurnSnapshots(snapshots []TurnSnapshot, items []Item) []TurnSnapshot {
 	return out
 }
 
+// closeUnfinishedForkTurn marks the fork's newest turn interrupted when the
+// source left it running, dropping the completion timing no terminal event
+// produced (Rust #64704 `UnfinishedTurn::close`).
+func closeUnfinishedForkTurn(snapshots []TurnSnapshot) {
+	if len(snapshots) == 0 {
+		return
+	}
+	newest := &snapshots[len(snapshots)-1]
+	switch strings.ToLower(strings.TrimSpace(newest.Status)) {
+	case "in_progress", "inprogress":
+		newest.Status = "interrupted"
+		newest.CompletedAt = nil
+		newest.DurationMS = nil
+	}
+}
+
 func syntheticForkTurnSnapshots(items []Item, terminalPrefix bool) []TurnSnapshot {
 	if len(items) == 0 {
 		return nil
@@ -2954,6 +3332,7 @@ func cloneTurnSnapshot(snapshot TurnSnapshot) TurnSnapshot {
 		ID:           snapshot.ID,
 		Status:       snapshot.Status,
 		RootTurnID:   snapshot.RootTurnID,
+		ClientTurnID: snapshot.ClientTurnID,
 		StartedAt:    cloneInt64Ptr(snapshot.StartedAt),
 		CompletedAt:  cloneInt64Ptr(snapshot.CompletedAt),
 		DurationMS:   cloneInt64Ptr(snapshot.DurationMS),

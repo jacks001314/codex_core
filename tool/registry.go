@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"codex_core/jsonschema"
 	"codex_core/sandbox"
 	"codex_core/utils"
 )
@@ -94,12 +95,30 @@ type Spec struct {
 	InputSchema map[string]any `json:"inputSchema,omitempty"`
 	// InputSchemaMaxBytes is the internal Code Mode type-rendering budget for
 	// this tool (Rust #47936). Zero uses the registry default.
-	InputSchemaMaxBytes int            `json:"-"`
-	OutputSchema        map[string]any `json:"outputSchema,omitempty"`
+	InputSchemaMaxBytes int `json:"-"`
+	// InputSchemaInferredTypes lists the JSON pointers whose `type` the schema
+	// policy inferred for Responses compatibility (Rust #65597). A composed
+	// Code Mode signature omits them.
+	InputSchemaInferredTypes []string `json:"-"`
+	// CodeModeSignature is the TypeScript signature a structured ALL_TOOLS
+	// entry exposes separately from the description (Rust #64939). Empty leaves
+	// the entry at the legacy `{ name, description }` shape.
+	CodeModeSignature string `json:"-"`
+	// CodeModeSchemaComposition renders this tool's Code Mode signature with
+	// Rust #65597's `code_mode_schema_composition` mode: anyOf/oneOf become
+	// unions, allOf intersections, and composition results intersect their
+	// sibling constraints. The registry default enables it for every tool.
+	CodeModeSchemaComposition bool           `json:"-"`
+	OutputSchema              map[string]any `json:"outputSchema,omitempty"`
 	// CodeModeOutputSchema declares a code-mode return type without changing
 	// the direct Responses API tool payload (Rust #57836 keeps the namespace
 	// function's output_schema out of serialization).
 	CodeModeOutputSchema map[string]any `json:"-"`
+	// CodeModeInputSchema declares Code Mode-specific parameter documentation
+	// without changing the direct Responses API tool payload. Rust builds a
+	// separate spec per `ShellToolContext` (#67010); the two schemas differ only
+	// in the `max_output_tokens` budget description today.
+	CodeModeInputSchema  map[string]any `json:"-"`
 	Freeform             *FreeformSpec  `json:"freeform,omitempty"`
 	Search               *SearchInfo    `json:"search,omitempty"`
 	Exposure             Exposure       `json:"exposure,omitempty"`
@@ -114,6 +133,16 @@ type Spec struct {
 	// ThirdParty marks MCP/app and client-supplied dynamic tools. Built-ins stay
 	// false even when a third-party tool attempts to use the same name.
 	ThirdParty bool `json:"-"`
+}
+
+// CodeModeInput returns the parameter schema Code Mode exposes for this tool:
+// the Code Mode-specific variant when one is declared, otherwise the direct
+// schema.
+func (s Spec) CodeModeInput() map[string]any {
+	if len(s.CodeModeInputSchema) != 0 {
+		return s.CodeModeInputSchema
+	}
+	return s.InputSchema
 }
 
 type FreeformSpec struct {
@@ -155,9 +184,14 @@ type Invocation struct {
 	// for tools whose registry policy requires native review (Rust #58040). It
 	// is Guardian evidence only: it is never logged or serialized.
 	NativeCall json.RawMessage
-	StartedAt  time.Time
-	Context    map[string]any
-	Cancel     context.CancelCauseFunc
+	// HookRewroteInput reports that a PreToolUse hook changed this call's
+	// payload (Rust StepContext::hook_rewrote_input, #64810). The call keeps its
+	// id, so any risk score for that id describes the original action and the
+	// review must be synchronous.
+	HookRewroteInput bool
+	StartedAt        time.Time
+	Context          map[string]any
+	Cancel           context.CancelCauseFunc
 	// Truncation is the effective model's output-truncation policy for this
 	// call (Rust `ToolCall::truncation_policy`). It bounds a direct call's
 	// response-content budget through ResponseByteBudget; Code Mode calls
@@ -168,6 +202,10 @@ type Invocation struct {
 	// hooks report the step's model and permission mode rather than the turn's
 	// initial ones. It is set per invocation and never serialized.
 	StepAttribution *StepAttribution
+	// NativeRealtimeOrigin is the input origin frozen by the sampling step that
+	// issued this call (Rust #65370 `StepContext::native_realtime_origin`). It is
+	// in-memory only and never serialized; the zero value is ambiguous.
+	NativeRealtimeOrigin NativeRealtimeOrigin `json:"-"`
 }
 
 // StepAttribution is the captured execution metadata of one sampling step.
@@ -185,6 +223,10 @@ const (
 	CodeModeCellIDContextKey       = "code_mode_cell_id"
 	CodeModeOutputCallIDContextKey = "code_mode_output_call_id"
 	CodeModeEnabledToolsContextKey = "code_mode_enabled_tools"
+	// CodeModeToolPreloadsContextKey carries the host's trusted tool helpers
+	// ([]CodeModeToolPreload) into a cell so the executor can install the ones
+	// whose binding the cell exposes (Rust #62430).
+	CodeModeToolPreloadsContextKey = "code_mode_tool_preloads"
 	// OriginItemIDContextKey carries the Responses item that requested this call
 	// (Rust `ToolInvocation::originating_call`'s item id, #40866). MCP requests
 	// report it as `_meta.itemId`; a nested Code Mode call inherits its cell's
@@ -210,10 +252,23 @@ func (i *Invocation) DecodeArguments(target any) error {
 	return json.Unmarshal([]byte(i.Payload.Arguments), target)
 }
 
+// ResultBodySource is the host-side view of a completed MCP result used to
+// project an optional connector result body. Content blocks stay JSON-shaped so
+// the projection can validate each block before replaying it.
+type ResultBodySource struct {
+	Content           []any
+	StructuredContent any
+	IsError           bool
+}
+
 type Output struct {
-	CallID      string         `json:"callId"`
-	ToolName    ToolName       `json:"toolName"`
-	Success     bool           `json:"success"`
+	CallID   string   `json:"callId"`
+	ToolName ToolName `json:"toolName"`
+	Success  bool     `json:"success"`
+	// Aborted marks a handler that finished because its turn was cancelled
+	// (Rust AbortedToolOutput). The dispatcher reports the call as aborted, and
+	// Code Mode surfaces the abort instead of a successful write.
+	Aborted     bool           `json:"-"`
 	Body        string         `json:"body,omitempty"`
 	Data        map[string]any `json:"data,omitempty"`
 	Error       string         `json:"error,omitempty"`
@@ -237,12 +292,28 @@ type Output struct {
 	// destination-filtered `_meta` on its own, and harness metadata is stripped
 	// per destination (#44336).
 	ToolResultMetadata any `json:"-"`
+	// ResultBodySource is the server's own MCP result for a call that may supply
+	// a connector result body to the session (Rust `CallToolResult` passed to
+	// `capture_mcp_result`, #62392). The turn projects and bounds it before
+	// retaining anything, and the raw result never reaches the model or logs.
+	ResultBodySource *ResultBodySource `json:"-"`
 	// ContainsExternalContext mirrors Rust's
 	// `ToolOutput::contains_external_context`: the output carries context the
 	// model did not author, so a host that disables memories on external
 	// context must mark the thread's memory mode polluted. It is never
 	// serialized.
 	ContainsExternalContext bool `json:"-"`
+	// OutputBudgetApplied reports that the complete model-visible result was
+	// already limited by its producer, mirroring Rust
+	// `ToolOutput::output_budget_applied`. MCP and Code Mode set it so a
+	// storage-error placeholder can stay within the result the model would
+	// otherwise have received. It is never serialized.
+	OutputBudgetApplied bool `json:"-"`
+	// CodeModeResultFormat is how Code Mode renders this result when a nested
+	// call returns it (Rust `ToolOutput::code_mode_result`'s
+	// `CodeModeToolResult`). It stays off the wire: the value keeps every field,
+	// and only the printed JSON changes.
+	CodeModeResultFormat CodeModeToolResultFormat `json:"-"`
 }
 
 type Executor interface {
@@ -287,6 +358,17 @@ type RequestErrorCoder interface {
 	RequestErrorCode() string
 }
 
+// RPCErrorCodeTelemetryTag carries the numeric JSON-RPC error code of a failed
+// MCP request (Rust #62833 `rpc.jsonrpc.error_code`). Only the number is kept;
+// the server's message and data stay model-facing output and never reach spans.
+const RPCErrorCodeTelemetryTag = "rpc_error_code"
+
+// RPCErrorCoder lets an executor error expose its JSON-RPC error code without
+// flattening the structured error into a string.
+type RPCErrorCoder interface {
+	RPCErrorCode() (int64, bool)
+}
+
 // ModelVisibleError marks a readiness failure that belongs in the tool result
 // the model sees rather than in a turn-level failure (Rust's
 // FunctionCallError::RespondToModel). Cancellation and infrastructure errors
@@ -329,6 +411,13 @@ type Registry struct {
 	nativeReview               map[string]bool
 	order                      []string
 	defaultInputSchemaMaxBytes int
+	// defaultCodeModeSchemaComposition is Rust #65597's rendering mode for tools
+	// registered without their own setting.
+	defaultCodeModeSchemaComposition bool
+	// functionsNamespaceFunctionPrefixes holds the trimmed catalog guidance
+	// for plain functions. Tools registered after preparation, including the
+	// Code Mode exec/wait wrappers, receive the same prefix (Rust #62534).
+	functionsNamespaceFunctionPrefixes map[string]string
 }
 
 // DefaultCodeModeInputSchemaMaxBytes is Rust's
@@ -354,6 +443,17 @@ func (r *Registry) SetDefaultInputSchemaMaxBytes(maxBytes int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.defaultInputSchemaMaxBytes = maxBytes
+}
+
+// SetDefaultCodeModeSchemaComposition selects the composed JSON Schema
+// rendering mode for every tool registered afterwards (Rust #65597).
+func (r *Registry) SetDefaultCodeModeSchemaComposition(enabled bool) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.defaultCodeModeSchemaComposition = enabled
 }
 
 // EnforceStrictThirdPartyTools keeps every eligible third-party tool deferred
@@ -425,10 +525,10 @@ func (r *Registry) SetCodeModeMessages(messages *CodeModeToolMessages) {
 	}
 	r.mu.Lock()
 	if executor != nil && execSpec.Name.Key() != "" {
-		r.specs[execSpec.Name.Key()] = execSpec
+		r.specs[execSpec.Name.Key()] = r.applyWrapperFunctionDescriptionPrefixLocked(execSpec)
 	}
 	if waitExecutor != nil && waitSpec.Name.Key() != "" {
-		r.specs[waitSpec.Name.Key()] = waitSpec
+		r.specs[waitSpec.Name.Key()] = r.applyWrapperFunctionDescriptionPrefixLocked(waitSpec)
 	}
 	r.mu.Unlock()
 }
@@ -480,6 +580,22 @@ func allowedToolName(allowed map[string]struct{}, name ToolName) bool {
 }
 
 func (r *Registry) register(executor Executor, skipDuplicate bool, prepend bool) (bool, error) {
+	return r.registerWithExposure(executor, skipDuplicate, prepend, "")
+}
+
+// RegisterWithExposure registers a handler whose exposure the host overrides for
+// this registry, mirroring Rust's `ToolRegistry::add_with_exposure` (#66580). A
+// deferred tool stays callable from Code Mode and discoverable through
+// `ALL_TOOLS`, but is not part of the model's initial tool list.
+func (r *Registry) RegisterWithExposure(executor Executor, exposure Exposure) error {
+	if exposure == "" {
+		return r.Register(executor)
+	}
+	_, err := r.registerWithExposure(executor, false, false, exposure)
+	return err
+}
+
+func (r *Registry) registerWithExposure(executor Executor, skipDuplicate bool, prepend bool, exposure Exposure) (bool, error) {
 	if executor == nil {
 		return false, fmt.Errorf("%w: executor is nil", ErrToolInvalidCall)
 	}
@@ -488,11 +604,18 @@ func (r *Registry) register(executor Executor, skipDuplicate bool, prepend bool)
 	if key == "" {
 		return false, fmt.Errorf("%w: name is required", ErrToolInvalidCall)
 	}
+	if exposure != "" {
+		spec.Exposure = exposure
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if spec.InputSchemaMaxBytes < r.defaultInputSchemaMaxBytes {
 		spec.InputSchemaMaxBytes = r.defaultInputSchemaMaxBytes
 	}
+	if r.defaultCodeModeSchemaComposition {
+		spec.CodeModeSchemaComposition = true
+	}
+	spec = r.applyWrapperFunctionDescriptionPrefixLocked(spec)
 	if _, exists := r.executors[key]; exists {
 		if skipDuplicate {
 			return false, nil
@@ -614,6 +737,33 @@ func liveDescriptionSpec(executor Executor, spec Spec) Spec {
 
 // NativeReviewRequired reports the native-review policy captured for the
 // registered tool (Rust #58040 RegisteredTool::native_review).
+// EncryptedInputSchemaProvider is implemented by executors whose declaration can
+// ask Responses to encrypt tool arguments (MCP tools). Rust #66308 retains the
+// native call for those, because only the call carries the plaintext arguments
+// the reviewer needs.
+type EncryptedInputSchemaProvider interface {
+	EncryptedInputSchema() (map[string]any, bool)
+}
+
+// EncryptedMCPArguments mirrors the encryption clause of Rust's
+// retain_native_call for the dispatch of one function call.
+func (r *Registry) EncryptedMCPArguments(name ToolName) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	executor, ok := r.executors[name.Key()]
+	r.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	provider, ok := executor.(EncryptedInputSchemaProvider)
+	if !ok {
+		return false
+	}
+	schema, ok := provider.EncryptedInputSchema()
+	return ok && jsonschema.HasEncryptedArguments(schema)
+}
 func (r *Registry) NativeReviewRequired(name ToolName) bool {
 	if r == nil {
 		return false
@@ -664,6 +814,9 @@ func (r *Registry) ReplaceSpec(spec Spec) bool {
 	}
 	if spec.InputSchemaMaxBytes < r.defaultInputSchemaMaxBytes {
 		spec.InputSchemaMaxBytes = r.defaultInputSchemaMaxBytes
+	}
+	if r.defaultCodeModeSchemaComposition {
+		spec.CodeModeSchemaComposition = true
 	}
 	r.specs[key] = spec
 	return true
@@ -731,39 +884,107 @@ func (r *Registry) MCPServerNamespaces() map[string][]string {
 	return out
 }
 
-// ApplyFunctionsNamespaceFunctionDescriptionPrefixes prepends model-owned
-// guidance to available default-namespace tools. Values are trimmed; empty
-// values and unavailable names add nothing. The combined prefix text for
-// reachable tools, including two-byte separators, is capped at 256 UTF-8 bytes
-// (Rust #51930).
-func (r *Registry) ApplyFunctionsNamespaceFunctionDescriptionPrefixes(prefixes map[string]string) error {
-	if r == nil || len(prefixes) == 0 {
-		return nil
+// ApplyFunctionsNamespaceFunctionDescriptionPrefixes prepares model-owned
+// guidance for registered default-namespace functions. Values are trimmed;
+// empty values and unavailable names add nothing. The catalog's four prefix
+// tables share one UTF-8 byte budget that is validated before tool availability
+// is resolved (Rust #62534), so this method does not apply a separate limit.
+func (r *Registry) ApplyFunctionsNamespaceFunctionDescriptionPrefixes(prefixes map[string]string) {
+	if r == nil {
+		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	remaining := 256
+	normalized := map[string]string{}
+	if len(prefixes) > 0 {
+		for _, key := range r.order {
+			spec := r.specs[key]
+			if spec.Exposure == ExposureHidden || strings.TrimSpace(spec.Name.Namespace) != "" {
+				continue
+			}
+			if _, exists := normalized[spec.Name.Name]; exists {
+				continue
+			}
+			prefix, ok := prefixes[spec.Name.Name]
+			if !ok {
+				continue
+			}
+			if prefix = strings.TrimSpace(prefix); prefix != "" {
+				normalized[spec.Name.Name] = prefix
+			}
+		}
+		// The planner adds these wrappers after preparing registered tools.
+		for _, name := range []string{CodeModeExecToolName, CodeModeWaitToolName} {
+			if _, exists := normalized[name]; exists {
+				continue
+			}
+			if prefix, ok := prefixes[name]; ok {
+				if prefix = strings.TrimSpace(prefix); prefix != "" {
+					normalized[name] = prefix
+				}
+			}
+		}
+	}
+	r.functionsNamespaceFunctionPrefixes = normalized
 	for _, key := range r.order {
 		spec := r.specs[key]
-		if strings.TrimSpace(spec.Name.Namespace) != "" {
+		if spec.Exposure == ExposureHidden {
 			continue
 		}
-		prefix, ok := prefixes[spec.Name.Name]
-		if !ok {
-			continue
-		}
-		prefix = strings.TrimSpace(prefix)
-		if prefix == "" {
-			continue
-		}
-		if len(prefix)+2 > remaining {
-			return errors.New("available functions' description prefixes exceed the 256-byte combined limit")
-		}
-		remaining -= len(prefix) + 2
-		spec.Description = prependToolDescriptionPrefix(prefix, spec.Description)
-		r.specs[key] = spec
+		r.specs[key] = r.applyFunctionDescriptionPrefixLocked(spec)
 	}
-	return nil
+}
+
+// applyFunctionDescriptionPrefixLocked prepares a tool specification with the
+// functions-namespace guidance already configured on the registry. The caller
+// must hold r.mu or have exclusive access.
+func (r *Registry) applyFunctionDescriptionPrefixLocked(spec Spec) Spec {
+	if r == nil || len(r.functionsNamespaceFunctionPrefixes) == 0 || strings.TrimSpace(spec.Name.Namespace) != "" {
+		return spec
+	}
+	prefix, ok := r.functionsNamespaceFunctionPrefixes[strings.TrimSpace(spec.Name.Name)]
+	if !ok || prefix == "" {
+		return spec
+	}
+	spec.Description = prependToolDescriptionPrefix(prefix, spec.Description)
+	return spec
+}
+
+// applyWrapperFunctionDescriptionPrefixLocked prepares a Code Mode exec/wait
+// wrapper registered after the planner collected the other plain functions.
+// Other late registrations never received a configured prefix in Rust.
+func (r *Registry) applyWrapperFunctionDescriptionPrefixLocked(spec Spec) Spec {
+	name := strings.TrimSpace(spec.Name.Name)
+	if name != CodeModeExecToolName && name != CodeModeWaitToolName {
+		return spec
+	}
+	return r.applyFunctionDescriptionPrefixLocked(spec)
+}
+
+// BuiltinToolNamespaces reports the rendered namespaces that contain a
+// registered built-in tool. Built-in namespace guidance applies to these
+// headers, including headers shared with client tools (Rust #62534).
+func (r *Registry) BuiltinToolNamespaces() []string {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	seen := map[string]struct{}{}
+	out := make([]string, 0)
+	for _, key := range r.order {
+		spec := r.specs[key]
+		if spec.ThirdParty {
+			continue
+		}
+		namespace := renderedToolNamespace(spec.Name)
+		if _, exists := seen[namespace]; exists {
+			continue
+		}
+		seen[namespace] = struct{}{}
+		out = append(out, namespace)
+	}
+	return out
 }
 
 func prependToolDescriptionPrefix(prefix string, description string) string {
@@ -954,6 +1175,11 @@ func (r *Router) registryHasBaseName(name string) bool {
 func (r *Router) registryExposesChildManagementTools() bool {
 	v1 := []string{"spawn_agent", "send_input", "wait_agent"}
 	v2 := []string{"spawn_agent", "send_message", "followup_task", "wait_agent"}
+	// Rust #65061: a V3 tree replaces both `send_input`/`followup_task` and
+	// `interrupt_agent`, so its child-management set is stop_agent plus the
+	// listing tool. Rust #65076 keeps send_message in that set because V3
+	// workers report results through it, even with direct messages disabled.
+	v3 := []string{"send_message", "stop_agent", "list_agents"}
 	hasAll := func(names []string) bool {
 		for _, name := range names {
 			if !r.registryHasBaseName(name) {
@@ -962,7 +1188,7 @@ func (r *Router) registryExposesChildManagementTools() bool {
 		}
 		return true
 	}
-	return hasAll(v1) || hasAll(v2)
+	return hasAll(v1) || hasAll(v2) || hasAll(v3)
 }
 
 func cloneCodeModeToolNames(values map[string]CodeModeToolNameMetadata) map[string]CodeModeToolNameMetadata {
@@ -1062,14 +1288,6 @@ func (r *Router) TelemetryTags(invocation *Invocation) map[string]string {
 	return out
 }
 
-func (r *Router) DeclaresOutputSchema(name ToolName) bool {
-	if r == nil || r.registry == nil {
-		return false
-	}
-	spec, ok := r.registry.Spec(name)
-	return ok && spec.OutputSchema != nil
-}
-
 // MCPConnectorInfoProvider reports the connector an MCP tool call targets
 // (Rust's approval metadata connector id/name, which mcp_tool_call.rs records on
 // the call's span and in its metric tags).
@@ -1135,6 +1353,30 @@ func (r *Router) CodeModeToolSpecs() []Spec {
 	return provider.CodeModeToolSpecs()
 }
 
+// SetCodeModeToolCatalogFormat selects the ALL_TOOLS entry shape on the
+// registered Code Mode exec executor, rendering structured signatures with the
+// caller's renderer (Rust #64939).
+func (r *Registry) SetCodeModeToolCatalogFormat(format CodeModeToolCatalogFormat, render func(Spec) string, augment func(Spec) string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	execName := PlainName(CodeModeExecToolName)
+	executor := r.executors[execName.Key()]
+	r.mu.Unlock()
+	if setter, ok := executor.(interface {
+		SetCodeModeToolCatalogFormat(CodeModeToolCatalogFormat)
+	}); ok {
+		setter.SetCodeModeToolCatalogFormat(format)
+	}
+	if setter, ok := executor.(interface{ SetCodeModeSignatureRenderer(func(Spec) string) }); ok {
+		setter.SetCodeModeSignatureRenderer(render)
+	}
+	if setter, ok := executor.(interface{ SetCodeModeDescriptionAugmenter(func(Spec) string) }); ok {
+		setter.SetCodeModeDescriptionAugmenter(augment)
+	}
+}
+
 // SetCodeModeMessages updates the active model's Code Mode catalog overrides
 // on the registered exec/wait executors (Rust #47118 mid-turn model changes).
 func (r *Router) SetCodeModeMessages(messages *CodeModeToolMessages) {
@@ -1142,6 +1384,15 @@ func (r *Router) SetCodeModeMessages(messages *CodeModeToolMessages) {
 		return
 	}
 	r.registry.SetCodeModeMessages(messages)
+}
+
+// SetCodeModeToolCatalogFormat refreshes the ALL_TOOLS entry shape after a
+// mid-turn model change selects a different catalog format (Rust #64939/#65564).
+func (r *Router) SetCodeModeToolCatalogFormat(format CodeModeToolCatalogFormat, render func(Spec) string, augment func(Spec) string) {
+	if r == nil || r.registry == nil {
+		return
+	}
+	r.registry.SetCodeModeToolCatalogFormat(format, render, augment)
 }
 
 func (r *Router) CodeModeAvailability() error {
@@ -1200,7 +1451,8 @@ func (r *Router) BuildToolCall(item ResponseItem) (*Invocation, bool, error) {
 		source = "direct_plaintext_message"
 	}
 	invocation := &Invocation{CallID: item.CallID, ToolName: name, Payload: payload, Source: source, StartedAt: r.now().UTC()}
-	if item.Type == "function_call" && r != nil && r.registry != nil && r.registry.NativeReviewRequired(name) {
+	if item.Type == "function_call" && r != nil && r.registry != nil &&
+		(r.registry.NativeReviewRequired(name) || r.registry.EncryptedMCPArguments(name)) {
 		// Rust #58040 retains the original call for native-review tools so the
 		// evidence survives even when live history no longer holds it.
 		invocation.NativeCall = cloneResponseItemRaw(item.Raw)
@@ -1342,6 +1594,14 @@ func (r *Router) Dispatch(ctx context.Context, invocation *Invocation) (*Output,
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrToolNotFound, invocation.ToolName.Key())
 	}
+	output, err := r.dispatchResolved(ctx, executor, invocation)
+	ObserveSendFailure(ctx, executor, err)
+	return output, err
+}
+
+// dispatchResolved executes one already-resolved tool. Callers observe a
+// failed trusted send once for the whole attempt (Rust #65025).
+func (r *Router) dispatchResolved(ctx context.Context, executor Executor, invocation *Invocation) (*Output, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1365,7 +1625,7 @@ func (r *Router) Dispatch(ctx context.Context, invocation *Invocation) (*Output,
 	if output.CompletedAt.IsZero() {
 		output.CompletedAt = r.now().UTC()
 	}
-	if payload, ok := postToolUsePayload(executor, invocation, output); ok {
+	if payload, ok := postToolUsePayload(executor, invocation, output, HookRunnerFromContext(ctx)); ok {
 		captureDeliveredAssistantMessage(output, payload)
 	}
 	return output, nil

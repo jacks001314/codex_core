@@ -1,0 +1,161 @@
+{
+  "name": "soak",
+  "started_at": "2026-10-29T17:20:11.5979702+08:00",
+  "ended_at": "2026-10-29T17:20:23.0993806+08:00",
+  "env": {
+    "connections_active": "1",
+    "connections_closed": "855",
+    "connections_opened": "855",
+    "duration": "6s",
+    "fd_delta_series": "0:+0,0:+0,1:+0,2:+0,3:-2,4:+0,5:+0,8:+0",
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows",
+    "settle": "2s",
+    "turns": "5841",
+    "warmup": "1.5s"
+  },
+  "metrics": {
+    "soak.connections_active": 1,
+    "soak.connections_closed": 855,
+    "soak.connections_opened": 855,
+    "soak.goroutines_final": 6,
+    "soak.heap_peak_bytes": 17622000,
+    "soak.open_fds_delta": 0,
+    "soak.open_fds_final": 231,
+    "soak.rss_peak_bytes": 49860608,
+    "soak.turns": 5841
+  },
+  "samples": [
+    {
+      "at": "2026-10-29T17:20:15.0986055+08:00",
+      "heap_alloc_bytes": 15383072,
+      "heap_inuse_bytes": 18726912,
+      "heap_sys_bytes": 27361280,
+      "heap_objects": 30789,
+      "goroutines": 6,
+      "rss_bytes": 49348608,
+      "rss_known": true,
+      "open_fds": 231,
+      "fds_known": true
+    },
+    {
+      "at": "2026-10-29T17:20:15.0986055+08:00",
+      "heap_alloc_bytes": 15385344,
+      "heap_inuse_bytes": 18726912,
+      "heap_sys_bytes": 27361280,
+      "heap_objects": 30816,
+      "goroutines": 8,
+      "rss_bytes": 49348608,
+      "rss_known": true,
+      "open_fds": 231,
+      "fds_known": true
+    },
+    {
+      "at": "2026-10-29T17:20:16.0990951+08:00",
+      "heap_alloc_bytes": 17622000,
+      "heap_inuse_bytes": 20725760,
+      "heap_sys_bytes": 27328512,
+      "heap_objects": 38415,
+      "goroutines": 8,
+      "rss_bytes": 49463296,
+      "rss_known": true,
+      "open_fds": 231,
+      "fds_known": true
+    },
+    {
+      "at": "2026-10-29T17:20:17.0994082+08:00",
+      "heap_alloc_bytes": 15068728,
+      "heap_inuse_bytes": 19562496,
+      "heap_sys_bytes": 27394048,
+      "heap_objects": 28552,
+      "goroutines": 8,
+      "rss_bytes": 49479680,
+      "rss_known": true,
+      "open_fds": 231,
+      "fds_known": true
+    },
+    {
+      "at": "2026-10-29T17:20:18.0988653+08:00",
+      "heap_alloc_bytes": 10324816,
+      "heap_inuse_bytes": 13680640,
+      "heap_sys_bytes": 27426816,
+      "heap_objects": 17075,
+      "goroutines": 5,
+      "rss_bytes": 49213440,
+      "rss_known": true,
+      "open_fds": 229,
+      "fds_known": true
+    },
+    {
+      "at": "2026-10-29T17:20:19.098928+08:00",
+      "heap_alloc_bytes": 11432960,
+      "heap_inuse_bytes": 15343616,
+      "heap_sys_bytes": 27066368,
+      "heap_objects": 19354,
+      "goroutines": 9,
+      "rss_bytes": 49582080,
+      "rss_known": true,
+      "open_fds": 231,
+      "fds_known": true
+    },
+    {
+      "at": "2026-10-29T17:20:20.0992145+08:00",
+      "heap_alloc_bytes": 13641656,
+      "heap_inuse_bytes": 17154048,
+      "heap_sys_bytes": 27033600,
+      "heap_objects": 25929,
+      "goroutines": 8,
+      "rss_bytes": 49844224,
+      "rss_known": true,
+      "open_fds": 231,
+      "fds_known": true
+    },
+    {
+      "at": "2026-10-29T17:20:23.0993806+08:00",
+      "heap_alloc_bytes": 13757008,
+      "heap_inuse_bytes": 17522688,
+      "heap_sys_bytes": 27099136,
+      "heap_objects": 26240,
+      "goroutines": 6,
+      "rss_bytes": 49860608,
+      "rss_known": true,
+      "open_fds": 231,
+      "fds_known": true
+    }
+  ],
+  "checks": [
+    {
+      "name": "soak.rss",
+      "passed": false,
+      "skipped": true,
+      "detail": "window shorter than 60s"
+    },
+    {
+      "name": "soak.goroutines",
+      "passed": true,
+      "detail": "+0 (budget +5)"
+    },
+    {
+      "name": "soak.open_fds",
+      "passed": true,
+      "detail": "steady +2 over 5s, total +0 (budget +5 steady)"
+    },
+    {
+      "name": "soak.turns",
+      "passed": true,
+      "detail": "turns=5841"
+    },
+    {
+      "name": "soak.conn_accounting",
+      "passed": true,
+      "detail": "before_active=1 opened=855 closed=855 after_active=1"
+    },
+    {
+      "name": "soak.connections_reclaimed",
+      "passed": true,
+      "detail": "retained=1 opened=855 closed=855 (budget 8)"
+    }
+  ],
+  "passed": true
+}

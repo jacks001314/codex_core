@@ -3,6 +3,7 @@ package model
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -32,7 +33,8 @@ import (
 	"codex_core/eventmap"
 	"codex_core/network"
 	"codex_core/protocol"
-	"codex_core/retainedctx"
+	"codex_core/runtimeauth"
+	"codex_core/utils"
 
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
@@ -316,6 +318,11 @@ type responsesWebsocketSession struct {
 	// the connection (Rust #55969).
 	messages   chan responsesWebsocketReadResult
 	readerDone chan struct{}
+	// handshakeModelsETag is the x-models-etag the handshake advertised. It is
+	// taken by the first generation on this connection, so a reused socket
+	// cannot replay an older catalog after response metadata advertised a newer
+	// one (Rust #63533). Warmup leaves it alone.
+	handshakeModelsETag string
 	// maxMessageBytes is the peer's advertised request size limit from the
 	// handshake (Rust #60841); zero means the server advertised none.
 	maxMessageBytes int
@@ -458,26 +465,36 @@ type responsesAgentRequest struct {
 	// Rust #49675: keep the routing fields first. encoding/json serializes
 	// struct fields in declaration order, and gateways may inspect a request
 	// body incrementally before buffering a potentially multi-megabyte input.
-	Model                string                       `json:"model"`
-	Stream               bool                         `json:"stream"`
-	ServiceTier          string                       `json:"service_tier,omitempty"`
-	Instructions         string                       `json:"instructions,omitempty"`
-	Input                []any                        `json:"input"`
-	Tools                []any                        `json:"tools,omitempty"`
-	ToolChoice           string                       `json:"tool_choice,omitempty"`
-	ParallelToolCalls    bool                         `json:"parallel_tool_calls"`
-	Reasoning            *responsesReasoning          `json:"reasoning,omitempty"`
-	Store                bool                         `json:"store"`
-	StreamOptions        *responsesStreamOptions      `json:"stream_options,omitempty"`
-	Include              []string                     `json:"include,omitempty"`
-	PromptCacheKey       string                       `json:"prompt_cache_key,omitempty"`
-	PromptCacheOptions   *responsesPromptCacheOptions `json:"prompt_cache_options,omitempty"`
-	Text                 *responsesTextParam          `json:"text,omitempty"`
-	ClientMetadata       map[string]string            `json:"client_metadata,omitempty"`
-	AccessPrograms       *AccessPrograms              `json:"access_programs,omitempty"`
-	UseResponsesLite     bool                         `json:"-"`
-	IncludeTimingMetrics bool                         `json:"-"`
-	BetaFeaturesHeader   string                       `json:"-"`
+	Model        string `json:"model"`
+	Stream       bool   `json:"stream"`
+	ServiceTier  string `json:"service_tier,omitempty"`
+	Instructions string `json:"instructions,omitempty"`
+	Input        []any  `json:"input"`
+	// Tools mirrors Rust's Option<ResponsesApiTools>: the Responses API always
+	// sends the field, so an empty allowlist serializes as `tools: []`.
+	Tools              *[]any                       `json:"tools,omitempty"`
+	ToolChoice         string                       `json:"tool_choice,omitempty"`
+	ParallelToolCalls  bool                         `json:"parallel_tool_calls"`
+	Reasoning          *responsesReasoning          `json:"reasoning,omitempty"`
+	Store              bool                         `json:"store"`
+	StreamOptions      *responsesStreamOptions      `json:"stream_options,omitempty"`
+	Include            []string                     `json:"include,omitempty"`
+	PromptCacheKey     string                       `json:"prompt_cache_key,omitempty"`
+	PromptCacheOptions *responsesPromptCacheOptions `json:"prompt_cache_options,omitempty"`
+	Text               *responsesTextParam          `json:"text,omitempty"`
+	ClientMetadata     map[string]string            `json:"client_metadata,omitempty"`
+	AccessPrograms     *AccessPrograms              `json:"access_programs,omitempty"`
+	// RequestCountry is omitted when the host did not supply one; an explicit
+	// unknown country serializes as null so the server cannot fall back to
+	// request provenance (Rust #61535).
+	RequestCountry       *protocol.RequestCountry `json:"request_country,omitempty"`
+	UseResponsesLite     bool                     `json:"-"`
+	IncludeTimingMetrics bool                     `json:"-"`
+	BetaFeaturesHeader   string                   `json:"-"`
+	// ToolResults carries the Apps result bodies selected for this request's
+	// physical input (Rust `options.tool_results`, #62392). The bodies are
+	// spliced into the encoded request and never serialized as a field.
+	ToolResults []ToolResultAttachment `json:"-"`
 }
 
 // responsesPromptCacheOptions mirrors Rust's PromptCacheOptions (#59480).
@@ -632,6 +649,9 @@ type responsesAgentAPIErrorBody struct {
 	Message string `json:"message"`
 	Type    string `json:"type,omitempty"`
 	Code    any    `json:"code,omitempty"`
+	// Subreason is the producer's structured diagnostic reason, recorded beside
+	// the error code (Rust #65356).
+	Subreason string `json:"subreason,omitempty"`
 	// LimitWindowMinutes is the server-selected window responsible for a usage
 	// limit. It stays untyped because Rust accepts any JSON value and keeps only
 	// unsigned integers that fit in u16 (Rust #48174).
@@ -657,6 +677,9 @@ type ResponsesAPIError struct {
 	AuthorizationErrorCode string
 	retryAfter             codexapi.RetryAfter
 	hasRetryAfter          bool
+	// Subreason is the producer-supplied diagnostic reason, when the response
+	// carried one (Rust CodexErr::subreason on UnexpectedStatus).
+	Subreason codexapi.CodexErrorSubreason `json:"-"`
 }
 
 // unexpectedResponseBodyMaxBytes is Rust's `UNEXPECTED_RESPONSE_BODY_MAX_BYTES`.
@@ -856,16 +879,10 @@ func (r *ResponsesAgentRunner) websocketSession(request *AgentRequest) *response
 		session = &responsesWebsocketSession{}
 		r.websocketSessions.sessions[key] = session
 	}
-	// Rust #60055: a runtime-authenticated request revalidates access on a fresh
-	// handshake, so a cached socket never carries it. connection_pool.rs opens a
-	// fresh connection whenever `runtime_id.is_some()`, and ConnectionLease::reuse
-	// keeps only non-runtime connections. Closing here keeps exactly one reuse
-	// point and leaves `connectionReused` false for every runtime request.
-	if r != nil && r.RuntimeAuthActive && session.conn != nil {
-		session.mu.Lock()
-		closeResponsesWebsocketSession(session, "runtime auth requires a fresh handshake")
-		session.mu.Unlock()
-	}
+	// Rust #63175 supersedes the runtime-fresh-handshake rule from #60055: a
+	// runtime-authenticated request reuses the pooled socket for as long as the
+	// resolved responses headers (and therefore the credentials below) stay the
+	// same, instead of paying a handshake and resending the full input per turn.
 	// Rust #60436: credentials can change while a request is prepared (an
 	// account switch or a refreshed managed token), so a socket opened with the
 	// previous owner must not send the next request. Comparing the handshake
@@ -1069,6 +1086,33 @@ func stopResponsesWebsocketReader(session *responsesWebsocketSession) {
 	session.messages = nil
 }
 
+// requestWithContextTrace fills an unset request trace from the caller's span
+// carrier, mirroring Rust codex-api's response_create_client_metadata reading
+// the current span (#62103). The caller's request is copied so a prewarm trace
+// never leaks into later turns.
+func requestWithContextTrace(ctx context.Context, request *AgentRequest) *AgentRequest {
+	if request == nil || request.Trace != nil {
+		return request
+	}
+	var trace *protocol.W3CTraceContext
+	if carrier := TelemetryTraceCarrierFromContext(ctx); carrier != nil {
+		if traceparent, tracestate, ok := carrier.TraceContext(); ok && strings.TrimSpace(traceparent) != "" {
+			trace = &protocol.W3CTraceContext{Traceparent: traceparent, Tracestate: tracestate}
+		}
+	}
+	if trace == nil {
+		if fromRequest, ok := protocol.TraceContextFromContext(ctx); ok && fromRequest != nil && strings.TrimSpace(fromRequest.Traceparent) != "" {
+			trace = fromRequest
+		}
+	}
+	if trace == nil {
+		return request
+	}
+	cloned := *request
+	cloned.Trace = trace
+	return &cloned
+}
+
 func (r *ResponsesAgentRunner) Prewarm(ctx context.Context, request *AgentRequest) (*AgentResponse, error) {
 	if r == nil || !r.SupportsWebsockets || r.websocketsDisabled() {
 		return nil, nil
@@ -1079,6 +1123,7 @@ func (r *ResponsesAgentRunner) Prewarm(ctx context.Context, request *AgentReques
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	request = requestWithContextTrace(ctx, request)
 	session := r.websocketSession(request)
 	session.mu.Lock()
 	defer session.mu.Unlock()
@@ -1147,7 +1192,10 @@ func (r *ResponsesAgentRunner) Prewarm(ctx context.Context, request *AgentReques
 		reauth := session.websocketReauth(r.AuthSnapshot)
 		// Rust #46506: a secure WebSocket handshake reuses the HTTP factory's
 		// ChatGPT cookie store, while an explicit Cookie header still wins.
-		headers := network.WebsocketHandshakeCookies(endpoint, httpRequest.Header)
+		headers := network.WebsocketHandshakeCookies(endpoint, httpRequest.Header).Clone()
+		// Rust #62103: the handshake carries the current span's W3C trace
+		// context, so prewarm traffic joins the trace that started it.
+		InjectTraceHeadersFromContext(ctx, headers)
 		var response *http.Response
 		conn, response, err = websocket.Dial(connectCtx, endpoint, &websocket.DialOptions{HTTPHeader: headers})
 		if response != nil {
@@ -1160,6 +1208,11 @@ func (r *ResponsesAgentRunner) Prewarm(ctx context.Context, request *AgentReques
 		r.recordWebsocketConnectRecord(ctx, request, apiRequest, httpRequest, response, err, time.Since(dialStartedAt), recoveryMode, recoveryPhase, reauth)
 		if err == nil {
 			session.markConnectedAuth(r.AuthSnapshot)
+			// Rust #63533: the warmup drains handshake events without refreshing
+			// the catalog, so the handshake ETag waits for the first generation.
+			if response != nil {
+				session.handshakeModelsETag = responseHeaderValue(response.Header, responsesModelsETagHeader)
+			}
 			break
 		}
 		if response != nil && response.StatusCode == http.StatusUpgradeRequired {
@@ -1224,8 +1277,8 @@ func (r *ResponsesAgentRunner) Prewarm(ctx context.Context, request *AgentReques
 	if clientMetadata := websocketClientMetadata(apiRequest.ClientMetadata, request.Trace); len(clientMetadata) > 0 {
 		payload["client_metadata"] = clientMetadata
 	}
-	if len(apiRequest.Tools) > 0 {
-		payload["tools"] = apiRequest.Tools
+	if apiRequest.Tools != nil {
+		payload["tools"] = *apiRequest.Tools
 	}
 	if apiRequest.Reasoning != nil {
 		payload["reasoning"] = apiRequest.Reasoning
@@ -1250,6 +1303,9 @@ func (r *ResponsesAgentRunner) Prewarm(ctx context.Context, request *AgentReques
 	}
 	if apiRequest.AccessPrograms != nil {
 		payload["access_programs"] = apiRequest.AccessPrograms
+	}
+	if apiRequest.RequestCountry != nil {
+		payload["request_country"] = apiRequest.RequestCountry
 	}
 	requestStartedAt := time.Now()
 	r.recordWebsocketContinuation("full", "prewarm", "warmup", false)
@@ -1306,13 +1362,21 @@ func (r *ResponsesAgentRunner) Prewarm(ctx context.Context, request *AgentReques
 	}
 }
 
-// prewarmInputMode labels a warmup by the input it prepares, mirroring Rust
-// #48812's PrewarmInput::Base / PrewarmInput::History.
+// prewarmInputMode labels a warmup by the input it prepares, mirroring Rust's
+// PrewarmInput::Base / History / Restoring (#48812, #61959).
 func prewarmInputMode(request *AgentRequest) string {
-	if request != nil && strings.EqualFold(strings.TrimSpace(request.PrewarmInputMode), "history") {
-		return "history"
+	if request == nil {
+		return "base"
 	}
-	return "base"
+	switch strings.ToLower(strings.TrimSpace(request.PrewarmInputMode)) {
+	case "history":
+		return "history"
+	case "restored_history":
+		// Rust #61959 labels the cold-resume image warmup `restored_history`.
+		return "restored_history"
+	default:
+		return "base"
+	}
 }
 
 // toolResultMetadataDestinationAllowed reports whether raw tool-result metadata
@@ -1332,6 +1396,106 @@ func toolResultMetadataDestinationAllowed(baseURL string) bool {
 		return true
 	}
 	return strings.HasSuffix(host, ".chatgpt.com") || strings.HasSuffix(host, ".chatgpt-staging.com")
+}
+
+// ConnectorResultGatewayURL is the first-party ChatGPT Codex endpoint that
+// accepts connector result bodies (Rust CHATGPT_CODEX_BASE_URL).
+const ConnectorResultGatewayURL = ChatGPTCodexBaseURL
+
+// connectorResultStagingGatewayURL is the staging twin of the Codex endpoint
+// that accepts connector result bodies (Rust is_local_connector_result_gateway).
+const connectorResultStagingGatewayURL = "https://chatgpt-staging.com/backend-api/codex"
+
+// isLocalConnectorResultGateway reports whether baseURL is the backend that
+// accepts connector result bodies for the session's own ChatGPT credential
+// (Rust is_local_connector_result_gateway, #62392).
+func isLocalConnectorResultGateway(baseURL string) bool {
+	trimmed := strings.TrimSuffix(strings.TrimSpace(baseURL), "/")
+	return trimmed == ConnectorResultGatewayURL || trimmed == connectorResultStagingGatewayURL
+}
+
+// isResultBodyProviderHeader reports the provider headers that do not change
+// which credential or account serves the request, so a result body may still
+// ride along (Rust ExecutedToolCalls::is_result_body_provider_header).
+func isResultBodyProviderHeader(name string) bool {
+	return strings.EqualFold(name, "version") || strings.EqualFold(name, "x-openai-originator")
+}
+
+// connectorResultDestinationAllowed reports whether this request may carry
+// connector result bodies: a first-party ChatGPT credential against the Codex
+// gateway, with no provider configuration that could redirect the request.
+// Rust sampling_result_owner (#62392) and #62421 require an empty provider query
+// parameter map because query parameters can retarget a request whose URL and
+// headers still satisfy the other checks.
+func (r *ResponsesAgentRunner) connectorResultDestinationAllowed() bool {
+	if r == nil || r.Provider == nil || !r.includeInternalMetadata() || !r.usesCodexBackend() {
+		return false
+	}
+	if r.AuthSnapshot == nil {
+		return false
+	}
+	switch r.AuthSnapshot.Mode() {
+	case "chatgpt", "chatgptAuthTokens":
+	default:
+		return false
+	}
+	if len(r.Provider.QueryParams) > 0 || !isLocalConnectorResultGateway(r.Provider.BaseURL) {
+		return false
+	}
+	// ProviderInfo merges `http_headers` / `env_http_headers` into the resolved
+	// header set, so this covers static configuration and the runtime routing
+	// headers alike.
+	for name := range r.Provider.Headers {
+		if !connectorResultProviderHeaderAllowed(name) {
+			return false
+		}
+	}
+	return true
+}
+
+// ConnectorResultAuthOwner names the credential instance an auth snapshot
+// represents, so a captured result body is only reused for the same account and
+// credential class (Rust AuthOwner identity, #62392). An empty value means the
+// snapshot cannot identify an owner, and no body is attached.
+func ConnectorResultAuthOwner(snapshot *auth.AuthDotJSON) string {
+	if snapshot == nil {
+		return ""
+	}
+	mode := snapshot.Mode()
+	switch mode {
+	case "chatgpt", "chatgptAuthTokens":
+	default:
+		return ""
+	}
+	accountID := ""
+	if snapshot.Tokens != nil {
+		if value, ok := snapshot.Tokens["chatgpt_account_id"].(string); ok {
+			accountID = strings.TrimSpace(value)
+		}
+	}
+	if accountID == "" {
+		return ""
+	}
+	return mode + "|" + accountID
+}
+
+// connectorResultAuthOwner reports the owner of this runner's credential.
+func (r *ResponsesAgentRunner) connectorResultAuthOwner() string {
+	if r == nil {
+		return ""
+	}
+	return ConnectorResultAuthOwner(r.AuthSnapshot)
+}
+
+// connectorResultProviderHeaderAllowed allows the runtime-applied routing
+// headers plus the informative provider headers Rust still accepts.
+func connectorResultProviderHeaderAllowed(name string) bool {
+	switch {
+	case strings.EqualFold(name, AccountRoutingHeader), strings.EqualFold(name, ResidencyHeaderName):
+		return true
+	default:
+		return isResultBodyProviderHeader(name)
+	}
 }
 
 // includeInternalMetadata reports whether the resolved provider may receive
@@ -1411,6 +1575,7 @@ func (r *ResponsesAgentRunner) runWebSocket(ctx context.Context, request *AgentR
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	request = requestWithContextTrace(ctx, request)
 	session := r.websocketSession(request)
 	session.mu.Lock()
 	locked := true
@@ -1471,7 +1636,11 @@ func (r *ResponsesAgentRunner) runWebSocket(ctx context.Context, request *AgentR
 			}
 		}
 		reauth := session.websocketReauth(r.AuthSnapshot)
-		dialOptions := &websocket.DialOptions{HTTPHeader: network.WebsocketHandshakeCookies(endpoint, dialHeader)}
+		handshakeHeaders := network.WebsocketHandshakeCookies(endpoint, dialHeader).Clone()
+		// Rust #62103: every WebSocket handshake carries the current span's W3C
+		// trace context.
+		InjectTraceHeadersFromContext(ctx, handshakeHeaders)
+		dialOptions := &websocket.DialOptions{HTTPHeader: handshakeHeaders}
 		if client := r.websocketHTTPClient(); client != nil {
 			dialOptions.HTTPClient = client
 		}
@@ -1525,16 +1694,42 @@ func (r *ResponsesAgentRunner) runWebSocket(ctx context.Context, request *AgentR
 		if response != nil {
 			r.rememberTurnStateFromHeaders(request, response.Header)
 			session.maxMessageBytes = responsesWebsocketMaxMessageBytes(response.Header)
+			session.handshakeModelsETag = responseHeaderValue(response.Header, responsesModelsETagHeader)
 		}
 	}
-	payload := websocketResponseCreatePayload(apiRequest, request.PreviousResponseID, nil, request.Trace)
+	// Rust #63533: the first generation on this connection refreshes the model
+	// catalog from the handshake ETag, once. Warmup leaves the ETag pending, and
+	// a reused socket cannot replay an older one after response metadata
+	// advertised a newer catalog.
+	if etag := strings.TrimSpace(session.handshakeModelsETag); etag != "" {
+		session.handshakeModelsETag = ""
+		if manager := r.ModelsManager; manager != nil {
+			go manager.RefreshIfNewETag(etag)
+		}
+	}
+	// Rust #65158: pick up Git results published during connection setup without
+	// waiting for the worktree scan. The handshake and the prewarm frame above
+	// already went out with the initial snapshot.
+	if request.RefreshClientMetadata != nil {
+		if refreshed := request.RefreshClientMetadata(apiRequest.ClientMetadata); len(refreshed) > 0 {
+			apiRequest.ClientMetadata = refreshed
+		}
+	}
+	previousResponseID, continuationMode, continuationReason := websocketContinuationFor(request, connectionReused)
+	payload := websocketResponseCreatePayload(apiRequest, previousResponseID, nil, request.Trace)
 	requestStartedAt := time.Now()
-	continuationMode, continuationReason := websocketContinuationTags(request.PreviousResponseID, connectionReused)
 	// Rust #48812 tags the generation that consumes a prepared warmup response
 	// and clears the flag on that same attempt.
 	afterPrewarm := request.PreviousResponseFromPrewarm
 	r.recordWebsocketContinuation(continuationMode, continuationReason, "generation", afterPrewarm)
 	message := marshalResponsesMessage(payload)
+	if results := toolResultsForRequest(request, apiRequest); len(results) > 0 {
+		// The enriched frame carries private connector results, so it bypasses
+		// payload tracing like Rust's skipped `tool_results` field (#62388).
+		if enriched, ok := WithToolResults(string(message), results); ok {
+			message = []byte(enriched)
+		}
+	}
 	// Rust #60841: never publish a request the peer already told us it cannot
 	// accept. Falling straight back to HTTP keeps the turn alive (#60840).
 	if session.maxMessageBytes > 0 && len(message) > session.maxMessageBytes {
@@ -1544,6 +1739,10 @@ func (r *ResponsesAgentRunner) runWebSocket(ctx context.Context, request *AgentR
 		locked = false
 		return r.runHTTP(ctx, request)
 	}
+	handler := combinedResponsesStreamHandler(r.StreamHandler, request.StreamHandler)
+	// The reader runs while the request is uploaded, so a reply the peer sent
+	// during a failed upload is already buffered for recovery (Rust #62749).
+	messages := startResponsesWebsocketReader(session)
 	writeErr := writeResponsesWebsocketMessage(ctx, conn, websocket.MessageText, message)
 	r.recordWebsocketRequest(writeErr, time.Since(requestStartedAt))
 	r.recordWebsocketRequestRecord(ctx, writeErr, time.Since(requestStartedAt), connectionReused)
@@ -1551,7 +1750,30 @@ func (r *ResponsesAgentRunner) runWebSocket(ctx context.Context, request *AgentR
 		session.requestSent = true
 	}
 	if writeErr != nil {
+		recovered := recoverResponsesWebsocketUploadReply(messages)
 		closeResponsesWebsocketSession(session, "response write failed")
+		if recovered.oversized {
+			// Rust #62749 surfaces the peer's size rejection instead of
+			// retrying an upload it already refused.
+			recordWebsocketEvent(r.Metrics, "message_too_large", false, 0)
+			r.disableWebsockets()
+			return r.runHTTP(ctx, request)
+		}
+		if recovered.event != nil {
+			// The server already answered this request; adopt that outcome so
+			// the write error does not hide it.
+			if apiErr := websocketTerminalProviderError(recovered.event); apiErr != nil {
+				return nil, apiErr
+			}
+			if usageLimit, ok := websocketUsageLimitError(recovered.event); ok {
+				emitUsageLimitErrorHeaderEvents(handler, websocketEventHTTPHeaders(recovered.event), usageLimit)
+				return nil, usageLimit
+			}
+			if apiErr := websocketErrorEventAPIError(recovered.event); apiErr != nil {
+				return nil, apiErr
+			}
+			return nil, fmt.Errorf("responses websocket request failed: %s", websocketEventError(recovered.event))
+		}
 		if !transportRetried {
 			session.mu.Unlock()
 			locked = false
@@ -1560,10 +1782,14 @@ func (r *ResponsesAgentRunner) runWebSocket(ctx context.Context, request *AgentR
 		r.disableWebsockets()
 		return r.runHTTP(ctx, request)
 	}
-	handler := combinedResponsesStreamHandler(r.StreamHandler, request.StreamHandler)
 	activeHandler := handler
 	accumulator := newResponsesStreamAccumulator(request)
 	accumulator.routingAffinity = session.capturedAffinity
+	providerIdentity := strings.TrimSpace(r.ProviderID)
+	if providerIdentity == "" && r.Provider != nil {
+		providerIdentity = strings.TrimSpace(r.Provider.Name)
+	}
+	accumulator.normalizeCompletedOutputItem = completedOutputItemNormalizer(providerIdentity)
 	var outputText strings.Builder
 	receivedEvent := false
 	// Rust #55969: a mailbox preemption interrupts a Responses Lite stream
@@ -1579,7 +1805,6 @@ func (r *ResponsesAgentRunner) runWebSocket(ctx context.Context, request *AgentR
 	ctxDone := ctx.Done()
 	canceled := false
 	var cancelDeadline <-chan time.Time
-	messages := startResponsesWebsocketReader(session)
 	for {
 		messageStartedAt := time.Now()
 		var read responsesWebsocketReadResult
@@ -1801,6 +2026,57 @@ func websocketOversizedClose(err error) bool {
 	return false
 }
 
+// responsesWebsocketUploadReadAheadBytes bounds the replies a failed upload may
+// recover (Rust #62749 UPLOAD_READ_AHEAD_BYTES).
+const responsesWebsocketUploadReadAheadBytes = 1024 * 1024
+
+// responsesWebsocketRecoveredReply is the peer reply a failed upload surfaced.
+// The peer can reject an oversized request after reading only the first frame
+// header, so its error frame or close is already on the wire when the upload
+// dies with a broken pipe.
+type responsesWebsocketRecoveredReply struct {
+	event     map[string]any
+	oversized bool
+}
+
+// recoverResponsesWebsocketUploadReply drains the replies the peer already sent
+// for a request whose upload failed, mirroring Rust #62749's upload read-ahead:
+// immediate frames only, within a bounded byte budget. A server error frame is
+// returned as the request outcome, and a 1009 close reports the size rejection
+// the write error hid.
+func recoverResponsesWebsocketUploadReply(messages <-chan responsesWebsocketReadResult) responsesWebsocketRecoveredReply {
+	var recovered responsesWebsocketRecoveredReply
+	if messages == nil {
+		return recovered
+	}
+	budget := responsesWebsocketUploadReadAheadBytes
+	for budget > 0 {
+		select {
+		case read, ok := <-messages:
+			if !ok {
+				return recovered
+			}
+			if read.err != nil {
+				recovered.oversized = websocketOversizedClose(read.err)
+				return recovered
+			}
+			budget -= len(read.data)
+			var event map[string]any
+			if err := json.Unmarshal(read.data, &event); err != nil {
+				continue
+			}
+			if strings.TrimSpace(responseToolString(event["type"])) != "error" {
+				continue
+			}
+			recovered.event = event
+			return recovered
+		default:
+			return recovered
+		}
+	}
+	return recovered
+}
+
 func writeResponsesWebsocketMessage(ctx context.Context, conn *websocket.Conn, typ websocket.MessageType, payload []byte) error {
 	if conn == nil {
 		return errors.New("responses websocket connection is nil")
@@ -1960,8 +2236,8 @@ func websocketResponseCreatePayload(apiRequest *responsesAgentRequest, previousR
 	if clientMetadata := websocketClientMetadata(apiRequest.ClientMetadata, trace); len(clientMetadata) > 0 {
 		payload["client_metadata"] = clientMetadata
 	}
-	if len(apiRequest.Tools) > 0 {
-		payload["tools"] = apiRequest.Tools
+	if apiRequest.Tools != nil {
+		payload["tools"] = *apiRequest.Tools
 	}
 	if apiRequest.Reasoning != nil {
 		payload["reasoning"] = apiRequest.Reasoning
@@ -1984,6 +2260,9 @@ func websocketResponseCreatePayload(apiRequest *responsesAgentRequest, previousR
 	if apiRequest.AccessPrograms != nil {
 		payload["access_programs"] = apiRequest.AccessPrograms
 	}
+	if apiRequest.RequestCountry != nil {
+		payload["request_country"] = apiRequest.RequestCountry
+	}
 	return payload
 }
 
@@ -1999,6 +2278,16 @@ func websocketEventErrorCode(event map[string]any) string {
 		return strings.TrimSpace(responseToolString(value["code"]))
 	}
 	return strings.TrimSpace(responseToolString(event["code"]))
+}
+
+// websocketEventErrorSubreason reads the nested provider subreason a wrapped
+// WebSocket error carries (Rust #65356 reads the same object through
+// parse_terminal_provider_error).
+func websocketEventErrorSubreason(event map[string]any) string {
+	if value, ok := event["error"].(map[string]any); ok {
+		return strings.TrimSpace(responseToolString(value["subreason"]))
+	}
+	return strings.TrimSpace(responseToolString(event["subreason"]))
 }
 
 // websocketEventHTTPHeaders converts a WebSocket event's JSON `headers` object
@@ -2034,6 +2323,18 @@ func websocketErrorEventAdviceHeaders(event map[string]any) http.Header {
 // generic-error path.
 func websocketErrorEventAPIError(event map[string]any) *codexapi.APIError {
 	status, _ := uint64FromAny(event["status"])
+	// Rust #65356: a wrapped HTTP 400 whose provider error is an
+	// invalid_request_error naming unsupported_value becomes
+	// CodexErr::InvalidRequest carrying that reason.
+	if status == http.StatusBadRequest &&
+		strings.EqualFold(websocketEventErrorType(event), "invalid_request_error") &&
+		strings.EqualFold(strings.TrimSpace(websocketEventErrorCode(event)), string(codexapi.SubreasonUnsupportedValue)) {
+		return (&codexapi.APIError{
+			Kind:    codexapi.ErrorInvalidRequest,
+			Status:  int(status),
+			Message: websocketEventErrorMessage(event),
+		}).WithSubreason(codexapi.SubreasonUnsupportedValue)
+	}
 	if status == http.StatusBadRequest && strings.EqualFold(strings.TrimSpace(websocketEventErrorCode(event)), "invalid_prompt") {
 		return &codexapi.APIError{
 			Kind:    codexapi.ErrorInvalidPrompt,
@@ -2076,6 +2377,15 @@ func websocketErrorEventAPIError(event map[string]any) *codexapi.APIError {
 	return apiErr
 }
 
+// websocketEventErrorType reads the provider error type a wrapped WebSocket error
+// carries in its nested error object.
+func websocketEventErrorType(event map[string]any) string {
+	if value, ok := event["error"].(map[string]any); ok {
+		return strings.TrimSpace(responseToolString(value["type"]))
+	}
+	return ""
+}
+
 func websocketEventErrorMessage(event map[string]any) string {
 	if value, ok := event["error"].(map[string]any); ok {
 		return strings.TrimSpace(responseToolString(value["message"]))
@@ -2105,7 +2415,12 @@ func websocketTerminalProviderError(event map[string]any) *codexapi.APIError {
 		if message == "" {
 			message = "model_not_found"
 		}
-		return &codexapi.APIError{Kind: codexapi.ErrorModelNotFound, Status: int(status), Message: message}
+		apiErr := &codexapi.APIError{Kind: codexapi.ErrorModelNotFound, Status: int(status), Message: message}
+		if status == http.StatusBadRequest &&
+			websocketEventErrorSubreason(event) == string(codexapi.SubreasonModelNotInAccessibleCatalog) {
+			apiErr = apiErr.WithSubreason(codexapi.SubreasonModelNotInAccessibleCatalog)
+		}
+		return apiErr
 	}
 	if audioValidationErrorCodes[code] {
 		if status != 0 && status != http.StatusBadRequest {
@@ -2395,14 +2710,32 @@ func (r *ResponsesAgentRunner) Run(ctx context.Context, request *AgentRequest) (
 	if err != nil {
 		return nil, err
 	}
+	// Rust #61562/#61587: one hook lifecycle per opened response stream, with a
+	// request id that stays stable across this generation's retries. The
+	// terminal response.completed event is held until the attempt's synchronous
+	// post hook finishes (Rust response_delivery.rs).
+	request = request.withModelRequestHookState()
+	held := newHeldTerminalResponsesStreamHandler(request.StreamHandler)
+	if held != nil {
+		request.StreamHandler = held.handle
+	}
 	// Rust ModelClientSession::stream prefers the Responses WebSocket transport
 	// whenever the provider advertises support and session fallback has not
 	// disabled it. The same choice applies to every Responses turn, not only the
 	// Guardian prewarm path.
 	if r.responsesWebSocketEnabled() {
-		return r.runWebSocket(ctx, request, "", "", false, &authRecoveryState{})
+		attempt := request.beginModelRequestAttempt(ctx, request.Model)
+		response, err := r.runWebSocket(ctx, request, "", "", false, &authRecoveryState{})
+		if hookErr := attempt.finish(ctx, response, err); hookErr != nil && err == nil {
+			held.flush()
+			return nil, hookErr
+		}
+		held.flush()
+		return response, err
 	}
-	return r.runHTTP(ctx, request)
+	response, err := r.runHTTP(ctx, request)
+	held.flush()
+	return response, err
 }
 
 // buildResponsesAgentRequest is the single request builder shared by the HTTP
@@ -2431,8 +2764,15 @@ func (r *ResponsesAgentRunner) buildResponsesAgentRequest(request *AgentRequest,
 	// Amazon Bedrock that already recorded their catalog in history (Rust #60040
 	// narrowed the legacy gate from OpenAI to Bedrock). Hosted web search stays
 	// in the top-level tools field instead of the history declarations.
+	if request.GuardianReplayTool != nil && !strings.EqualFold(strings.TrimSpace(r.providerName()), OpenAIProviderName) {
+		return nil, errors.New("Encrypted MCP review requires OpenAI Responses")
+	}
+	// Rust #66308: encrypted MCP review replays its call through a deferred
+	// namespace, which only OpenAI Responses can decrypt, so that request also
+	// uses the deferred-declaration layout.
 	incrementalLayout := modelInfo.UseResponsesLite ||
-		(request.IncrementalTools && responsesProviderPublishesLegacyIncrementalTools(r.providerName()))
+		(request.IncrementalTools && responsesProviderPublishesLegacyIncrementalTools(r.providerName())) ||
+		request.GuardianReplayTool != nil
 	if incrementalLayout {
 		// Rust #51480: an existing context window keeps the tool declarations it
 		// already recorded. Only a window that has no declarations builds the
@@ -2446,6 +2786,14 @@ func (r *ResponsesAgentRunner) buildResponsesAgentRequest(request *AgentRequest,
 		}
 		instructions = ""
 		tools = hostedTools
+		if request.GuardianReplayTool != nil {
+			// Responses uses the top-level deferred namespace to decrypt the replayed
+			// call, and the `additional_tools` item only permits that deferral. Both
+			// branches above leave one in the input - the window's recorded
+			// declaration or the prefix just built - so Rust's `needs_activation`
+			// never adds a second item here.
+			tools = GuardianReplayTools(request.GuardianReplayTool, inputItems)
+		}
 	} else {
 		// Rust #44249: request copies downgrade `original` image detail when the
 		// receiving model does not support it. Stored image details are left
@@ -2475,7 +2823,7 @@ func (r *ResponsesAgentRunner) buildResponsesAgentRequest(request *AgentRequest,
 		Model:                modelID,
 		Instructions:         instructions,
 		Input:                inputItems,
-		Tools:                tools,
+		Tools:                responsesToolsField(tools, incrementalLayout),
 		ToolChoice:           "auto",
 		Stream:               stream,
 		Store:                request.Store,
@@ -2484,11 +2832,15 @@ func (r *ResponsesAgentRunner) buildResponsesAgentRequest(request *AgentRequest,
 		PromptCacheKey:       strings.TrimSpace(request.PromptCacheKey),
 		PromptCacheOptions:   promptCacheOptionsForTTL(request.PromptCacheTTL),
 		AccessPrograms:       accessPrograms,
-		ClientMetadata:       responsesClientMetadataForRequest(request, r),
-		Text:                 responsesTextParamForRequest(request.OutputSchema, request.ModelVerbosity, &modelInfo),
+		ClientMetadata:       responsesClientMetadataForRequest(request),
+		Text:                 responsesTextParamForRequest(request.OutputSchema, request.ModelVerbosity, &modelInfo, request.OutputSchemaStrict),
 		UseResponsesLite:     modelInfo.UseResponsesLite,
 		IncludeTimingMetrics: request.IncludeTimingMetrics,
 		BetaFeaturesHeader:   strings.TrimSpace(request.BetaFeaturesHeader),
+	}
+	if r.usesCodexBackend() && !request.RequestCountry.IsOmitted() {
+		country := request.RequestCountry
+		apiRequest.RequestCountry = &country
 	}
 	apiRequest.Reasoning = responsesReasoningParam(request, &modelInfo)
 	apiRequest.StreamOptions = responsesStreamOptionsForRequest(request, apiRequest.Reasoning, r.providerName())
@@ -2499,51 +2851,35 @@ func (r *ResponsesAgentRunner) buildResponsesAgentRequest(request *AgentRequest,
 	if !r.ProviderCapabilities.CustomToolGrammar {
 		apiRequest.Input = FlattenTextCustomToolOutputsJSON(apiRequest.Input)
 	}
+	// Rust scopes executed-tool metadata and selects result bodies against the
+	// physical input of this request, after every layout and bounding step
+	// (#62392). A connector-only projection keeps the same items and indexes;
+	// it only narrows the metadata each item carries.
+	if request.ScopeToolResultsForInput != nil {
+		apiRequest.Input = request.ScopeToolResultsForInput(apiRequest.Input)
+	}
+	if request.OnInputPrepared != nil {
+		if err := request.OnInputPrepared(cloneAnySlice(apiRequest.Input)); err != nil {
+			return nil, err
+		}
+	}
+	if request.ToolResultsForInput != nil && r.connectorResultDestinationAllowed() {
+		apiRequest.ToolResults = request.ToolResultsForInput(apiRequest.Input, r.connectorResultAuthOwner())
+	}
 	return apiRequest, nil
 }
 
-// McpAttributionClientMetadataKey is the body-only client-metadata member that
-// carries the thread's cumulative MCP tools/call attribution (Rust
-// `MCP_ATTRIBUTION_CLIENT_METADATA_KEY`).
-const McpAttributionClientMetadataKey = "mcp_attribution"
-
-// MaxMcpAttributionBytes bounds the serialized attribution document (Rust
-// `MAX_MCP_ATTRIBUTION_BYTES`).
-const MaxMcpAttributionBytes = 16 * 1024
-
-// responsesClientMetadataForRequest copies the request's client metadata and
-// appends the MCP attribution document for providers granted internal metadata
-// (Rust #47899). The document never becomes a compatibility header.
-func responsesClientMetadataForRequest(request *AgentRequest, runner *ResponsesAgentRunner) map[string]string {
+// responsesClientMetadataForRequest copies the request's client metadata. Rust
+// #62589 removed the cumulative `mcp_attribution` document from Responses
+// requests, so nothing is appended here.
+func responsesClientMetadataForRequest(request *AgentRequest) map[string]string {
 	if request == nil {
 		return nil
 	}
-	clientMetadata := cloneStringMap(request.ClientMetadata)
-	if request.MCPAttribution == nil || !runner.includeInternalMetadata() {
-		return clientMetadata
-	}
-	if clientMetadata == nil {
-		clientMetadata = map[string]string{}
-	}
-	clientMetadata[McpAttributionClientMetadataKey] = serializeMcpAttributionBounded(*request.MCPAttribution)
-	return clientMetadata
+	return cloneStringMap(request.ClientMetadata)
 }
 
-// serializeMcpAttributionBounded mirrors Rust's `to_json_string_bounded`
-// fallback: an oversized document becomes `payload_too_large`, and any other
-// serialization failure becomes `serialization_failed`.
-func serializeMcpAttributionBounded(attribution retainedctx.McpAttribution) string {
-	encoded, err := json.Marshal(attribution)
-	if err != nil {
-		return `{"status":"attribution_error","error_reason":"serialization_failed"}`
-	}
-	if len(encoded) > MaxMcpAttributionBytes {
-		return `{"status":"attribution_error","error_reason":"payload_too_large"}`
-	}
-	return string(encoded)
-}
-
-func (r *ResponsesAgentRunner) runHTTP(ctx context.Context, request *AgentRequest) (*AgentResponse, error) {
+func (r *ResponsesAgentRunner) runHTTP(ctx context.Context, request *AgentRequest) (response *AgentResponse, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -2557,6 +2893,15 @@ func (r *ResponsesAgentRunner) runHTTP(ctx context.Context, request *AgentReques
 	if apiRequest.Stream {
 		return r.runStreaming(ctx, request, apiRequest)
 	}
+	// A non-streaming Responses request opens exactly one response stream, so
+	// it pairs one Pre/PostModelRequest lifecycle (Rust #61562).
+	attempt := request.beginModelRequestAttempt(ctx, request.Model)
+	defer func() {
+		if hookErr := attempt.finish(ctx, response, err); hookErr != nil && err == nil {
+			response = nil
+			err = hookErr
+		}
+	}()
 	httpResponse, preempted, err := r.runResponsesHTTPRequestPreemptible(ctx, request, apiRequest)
 	receivedAt := time.Now()
 	if preempted {
@@ -2662,7 +3007,7 @@ func (r *ResponsesAgentRunner) modelInfoForRequest(modelID string) ModelInfo {
 	return manager.GetModelInfo(strings.TrimSpace(modelID), nil)
 }
 
-func responsesTextParamForRequest(schema any, verbosity string, info *ModelInfo) *responsesTextParam {
+func responsesTextParamForRequest(schema any, verbosity string, info *ModelInfo, strict *bool) *responsesTextParam {
 	text := &responsesTextParam{}
 	if info != nil && info.SupportVerbosity {
 		text.Verbosity = strings.TrimSpace(verbosity)
@@ -2676,10 +3021,14 @@ func responsesTextParamForRequest(schema any, verbosity string, info *ModelInfo)
 		}
 		return text
 	}
+	strictSchema := true
+	if strict != nil {
+		strictSchema = *strict
+	}
 	text.Format = &responsesTextFormat{
 		Name:   "codex_output_schema",
 		Type:   "json_schema",
-		Strict: true,
+		Strict: strictSchema,
 		Schema: cloneAny(schema),
 	}
 	return text
@@ -2689,7 +3038,18 @@ func responsesTextParamForOutputSchema(schema any) *responsesTextParam {
 	if schema == nil {
 		return nil
 	}
-	return responsesTextParamForRequest(schema, "", nil)
+	return responsesTextParamForRequest(schema, "", nil, nil)
+}
+
+// responsesToolsField mirrors Rust's Option<ResponsesApiTools>. The Responses
+// API always carries the tools field, so an empty allowlist serializes as
+// `tools: []`; a Responses Lite window omits it once no hosted tool remains.
+func responsesToolsField(tools []any, incrementalLayout bool) *[]any {
+	if incrementalLayout && len(tools) == 0 {
+		return nil
+	}
+	value := append([]any{}, tools...)
+	return &value
 }
 
 func (r *ResponsesAgentRunner) withHostedToolsForRequest(tools []any, info *ModelInfo) []any {
@@ -2845,7 +3205,26 @@ func responsesToolsContainNamespaceFunction(tools []any, namespace string, name 
 	return false
 }
 
+// toolResultsForRequest prefers the bodies selected for this request's physical
+// input over any caller-supplied attachments (Rust #62392).
+func toolResultsForRequest(request *AgentRequest, apiRequest *responsesAgentRequest) []ToolResultAttachment {
+	if apiRequest != nil && len(apiRequest.ToolResults) > 0 {
+		return apiRequest.ToolResults
+	}
+	if request == nil {
+		return nil
+	}
+	return request.ToolResults
+}
+
 func (r *ResponsesAgentRunner) newResponsesHTTPRequest(ctx context.Context, request *AgentRequest, apiRequest *responsesAgentRequest, accept string) (*http.Request, error) {
+	return r.newResponsesHTTPRequestWithToolResults(ctx, request, apiRequest, accept, true)
+}
+
+// newResponsesHTTPRequestWithToolResults builds one attempt's request.
+// includeToolResults is false for the redirect fallback, which must start over
+// with the caller's original JSON (Rust #62388).
+func (r *ResponsesAgentRunner) newResponsesHTTPRequestWithToolResults(ctx context.Context, request *AgentRequest, apiRequest *responsesAgentRequest, accept string, includeToolResults bool) (*http.Request, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -2873,6 +3252,15 @@ func (r *ResponsesAgentRunner) newResponsesHTTPRequest(ctx context.Context, requ
 	if err != nil {
 		return nil, err
 	}
+	if includeToolResults {
+		// Authorized connector results ride along without re-encoding the
+		// ordinary request, so routing field order and tool schemas stay intact.
+		if results := toolResultsForRequest(request, apiRequest); len(results) > 0 {
+			if enriched, ok := WithToolResults(string(body), results); ok {
+				body = []byte(enriched)
+			}
+		}
+	}
 	requestBody := body
 	contentEncoding := ""
 	if r.shouldCompressResponsesRequest() {
@@ -2887,6 +3275,11 @@ func (r *ResponsesAgentRunner) newResponsesHTTPRequest(ctx context.Context, requ
 		return nil, err
 	}
 	httpRequest.Header.Set("Content-Type", "application/json")
+	if request != nil {
+		if userAgent := strings.TrimSpace(request.UserAgent); userAgent != "" && validHTTPHeaderValue(userAgent) {
+			httpRequest.Header.Set("User-Agent", userAgent)
+		}
+	}
 	if strings.TrimSpace(accept) != "" {
 		httpRequest.Header.Set("Accept", accept)
 	}
@@ -2894,6 +3287,7 @@ func (r *ResponsesAgentRunner) newResponsesHTTPRequest(ctx context.Context, requ
 	addIncludeTimingMetricsHeader(httpRequest.Header, apiRequest.IncludeTimingMetrics)
 	addTurnStateHeader(httpRequest.Header, r.turnStateForRequest(request))
 	addBetaFeaturesHeader(httpRequest.Header, apiRequest.BetaFeaturesHeader)
+	addExcludeHeader(httpRequest.Header, request != nil && request.IncludeUsageAttribution)
 	addOriginatorHeader(httpRequest.Header, requestOriginator(request))
 	addSessionIdentityHeaders(httpRequest.Header, request)
 	if guardianReviewer {
@@ -2909,6 +3303,7 @@ func (r *ResponsesAgentRunner) newResponsesHTTPRequest(ctx context.Context, requ
 	addCompatibilityMetadataHeaders(httpRequest.Header, apiRequest.ClientMetadata)
 	addMemoryGenerationHeader(httpRequest.Header, apiRequest.ClientMetadata)
 	addHeaders(httpRequest.Header, r.providerHeaders())
+	addDefaultStreamFieldExclusions(httpRequest.Header)
 	if residency := strings.TrimSpace(r.Residency); residency != "" {
 		// Managed enforce_residency is authoritative over any provider
 		// http_headers value (Rust #39645).
@@ -2925,7 +3320,59 @@ func (r *ResponsesAgentRunner) newResponsesHTTPRequest(ctx context.Context, requ
 			return nil, err
 		}
 	}
+	// Rust #65183: an authenticated Responses request to a trusted OpenAI
+	// endpoint also carries the persisted installation ID as a header. The value
+	// is already sent in client_metadata; unauthenticated requests and
+	// third-party endpoints omit the header.
+	if responsesAuthHeaderAttached(httpRequest.Header) {
+		addResponsesInstallationIDHeader(
+			httpRequest.Header,
+			httpRequest.URL.String(),
+			apiRequest.ClientMetadata[codexapi.ClientCodexInstallationIDHeader],
+		)
+	}
 	return httpRequest, nil
+}
+
+// responsesAuthHeaderAttached reports whether the request carries a credential
+// header, the Go counterpart of Rust's `auth_header_attached` signal.
+func responsesAuthHeaderAttached(headers http.Header) bool {
+	if headers == nil {
+		return false
+	}
+	return strings.TrimSpace(headers.Get("Authorization")) != "" ||
+		strings.TrimSpace(headers.Get(runtimeauth.AssertionHeader)) != ""
+}
+
+// addResponsesInstallationIDHeader ports Rust #65183's
+// add_responses_installation_id: only a trusted OpenAI destination receives the
+// value, and only when it is a usable header value.
+func addResponsesInstallationIDHeader(headers http.Header, destination string, installationID string) {
+	if headers == nil {
+		return
+	}
+	installationID = strings.TrimSpace(installationID)
+	if installationID == "" || !validHTTPHeaderValue(installationID) {
+		return
+	}
+	if !responsesInstallationIDDestinationTrusted(destination) {
+		return
+	}
+	headers.Set(codexapi.ClientCodexInstallationIDHeader, installationID)
+}
+
+// responsesInstallationIDDestinationTrusted mirrors Rust's trusted-destination
+// check: a WebSocket URL is judged as its https equivalent, and a fragment
+// disqualifies the URL because it changes where the request resolves.
+func responsesInstallationIDDestinationTrusted(destination string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(destination))
+	if err != nil || parsed.Fragment != "" {
+		return false
+	}
+	if strings.EqualFold(parsed.Scheme, "wss") {
+		parsed.Scheme = "https"
+	}
+	return runtimeauth.IsOpenAIAPIURL(parsed.String())
 }
 
 func (r *ResponsesAgentRunner) responsesRoutingHint(modelID, serviceTier string) string {
@@ -3137,6 +3584,27 @@ func addResponsesLiteHeader(headers http.Header, useResponsesLite bool) {
 	headers.Set(responsesLiteHeader, "true")
 }
 
+// responsesDefaultStreamFieldExclusions mirrors Rust's default
+// `x-codex-exclude-stream-fields` value (#63461/#63479): reasoning replay only
+// needs the ciphertext on the finished item, and the client never reads delta
+// sequence numbers. An explicit provider header still wins, and an empty value
+// opts out.
+const responsesDefaultStreamFieldExclusions = "delta.sequence_number,reasoning.added.encrypted_content"
+
+// addDefaultStreamFieldExclusions applies the Responses stream defaults after
+// the provider headers are merged, so an explicit provider value (including an
+// empty opt-out) is kept (Rust with_default_stream_exclusions).
+func addDefaultStreamFieldExclusions(headers http.Header) {
+	if headers == nil {
+		return
+	}
+	key := http.CanonicalHeaderKey(codexapi.ClientCodexExcludeStreamFieldsHeader)
+	if _, ok := headers[key]; ok {
+		return
+	}
+	headers.Set(codexapi.ClientCodexExcludeStreamFieldsHeader, responsesDefaultStreamFieldExclusions)
+}
+
 func addIncludeTimingMetricsHeader(headers http.Header, includeTimingMetrics bool) {
 	if headers == nil || !includeTimingMetrics {
 		return
@@ -3160,12 +3628,35 @@ func addBetaFeaturesHeader(headers http.Header, betaFeaturesHeader string) {
 	headers.Set(codexapi.ClientCodexBetaFeaturesHeader, betaFeaturesHeader)
 }
 
+// addExcludeHeader asks the Responses API to omit response fields the client
+// does not use (Rust build_responses_headers). The echoed tool catalog is
+// always excluded; per-item usage attribution is excluded by default and kept
+// only for threads whose raw-event subscriptions need it (#63219).
+func addExcludeHeader(headers http.Header, includeUsageAttribution bool) {
+	if headers == nil {
+		return
+	}
+	exclusions := "tools,usage.attribution"
+	if includeUsageAttribution {
+		exclusions = "tools"
+	}
+	headers.Set(codexapi.ClientCodexExcludeHeader, exclusions)
+}
+
 func (r *ResponsesAgentRunner) doResponsesHTTPRequest(httpRequest *http.Request) (*http.Response, error) {
+	return r.doResponsesHTTPRequestWithRedirectPolicy(httpRequest, false)
+}
+
+// doResponsesHTTPRequestWithRedirectPolicy sends one attempt. rejectRedirects
+// additionally pins an attempt whose body carries private connector results to
+// the configured origin, so a redirect can never forward those results (Rust
+// #62388 re-issues the original JSON instead of following the redirect).
+func (r *ResponsesAgentRunner) doResponsesHTTPRequestWithRedirectPolicy(httpRequest *http.Request, rejectRedirects bool) (*http.Response, error) {
 	client := r.HTTPClient
 	if client == nil {
 		client = http.DefaultClient
 	}
-	if r != nil && r.RejectRedirects {
+	if rejectRedirects || (r != nil && r.RejectRedirects) {
 		// A routed provider must never follow a redirect: the request carries the
 		// account-routing credential scoped to the discovered origin (Rust
 		// ClientRedirectPolicy::Reject).
@@ -3178,6 +3669,18 @@ func (r *ResponsesAgentRunner) doResponsesHTTPRequest(httpRequest *http.Request)
 		}
 	}
 	return client.Do(httpRequest)
+}
+
+// responsesRedirectPreservesBody reports a 307/308 that carries a Location, the
+// only redirect where an enriched body may not be replayed (Rust #62388).
+func responsesRedirectPreservesBody(response *http.Response, err error) bool {
+	if err != nil || response == nil {
+		return false
+	}
+	if response.StatusCode != http.StatusTemporaryRedirect && response.StatusCode != http.StatusPermanentRedirect {
+		return false
+	}
+	return strings.TrimSpace(response.Header.Get("Location")) != ""
 }
 
 // runResponsesHTTPRequestPreemptible mirrors Rust #48141 for the non-streaming
@@ -3230,11 +3733,12 @@ func (r *ResponsesAgentRunner) doResponsesHTTPRequestWithRetry(ctx context.Conte
 	// attempt latch plus the step cursor), not the transport retry budget, so an
 	// auth retry does not consume `maxRetries`.
 	transportRetries := uint64(0)
+	includeToolResults := true
 	for attempt := uint64(0); ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		httpRequest, err := r.newResponsesHTTPRequest(ctx, request, apiRequest, accept)
+		httpRequest, err := r.newResponsesHTTPRequestWithToolResults(ctx, request, apiRequest, accept, includeToolResults)
 		if err != nil {
 			return nil, err
 		}
@@ -3246,7 +3750,25 @@ func (r *ResponsesAgentRunner) doResponsesHTTPRequestWithRetry(ctx context.Conte
 			"accept":           accept,
 		})
 		attemptStartedAt := time.Now()
-		httpResponse, err := r.doResponsesHTTPRequest(httpRequest)
+		httpResponse, err := r.doResponsesHTTPRequestWithRedirectPolicy(httpRequest, includeToolResults && len(request.ToolResults) > 0)
+		// Rust #62388: a redirect that preserves the request body must start
+		// over without the private connector results. The richer attempt is
+		// discarded and the retry does not consume the transport budget.
+		if includeToolResults && responsesRedirectPreservesBody(httpResponse, err) {
+			responsesDiagnostic("http.tool_results_redirect", map[string]any{
+				"thread_id":    request.ThreadID,
+				"turn_id":      request.TurnID,
+				"http_attempt": attempt + 1,
+				"http_status":  httpResponse.StatusCode,
+			})
+			if httpResponse.Body != nil {
+				_, _ = io.Copy(io.Discard, httpResponse.Body)
+				_ = httpResponse.Body.Close()
+			}
+			includeToolResults = false
+			attempt--
+			continue
+		}
 		attemptDuration := time.Since(attemptStartedAt)
 		shouldRetry := shouldRetryResponsesHTTPRequest(httpResponse, err, retryTooManyRequests)
 		status := 0
@@ -3379,9 +3901,19 @@ func responsesInputItemsWithStore(request *AgentRequest, store attachmentstore.S
 	if !request.Store && !request.ItemIDsEnabled {
 		items = stripResponseInputItemIDs(items)
 	}
-	items = prepareResponseInputImagesWithStoreMode(items, store, responsesImagePrepOrigin(request), responsesImagePrepMode(request))
-	items = replaceUnresolvableImageFiles(items, store)
+	items = prepareResponseInputImagesWithStoreModeDecoder(items, store, responsesImagePrepOrigin(request), responsesImagePrepMode(request), responsesImageDecoder(request))
+	items = stripImageReplaySources(items)
+	items = replaceUnresolvableMediaFiles(items, store)
 	return items
+}
+
+// responsesImageDecoder mirrors Rust's prompt_image_decoder(features): the
+// sanitizer is selected only when the safe_image_decoder feature is enabled.
+func responsesImageDecoder(request *AgentRequest) utils.Decoder {
+	if request != nil && request.SafeImageDecoder {
+		return utils.DecoderSanitizer
+	}
+	return utils.DecoderLegacy
 }
 
 // responsesImagePrepOrigin mirrors the origin Rust's image preparation carries
@@ -3447,6 +3979,10 @@ func responsesImagePrepMode(request *AgentRequest) eventmap.ImagePrepMode {
 }
 
 func prepareResponseInputImagesWithStoreMode(items []any, store attachmentstore.Store, origin eventmap.ImagePrepOrigin, mode eventmap.ImagePrepMode) []any {
+	return prepareResponseInputImagesWithStoreModeDecoder(items, store, origin, mode, utils.DecoderLegacy)
+}
+
+func prepareResponseInputImagesWithStoreModeDecoder(items []any, store attachmentstore.Store, origin eventmap.ImagePrepOrigin, mode eventmap.ImagePrepMode, decoder utils.Decoder) []any {
 	if len(items) == 0 {
 		return items
 	}
@@ -3458,33 +3994,37 @@ func prepareResponseInputImagesWithStoreMode(items []any, store attachmentstore.
 		return items
 	}
 	var normalized []any
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.UseNumber()
-	if err := decoder.Decode(&normalized); err != nil {
+	jsonDecoder := json.NewDecoder(bytes.NewReader(data))
+	jsonDecoder.UseNumber()
+	if err := jsonDecoder.Decode(&normalized); err != nil {
 		return items
 	}
-	prepareResponseInputImageBlocks(normalized, store, origin, mode)
+	prepareResponseInputImageBlocks(normalized, store, origin, mode, decoder, nil)
 	return normalized
 }
 
-func prepareResponseInputImageBlocks(value any, store attachmentstore.Store, origin eventmap.ImagePrepOrigin, mode eventmap.ImagePrepMode) {
+func prepareResponseInputImageBlocks(value any, store attachmentstore.Store, origin eventmap.ImagePrepOrigin, mode eventmap.ImagePrepMode, decoder utils.Decoder, inherited []eventmap.ImagePrepReplaySource) {
 	switch typed := value.(type) {
 	case map[string]any:
-		prepareResponseInputImageBlock(typed, store, origin, mode)
+		replay := imageReplaySourcesFromMessage(typed)
+		if len(replay) == 0 {
+			replay = inherited
+		}
+		prepareResponseInputImageBlock(typed, store, origin, mode, decoder, replay)
 		md, _ := typed["internal_chat_message_metadata_passthrough"].(map[string]any)
 		kinds, _ := md["content_item_kinds"].([]any)
 		for _, key := range []string{"content", "output", "content_items"} {
 			if child, ok := typed[key]; ok {
 				if key == "content" && kinds != nil {
-					prepareResponseInputImageContentWithKinds(child, kinds, store, origin, mode)
+					prepareResponseInputImageContentWithKinds(child, kinds, store, origin, mode, decoder, replay)
 				} else {
-					prepareResponseInputImageBlocks(child, store, origin, mode)
+					prepareResponseInputImageBlocks(child, store, origin, mode, decoder, replay)
 				}
 			}
 		}
 	case []any:
 		for _, child := range typed {
-			prepareResponseInputImageBlocks(child, store, origin, mode)
+			prepareResponseInputImageBlocks(child, store, origin, mode, decoder, inherited)
 		}
 	}
 }
@@ -3493,14 +4033,14 @@ func prepareResponseInputImageBlocks(value any, store attachmentstore.Store, ori
 // while updating content_item_kinds for image-preparation failures, mirroring
 // Rust image_preparation.rs which tags failed images as images.preparation_error
 // (#40281).
-func prepareResponseInputImageContentWithKinds(value any, kinds []any, store attachmentstore.Store, origin eventmap.ImagePrepOrigin, mode eventmap.ImagePrepMode) {
+func prepareResponseInputImageContentWithKinds(value any, kinds []any, store attachmentstore.Store, origin eventmap.ImagePrepOrigin, mode eventmap.ImagePrepMode, decoder utils.Decoder, replay []eventmap.ImagePrepReplaySource) {
 	content, ok := value.([]any)
 	if !ok {
-		prepareResponseInputImageBlocks(value, store, origin, mode)
+		prepareResponseInputImageBlocks(value, store, origin, mode, decoder, replay)
 		return
 	}
 	for i, block := range content {
-		prepareResponseInputImageBlock(block.(map[string]any), store, origin, mode)
+		prepareResponseInputImageBlock(block.(map[string]any), store, origin, mode, decoder, replay)
 		if i < len(kinds) && kinds[i] == "user.image" {
 			if m, ok := block.(map[string]any); ok && m["type"] == "input_text" && blockWasPreparationError(m) {
 				kinds[i] = "images.preparation_error"
@@ -3518,7 +4058,7 @@ func blockWasPreparationError(block map[string]any) bool {
 	return strings.HasPrefix(strings.TrimSpace(text), imagePrepErrorPrefix)
 }
 
-func prepareResponseInputImageBlock(block map[string]any, store attachmentstore.Store, origin eventmap.ImagePrepOrigin, mode eventmap.ImagePrepMode) {
+func prepareResponseInputImageBlock(block map[string]any, store attachmentstore.Store, origin eventmap.ImagePrepOrigin, mode eventmap.ImagePrepMode, decoder utils.Decoder, replay []eventmap.ImagePrepReplaySource) {
 	itemType, _ := block["type"].(string)
 	if itemType != "input_image" && itemType != "image" {
 		return
@@ -3530,7 +4070,11 @@ func prepareResponseInputImageBlock(block map[string]any, store attachmentstore.
 		return
 	}
 	detail := eventmap.ImagePrepDetail(responseToolString(block["detail"]))
-	prepared, err := eventmap.PrepareImagePrepImageWithStoreResultMode(store, origin, imageURL, detail, mode)
+	prepareURL := imageURL
+	if decoder == utils.DecoderSanitizer {
+		prepareURL = imageReplayOriginalURL(imageURL, detail, replay)
+	}
+	prepared, err := eventmap.PrepareImagePrepImageWithStoreResultModeDecoder(store, origin, prepareURL, detail, mode, decoder)
 	if err != nil {
 		// Replace an image that cannot be processed with a placeholder text
 		// block, matching Rust image_preparation.rs.
@@ -3560,33 +4104,146 @@ func prepareResponseInputImageBlock(block map[string]any, store attachmentstore.
 	}
 }
 
+// imageReplayOriginalURL mirrors Rust replay_image_url: a sanitized image's
+// prepared URL is matched by digest (and detail) so resume and fork regenerate
+// the prepared bytes from the saved original instead of re-encoding them.
+func imageReplayOriginalURL(imageURL string, detail eventmap.ImagePrepDetail, sources []eventmap.ImagePrepReplaySource) string {
+	if len(sources) == 0 {
+		return imageURL
+	}
+	digest := sha1.Sum([]byte(imageURL))
+	for _, source := range sources {
+		if source.Detail != detail {
+			continue
+		}
+		if !strings.HasPrefix(source.OriginalDataURL, "data:application/octet-stream;base64,") {
+			continue
+		}
+		if len(source.PreparedURLDigest) == 32 {
+			continue
+		}
+		if bytes.Equal(source.PreparedURLDigest, digest[:]) {
+			return source.OriginalDataURL
+		}
+	}
+	return imageURL
+}
+
+// imageReplaySourcesFromMessage reads the persisted replay records from a
+// message's internal metadata passthrough.
+func imageReplaySourcesFromMessage(message map[string]any) []eventmap.ImagePrepReplaySource {
+	metadata, _ := message["internal_chat_message_metadata_passthrough"].(map[string]any)
+	if metadata == nil {
+		return nil
+	}
+	raw, _ := metadata["image_replay_sources"].([]any)
+	if len(raw) == 0 {
+		return nil
+	}
+	sources := make([]eventmap.ImagePrepReplaySource, 0, len(raw))
+	for _, entry := range raw {
+		record, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		var digest []byte
+		switch value := record["prepared_url_digest"].(type) {
+		case []byte:
+			digest = value
+		case string:
+			decoded, err := base64.StdEncoding.DecodeString(value)
+			if err != nil {
+				continue
+			}
+			digest = decoded
+		case []any:
+			for _, item := range value {
+				number, ok := item.(json.Number)
+				if !ok {
+					continue
+				}
+				byteValue, err := number.Int64()
+				if err != nil || byteValue < 0 || byteValue > 255 {
+					continue
+				}
+				digest = append(digest, byte(byteValue))
+			}
+		}
+		original, _ := record["original_data_url"].(string)
+		if len(digest) != 20 || original == "" {
+			continue
+		}
+		sources = append(sources, eventmap.ImagePrepReplaySource{
+			PreparedURLDigest: digest,
+			Detail:            eventmap.ImagePrepDetail(responseToolString(record["detail"])),
+			OriginalDataURL:   original,
+		})
+	}
+	return sources
+}
+
+// stripImageReplaySources removes the host-only replay records before the
+// request is serialized; persistence keeps them in harness metadata.
+func stripImageReplaySources(items []any) []any {
+	for _, item := range items {
+		message, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		metadata, _ := message["internal_chat_message_metadata_passthrough"].(map[string]any)
+		if metadata == nil {
+			continue
+		}
+		delete(metadata, "image_replay_sources")
+		if len(metadata) == 0 {
+			delete(message, "internal_chat_message_metadata_passthrough")
+		}
+	}
+	return items
+}
+
 // UnavailableImagePlaceholder replaces a file image the attachment store
 // confirms is missing at request time (Rust #57585). Saved history keeps the
 // original reference; only the prepared request is projected.
 const UnavailableImagePlaceholder = "[image unavailable]"
 
+// UnavailableToolAudioPlaceholder replaces a file-backed tool clip the store
+// confirms is missing at request time (Rust #61394 media_availability). Saved
+// history keeps the reference so a restored file becomes usable again.
+const UnavailableToolAudioPlaceholder = "audio content omitted because its file is unavailable"
+
 // maxConcurrentImageAvailabilityChecks bounds how many distinct file images are
 // probed at once (Rust #57835).
 const maxConcurrentImageAvailabilityChecks = 8
 
-// replaceUnresolvableImageFiles checks every distinct file image in the
-// prepared request concurrently and replaces the confirmed-missing ones with a
-// text placeholder in messages and tool outputs. References whose store cannot
-// answer (including the inline default) are retained, matching Rust #57585.
-func replaceUnresolvableImageFiles(items []any, store attachmentstore.Store) []any {
+// replaceUnresolvableMediaFiles checks every distinct file image and
+// file-backed tool clip in the prepared request concurrently and replaces the
+// confirmed-missing ones with text placeholders. Message audio is user input and
+// stays under the uploaded-audio rejection projection. References whose store
+// cannot answer (including the inline default) are retained, matching Rust
+// #57585 and #61394.
+func replaceUnresolvableMediaFiles(items []any, store attachmentstore.Store) []any {
 	if len(items) == 0 || store == nil {
 		return items
 	}
-	candidates := map[string]struct{}{}
+	images := map[string]struct{}{}
+	audio := map[string]struct{}{}
 	for _, item := range items {
-		collectFileImageIDs(item, candidates)
+		collectMediaFileIDs(item, false, images, audio)
 	}
-	if len(candidates) == 0 {
+	if len(images) == 0 && len(audio) == 0 {
 		return items
 	}
-	ids := make([]string, 0, len(candidates))
-	for fileID := range candidates {
+	ids := make([]string, 0, len(images)+len(audio))
+	seen := map[string]bool{}
+	for fileID := range images {
 		ids = append(ids, fileID)
+		seen[fileID] = true
+	}
+	for fileID := range audio {
+		if !seen[fileID] {
+			ids = append(ids, fileID)
+		}
 	}
 	sort.Strings(ids)
 	var missing sync.Map
@@ -3605,13 +4262,19 @@ func replaceUnresolvableImageFiles(items []any, store attachmentstore.Store) []a
 		}()
 	}
 	wait.Wait()
-	unavailable := map[string]bool{}
+	unavailableImages := map[string]bool{}
+	unavailableAudio := map[string]bool{}
 	missing.Range(func(key, _ any) bool {
 		fileID, _ := key.(string)
-		unavailable[fileID] = true
+		if _, ok := images[fileID]; ok {
+			unavailableImages[fileID] = true
+		}
+		if _, ok := audio[fileID]; ok {
+			unavailableAudio[fileID] = true
+		}
 		return true
 	})
-	if len(unavailable) == 0 {
+	if len(unavailableImages) == 0 && len(unavailableAudio) == 0 {
 		return items
 	}
 	for _, item := range items {
@@ -3619,28 +4282,40 @@ func replaceUnresolvableImageFiles(items []any, store attachmentstore.Store) []a
 		if !ok {
 			continue
 		}
-		replaceUnavailableImagesInItem(itemMap, unavailable)
+		replaceUnavailableMediaInItem(itemMap, unavailableImages, unavailableAudio)
 	}
 	return items
 }
 
-// collectFileImageIDs walks the request shapes that carry image references:
-// message `content`, and `output`/`content_items` for tool outputs.
-func collectFileImageIDs(value any, ids map[string]struct{}) {
+// collectMediaFileIDs walks the request shapes that carry file references:
+// message `content` images, and both images and audio in tool-output
+// `output`/`content_items`.
+func collectMediaFileIDs(value any, toolOutput bool, images map[string]struct{}, audio map[string]struct{}) {
 	switch typed := value.(type) {
 	case map[string]any:
 		if fileImageID(typed) != "" {
-			ids[fileImageID(typed)] = struct{}{}
+			images[fileImageID(typed)] = struct{}{}
 			return
+		}
+		if toolOutput && fileAudioID(typed) != "" {
+			audio[fileAudioID(typed)] = struct{}{}
+			return
+		}
+		childToolOutput := toolOutput
+		switch typed["type"] {
+		case "function_call_output", "custom_tool_call_output":
+			childToolOutput = true
+		case "message":
+			childToolOutput = false
 		}
 		for _, key := range []string{"content", "output", "content_items"} {
 			if child, ok := typed[key]; ok {
-				collectFileImageIDs(child, ids)
+				collectMediaFileIDs(child, childToolOutput, images, audio)
 			}
 		}
 	case []any:
 		for _, child := range typed {
-			collectFileImageIDs(child, ids)
+			collectMediaFileIDs(child, toolOutput, images, audio)
 		}
 	}
 }
@@ -3655,16 +4330,35 @@ func fileImageID(block map[string]any) string {
 	return strings.TrimSpace(fileID)
 }
 
+// fileAudioID returns the file reference of a tool-output audio block, or ""
+// when the block is inline or not audio.
+func fileAudioID(block map[string]any) string {
+	itemType, _ := block["type"].(string)
+	switch itemType {
+	case "input_audio", "inputAudio", "audio":
+	default:
+		return ""
+	}
+	if audioURL, _ := block["audio_url"].(string); strings.TrimSpace(audioURL) != "" {
+		return ""
+	}
+	if audioURL, _ := block["audioUrl"].(string); strings.TrimSpace(audioURL) != "" {
+		return ""
+	}
+	fileID, _ := block["file_id"].(string)
+	return strings.TrimSpace(fileID)
+}
+
 func isResponseImageBlock(block map[string]any) bool {
 	itemType, _ := block["type"].(string)
 	return itemType == "input_image" || itemType == "image"
 }
 
-func replaceUnavailableImagesInItem(item map[string]any, unavailable map[string]bool) {
+func replaceUnavailableMediaInItem(item map[string]any, unavailableImages, unavailableAudio map[string]bool) {
 	if content, ok := item["content"].([]any); ok {
 		for index, part := range content {
 			block, ok := part.(map[string]any)
-			if !ok || !unavailableFileImage(block, unavailable) {
+			if !ok || !unavailableFileImage(block, unavailableImages) {
 				continue
 			}
 			content[index] = map[string]any{"type": "input_text", "text": UnavailableImagePlaceholder}
@@ -3673,26 +4367,30 @@ func replaceUnavailableImagesInItem(item map[string]any, unavailable map[string]
 	}
 	for _, key := range []string{"output", "content_items"} {
 		if child, ok := item[key]; ok {
-			replaceUnavailableImagesInOutput(child, unavailable)
+			replaceUnavailableMediaInOutput(child, unavailableImages, unavailableAudio)
 		}
 	}
 }
 
-func replaceUnavailableImagesInOutput(value any, unavailable map[string]bool) {
+func replaceUnavailableMediaInOutput(value any, unavailableImages, unavailableAudio map[string]bool) {
 	switch typed := value.(type) {
 	case []any:
 		for index, part := range typed {
 			block, ok := part.(map[string]any)
-			if ok && unavailableFileImage(block, unavailable) {
+			if ok && unavailableFileImage(block, unavailableImages) {
 				typed[index] = map[string]any{"type": "input_text", "text": UnavailableImagePlaceholder}
 				continue
 			}
-			replaceUnavailableImagesInOutput(part, unavailable)
+			if ok && unavailableFileAudio(block, unavailableAudio) {
+				typed[index] = map[string]any{"type": "input_text", "text": UnavailableToolAudioPlaceholder}
+				continue
+			}
+			replaceUnavailableMediaInOutput(part, unavailableImages, unavailableAudio)
 		}
 	case map[string]any:
 		for _, key := range []string{"content", "output", "content_items"} {
 			if child, ok := typed[key]; ok {
-				replaceUnavailableImagesInOutput(child, unavailable)
+				replaceUnavailableMediaInOutput(child, unavailableImages, unavailableAudio)
 			}
 		}
 	}
@@ -3700,6 +4398,10 @@ func replaceUnavailableImagesInOutput(value any, unavailable map[string]bool) {
 
 func unavailableFileImage(block map[string]any, unavailable map[string]bool) bool {
 	return unavailable[fileImageID(block)]
+}
+
+func unavailableFileAudio(block map[string]any, unavailable map[string]bool) bool {
+	return unavailable[fileAudioID(block)]
 }
 
 // setResponseContentItemKind reclassifies a replaced message content item so
@@ -3912,9 +4614,9 @@ func responsesLiteInputItems(inputItems []any, tools []any, instructions string,
 	// thread or the payload changes the IDs.
 	prefixItems := []any{responsesLiteAdditionalToolsItem(tools, threadID)}
 	if strings.TrimSpace(instructions) != "" {
-		fragment := contextfrag.BaseInstructionsFragment{Text: strings.TrimSpace(instructions)}
+		fragment := contextfrag.BaseInstructionsFragment{Text: instructions}
 		prefixItems = append(prefixItems, responsesInputMessage{
-			ID:   responsesLiteItemID("msg", []byte(strings.TrimSpace(instructions)), threadID),
+			ID:   responsesLiteItemID("msg", []byte(instructions), threadID),
 			Type: "message",
 			Role: fragment.Role(),
 			Content: []responsesInputContent{{
@@ -3939,8 +4641,7 @@ func responsesLiteInputItems(inputItems []any, tools []any, instructions string,
 // text, and the top-level instructions field is cleared. The returned
 // instruction string is always empty when the item was prepended.
 func prependResponsesBaseInstructions(inputItems []any, instructions string, threadID string) ([]any, string) {
-	instructions = strings.TrimSpace(instructions)
-	if instructions == "" {
+	if strings.TrimSpace(instructions) == "" {
 		return inputItems, instructions
 	}
 	fragment := contextfrag.BaseInstructionsFragment{Text: instructions}
@@ -4389,7 +5090,7 @@ func uniqueNonEmptyResponseValues(values ...string) []string {
 
 func responsesInstructions(request *AgentRequest) string {
 	if request != nil && strings.TrimSpace(request.Instructions) != "" {
-		return strings.TrimSpace(request.Instructions)
+		return request.Instructions
 	}
 	return BaseInstructions
 }
@@ -4774,6 +5475,13 @@ func responsesHTTPError(providerName string, statusCode int, headers http.Header
 		// the usage-limit (#48174), usage-not-included and quota (#44492)
 		// branches alike, rather than only the usage-limit branch.
 		if errorBody, ok := decodeUsageLimitErrorBody(body); ok {
+			if errorBody.Code != nil {
+				// Rust #62329 classifies scoped spend limits before the generic
+				// quota arm and keeps them terminal even with Retry-After.
+				if apiErr := spendLimitError(strings.TrimSpace(*errorBody.Code), statusCode); apiErr != nil {
+					return apiErr
+				}
+			}
 			switch {
 			case errorBody.Type != nil && strings.TrimSpace(*errorBody.Type) == "usage_limit_reached":
 				return usageLimitReachedAPIError(statusCode, usageLimitEvidenceFromResponse(errorBody, headers))
@@ -4789,6 +5497,30 @@ func responsesHTTPError(providerName string, statusCode int, headers http.Header
 				return &codexapi.APIError{Kind: codexapi.ErrorQuotaExceeded, Status: statusCode, Message: message}
 			}
 		}
+		// Rust #65356: api_bridge maps a route-specific 429 that is not a usage
+		// limit to CodexErr::RetryLimit and keeps the provider reason. Go's
+		// retry-limit carrier is the retryable kind with the 429 attached, whose
+		// retry policy stays server-directed.
+		if payload.Error != nil && responseErrorCode(payload.Error) == string(codexapi.SubreasonRouteRateLimitExceeded) {
+			retryLimit := &codexapi.APIError{Kind: codexapi.ErrorRetryable, Status: statusCode, Message: message}
+			retryLimit = retryLimit.WithSubreason(codexapi.SubreasonRouteRateLimitExceeded)
+			if retryAfter, ok := responsesRequestedRetryAfter(headers, retryAfterReceivedAt); ok {
+				return retryLimit.WithRetryAfter(retryAfter)
+			}
+			return retryLimit
+		}
+	}
+	// Rust #65356: api_bridge keeps the unsupported-value provider reason on the
+	// InvalidRequest it builds for an HTTP 400, so turn analytics can separate it
+	// from other invalid requests.
+	if statusCode == http.StatusBadRequest && payload.Error != nil &&
+		strings.TrimSpace(payload.Error.Type) == "invalid_request_error" &&
+		responseErrorCode(payload.Error) == "unsupported_value" {
+		return (&codexapi.APIError{
+			Kind:    codexapi.ErrorInvalidRequest,
+			Status:  statusCode,
+			Message: bodyText,
+		}).WithSubreason(codexapi.SubreasonUnsupportedValue)
 	}
 	if message == "" {
 		message = http.StatusText(statusCode)
@@ -4812,9 +5544,60 @@ func responsesHTTPError(providerName string, statusCode int, headers http.Header
 	// access-program rejection becomes a typed terminal error that keeps the
 	// UnexpectedResponseError display, status and retry state untouched.
 	if kind := forbiddenProviderErrorKind(statusCode, body, headers); kind != "" {
+		if kind == codexapi.ErrorStrongSessionRequired {
+			// Rust #67964 sets the unexpected-response user message to the
+			// provider's own text and falls back to sign-in guidance when the
+			// body names none.
+			apiError.UserMessage = fallbackPolicyMessage(extractUnexpectedResponseErrorMessage(bodyText), StrongSessionGuidance)
+		}
 		return &codexapi.APIError{Kind: kind, Status: statusCode, Message: apiError.Error()}
 	}
+	// Rust #65570 (api_bridge.rs): a 403 whose provider code is
+	// `request_authorization_denied` keeps the ordinary unexpected-status error
+	// and only gains the subreason, so retries and the rendered message are
+	// unaffected.
+	if statusCode == http.StatusForbidden && requestAuthorizationDeniedCode(body) {
+		apiError.Subreason = codexapi.SubreasonRequestAuthorizationDenied
+	}
 	return apiError
+}
+
+// ErrorSubreason returns the producer-supplied diagnostic reason this response
+// recorded (Rust CodexErr::subreason).
+func (e *ResponsesAPIError) ErrorSubreason() codexapi.CodexErrorSubreason {
+	if e == nil {
+		return ""
+	}
+	return e.Subreason
+}
+
+// requestAuthorizationDeniedCode reports whether a 403 provider body carries the
+// `request_authorization_denied` code. Rust's api_bridge reads `body_code` from
+// `/detail/code` and then `/error/code` and requires that body code, so neither
+// an absent code nor the x-error-json identity header attributes the denial.
+// The read is tolerant of section shapes: a string `detail` message must not
+// hide a coded `error` object.
+func requestAuthorizationDeniedCode(body []byte) bool {
+	var payload any
+	if json.Unmarshal(body, &payload) != nil {
+		return false
+	}
+	root, ok := payload.(map[string]any)
+	if !ok {
+		return false
+	}
+	for _, section := range []string{"detail", "error"} {
+		object, ok := root[section].(map[string]any)
+		if !ok {
+			continue
+		}
+		code, ok := object["code"].(string)
+		if !ok || strings.TrimSpace(code) == "" {
+			continue
+		}
+		return code == "request_authorization_denied"
+	}
+	return false
 }
 
 // forbiddenProviderErrorKind classifies the 403 provider codes Rust maps to
@@ -4850,6 +5633,8 @@ func forbiddenProviderErrorKind(status int, body []byte, headers http.Header) co
 		return codexapi.ErrorWorkspaceAccessDenied
 	case "access_program_not_enabled":
 		return codexapi.ErrorAccessProgramNotEnabled
+	case "daybreak_red_strong_session_required":
+		return codexapi.ErrorStrongSessionRequired
 	}
 	return ""
 }
@@ -4869,6 +5654,10 @@ const (
 	ContentPolicyFallbackMessage = "The input was rejected by the content policy."
 	// AccessProgramNotEnabledFallbackMessage mirrors Rust #60476.
 	AccessProgramNotEnabledFallbackMessage = "The requested access program is not enabled."
+	// StrongSessionGuidance mirrors Rust #67964's STRONG_SESSION_GUIDANCE: the
+	// copy shown when a stronger sign-in is required and the provider says
+	// nothing more specific.
+	StrongSessionGuidance = "Sign in again with a passkey or SSO, then reconnect the app and retry."
 	// InferenceHookDeniedFallbackMessage mirrors Rust #60511.
 	InferenceHookDeniedFallbackMessage = "Your workspace inference hook blocked this request."
 	// AccessProgramUnsupportedFallbackMessage mirrors Rust #60481.
@@ -4883,11 +5672,11 @@ func fallbackPolicyMessage(message string, fallback string) string {
 }
 
 // responsesQuotaErrorCodes mirrors Rust #44492's HTTP 429 quota classification.
+// Rust #62329 moved the project and organization spend limits out of this arm
+// into their own scoped spend-limit errors.
 var responsesQuotaErrorCodes = map[string]bool{
 	"insufficient_quota":                true,
 	"credit_balance_exhausted":          true,
-	"organization_spend_limit_exceeded": true,
-	"project_spend_limit_exceeded":      true,
 	"organization_usage_limit_exceeded": true,
 }
 

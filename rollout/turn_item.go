@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"codex_core/codexapi"
 	"codex_core/session"
 	"codex_core/shell"
 	"codex_core/utils"
@@ -104,7 +105,11 @@ func (r *Recorder) appendPaginatedItem(item Item, now time.Time) error {
 		CreatedAt: now, ResponseID: item.ResponseID, Metadata: cloneAnyMap(item.Metadata),
 	}
 	for i := range item.Content {
-		sessionItem.Content = append(sessionItem.Content, session.ContentPart{Type: item.Content[i].Type, Text: item.Content[i].Text, ImageURL: item.Content[i].ImageURL, Detail: cloneStringPtr(item.Content[i].Detail)})
+		sessionItem.Content = append(sessionItem.Content, session.ContentPart{
+			Type: item.Content[i].Type, Text: item.Content[i].Text, ImageURL: item.Content[i].ImageURL,
+			FileID: item.Content[i].FileID, AudioURL: item.Content[i].AudioURL,
+			Detail: cloneStringPtr(item.Content[i].Detail),
+		})
 	}
 	// Additional-context tool outputs keep their ResponseItem shape and
 	// provenance instead of being rewritten as DynamicToolCall items.
@@ -144,6 +149,18 @@ func (r *Recorder) appendPaginatedItem(item Item, now time.Time) error {
 			TurnID:       sessionItemExactTurnID(&sessionItem),
 		}
 		return r.AppendLine(line)
+	}
+	if payload, ok := modelVisibleResponseItemRolloutPayload(&sessionItem); ok {
+		if err := r.AppendLine(Line{
+			Type:         "response_item",
+			Timestamp:    now.UTC().Format(time.RFC3339Nano),
+			Item:         payload,
+			ItemMetadata: responseItemHarnessMetadata(&sessionItem),
+			ItemID:       item.ID,
+			TurnID:       sessionItemExactTurnID(&sessionItem),
+		}); err != nil {
+			return err
+		}
 	}
 	raw, turnID, err := CoreTurnItemJSONFromSessionItem(&sessionItem)
 	if err != nil || len(raw) == 0 {
@@ -220,6 +237,10 @@ func PublicThreadItemJSONFromCore(raw json.RawMessage) (json.RawMessage, string,
 	case "McpToolCall":
 		populatePublicMCP(out, core)
 	case "ContextCompaction":
+	case "FunctionCallOutput":
+		out["name"] = anyString(core, "name")
+		out["namespace"] = nullableAny(core, "namespace")
+		out["output"] = firstAny(core, "output")
 	default:
 		return nil, "", "", fmt.Errorf("unsupported core turn item type %q", kind)
 	}
@@ -256,6 +277,8 @@ func existingPublicType(kind string) string {
 		return "sleep"
 	case "imagegeneration":
 		return "imageGeneration"
+	case "functioncalloutput":
+		return "functionCallOutput"
 	case "enteredreviewmode":
 		return "enteredReviewMode"
 	case "exitedreviewmode":
@@ -372,6 +395,8 @@ func publicTypeForCore(core map[string]any) string {
 		return "mcpToolCall"
 	case "ContextCompaction":
 		return "contextCompaction"
+	case "FunctionCallOutput":
+		return "functionCallOutput"
 	case "Extension":
 		switch anyString(core, "kind") {
 		case "clock.sleep":
@@ -530,6 +555,11 @@ func populateCoreImageGeneration(core map[string]any, item *session.Item, values
 	// Rust #57552: the backend-provided image generation id is persisted with
 	// the item and restored on resume.
 	copyOptional(core, "generation_id", firstAny(values, "generationId", "generation_id"))
+	// Rust #62871: per-image backend metadata is opaque JSON and stays on the
+	// item through the paginated rollout, resume, and legacy migration.
+	if metadata := codexapi.StoredImageMetadata(firstAny(values, "imageMetadata", "image_metadata")); len(metadata) > 0 {
+		core["image_metadata"] = metadata
+	}
 	// Rust #54398 `GeneratedImageRef::File`: a completed generation keeps its
 	// durable attachment reference instead of the inline result, and #54420
 	// keeps the observed local `input_images` (`Vec<ImageGenerationInputImage>`).
@@ -557,6 +587,10 @@ func populatePublicImageGeneration(out, core map[string]any) {
 	out["transparentBackground"] = nullableAny(core, "transparent_background", "transparentBackground")
 	out["generationId"] = nullableAny(core, "generation_id", "generationId")
 	copyOptional(out, "savedPath", firstAny(core, "saved_path", "savedPath"))
+	// Rust skips empty metadata (`skip_serializing_if = "Map::is_empty"`).
+	if metadata := codexapi.StoredImageMetadata(firstAny(core, "image_metadata", "imageMetadata")); len(metadata) > 0 {
+		out["imageMetadata"] = metadata
+	}
 	// Rust skips an empty `input_images` on both the extension item and the
 	// public surface (`#[serde(skip_serializing_if = "Vec::is_empty")]`, #54420).
 	if images := camelObjectSlice(firstAny(core, "input_images", "inputImages")); len(images) > 0 {
@@ -626,6 +660,7 @@ func populatePublicFileChange(out, core map[string]any) {
 func populateCoreMCP(core map[string]any, item *session.Item, values map[string]any) {
 	core["server"] = anyString(values, "server")
 	core["tool"] = firstNonEmptyString(anyString(values, "tool"), toolLeaf(item.Name))
+	copyOptional(core, "environmentId", firstAny(values, "environmentId", "environment_id"))
 	core["arguments"] = jsonValue(firstAny(values, "arguments", "input", "rawArguments", "raw_arguments"), nil)
 	appContext := mapFromAny(firstAny(values, "appContext", "app_context"))
 	copyOptional(core, "connectorId", firstNonNil(firstAny(values, "connectorId", "connector_id"), firstAny(appContext, "connectorId", "connector_id")))
@@ -649,6 +684,7 @@ func populateCoreMCP(core map[string]any, item *session.Item, values map[string]
 func populatePublicMCP(out, core map[string]any) {
 	out["server"] = anyString(core, "server")
 	out["tool"] = anyString(core, "tool")
+	out["environmentId"] = nullableAny(core, "environmentId", "environment_id")
 	out["status"] = camelEnum(anyString(core, "status"))
 	out["arguments"] = firstAny(core, "arguments")
 	connector := anyString(core, "connectorId", "connector_id")

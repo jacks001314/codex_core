@@ -206,6 +206,46 @@ type mcpStartupTestUpdate struct {
 	status MCPServerStartupState
 }
 
+// TestListStatusPaginationLimitsDiscoveryLikeRust covers Rust #61365: only the
+// servers on the requested page are started by a status listing.
+func TestListStatusPaginationLimitsDiscoveryLikeRust(t *testing.T) {
+	service := NewMCPService(&RuntimeConfig{Servers: map[string]ServerRegistration{
+		"alpha": {Config: ServerConfig{Command: "mcp-definitely-missing-alpha", Enabled: true, StartupTimeout: time.Second}},
+		"zeta":  {Config: ServerConfig{Command: "mcp-definitely-missing-zeta", Enabled: true, StartupTimeout: time.Second}},
+	}})
+	defer service.Close()
+
+	limit := uint32(1)
+	observed := []string{}
+	response, err := service.ListStatusCheckedWithObserver(&MCPListServerStatusParams{Limit: &limit}, func(name string, _ MCPServerStartupState, _ *string, _ error) {
+		observed = append(observed, name)
+	})
+	if err != nil || response == nil {
+		t.Fatalf("ListStatusCheckedWithObserver response=%#v err=%v", response, err)
+	}
+	if len(response.Data) != 1 || response.Data[0].effectiveName() != "alpha" {
+		t.Fatalf("page = %#v, want alpha only", response.Data)
+	}
+	if response.NextCursor == nil || *response.NextCursor != "1" {
+		t.Fatalf("next cursor = %v, want 1", response.NextCursor)
+	}
+	for _, name := range observed {
+		if name == "zeta" {
+			t.Fatalf("server outside the page was discovered: %#v", observed)
+		}
+	}
+	// The unpaginated listing discovers the server the first page skipped.
+	discovered := map[string]bool{}
+	if _, err := service.ListStatusCheckedWithObserver(&MCPListServerStatusParams{}, func(name string, _ MCPServerStartupState, _ *string, _ error) {
+		discovered[name] = true
+	}); err != nil {
+		t.Fatalf("unpaginated ListStatusCheckedWithObserver error = %v", err)
+	}
+	if !discovered["alpha"] || !discovered["zeta"] {
+		t.Fatalf("unpaginated discovery = %#v", discovered)
+	}
+}
+
 func TestListStatusCheckedInitializesServersConcurrently(t *testing.T) {
 	if os.Getenv("MCP_CONCURRENT_FAST_HELPER") == "1" {
 		runMCPHelperServer()
@@ -260,6 +300,45 @@ func TestListStatusCheckedInitializesServersConcurrently(t *testing.T) {
 	}
 	if !reflect.DeepEqual(states, map[string]MCPServerStartupState{"fast": MCPServerReady, "slow": MCPServerFailed}) {
 		t.Fatalf("states = %#v", states)
+	}
+}
+
+func TestListStatusCheckedConvergesAtConfiguredStartupTimeoutLikeRust(t *testing.T) {
+	if os.Getenv("MCP_CONCURRENT_FAST_HELPER") == "1" {
+		runMCPHelperServer()
+		return
+	}
+	releaseFile := filepath.Join(t.TempDir(), "never-release")
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatalf("Executable() error = %v", err)
+	}
+	service := NewMCPService(&RuntimeConfig{Servers: map[string]ServerRegistration{
+		"blocked": {Config: ServerConfig{
+			Command: executable,
+			Args:    []string{"-test.run=TestListStatusCheckedConvergesAtConfiguredStartupTimeoutLikeRust", "--"},
+			Env: map[string]string{
+				"MCP_CONCURRENT_FAST_HELPER":   "1",
+				"MCP_OPTIONAL_STARTUP_BARRIER": "1",
+				"MCP_CONCURRENT_RELEASE_FILE":  releaseFile,
+			},
+			Enabled: true, StartupTimeout: 75 * time.Millisecond,
+		}},
+	}})
+	defer service.Close()
+
+	started := time.Now()
+	response, err := service.ListStatusChecked(&MCPListServerStatusParams{
+		Detail: &MCPServerStatusDetail{Mode: MCPServerStatusDetailFull},
+	})
+	if err != nil || response == nil {
+		t.Fatalf("ListStatusChecked() response=%#v error=%v", response, err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("blocking MCP startup took %s, want configured-timeout convergence", elapsed)
+	}
+	if len(response.Data) != 1 || response.Data[0].State != MCPServerFailed {
+		t.Fatalf("startup response = %#v, want one failed server", response.Data)
 	}
 }
 
@@ -917,13 +996,15 @@ func TestMCPOAuthAndContentJSONShape(t *testing.T) {
 
 func TestMCPParamsMarshalRustV2Shape(t *testing.T) {
 	threadID := "thread-live"
+	environmentID := "env-b"
 	timeoutSecs := uint64(30)
 	encodedLogin, err := json.Marshal(MCPServerOauthLoginParams{
-		Name:        "canonical",
-		ServerName:  "legacy",
-		ThreadID:    &threadID,
-		Scopes:      []string{"read"},
-		TimeoutSecs: &timeoutSecs,
+		Name:          "canonical",
+		ServerName:    "legacy",
+		EnvironmentID: &environmentID,
+		ThreadID:      &threadID,
+		Scopes:        []string{"read"},
+		TimeoutSecs:   &timeoutSecs,
 	})
 	if err != nil {
 		t.Fatalf("Marshal oauth params returned error: %v", err)
@@ -932,11 +1013,18 @@ func TestMCPParamsMarshalRustV2Shape(t *testing.T) {
 	if err := json.Unmarshal(encodedLogin, &loginPayload); err != nil {
 		t.Fatalf("Unmarshal oauth params returned error: %v", err)
 	}
-	if loginPayload["name"] != "canonical" || loginPayload["threadId"] != "thread-live" || loginPayload["timeoutSecs"] != float64(30) {
+	if loginPayload["name"] != "canonical" || loginPayload["environmentId"] != "env-b" || loginPayload["threadId"] != "thread-live" || loginPayload["timeoutSecs"] != float64(30) {
 		t.Fatalf("oauth params payload = %#v", loginPayload)
 	}
 	if _, ok := loginPayload["serverName"]; ok {
 		t.Fatalf("legacy serverName should not be emitted: %#v", loginPayload)
+	}
+	encodedLocalLogin, err := json.Marshal(MCPServerOauthLoginParams{Name: "canonical"})
+	if err != nil {
+		t.Fatalf("Marshal local oauth params returned error: %v", err)
+	}
+	if strings.Contains(string(encodedLocalLogin), "environmentId") {
+		t.Fatalf("local oauth params gained an environment scope: %s", encodedLocalLogin)
 	}
 	dcr := MCPServerOauthClientRegistrationDcr
 	encodedLoginWithRegistration, err := json.Marshal(MCPServerOauthLoginParams{

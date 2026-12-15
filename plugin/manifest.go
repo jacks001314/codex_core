@@ -1,17 +1,24 @@
 package plugin
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
 	AgentPluginManifestRelativePath = "plugin.json"
 	AgentPluginSchemaURI            = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
 	agentPluginSchemaPrefix         = "https://agent-plugins.org/schemas/"
+	// Rust core-plugins/src/manifest.rs keeps at most three starter prompts and
+	// drops any prompt longer than 512 characters.
+	maxPluginDefaultPromptCount = 3
+	maxPluginDefaultPromptRunes = 512
 )
 
 var legacyPluginManifestRelativePaths = []string{
@@ -152,6 +159,39 @@ func parsePluginManifestAtRoot(pluginRoot string, cache *manifestCache) (*resolv
 	return cache.parse(pluginRoot, path, data, overlayPath, overlay, parse)
 }
 
+// normalizePluginManifestDefaultPrompts mirrors Rust's
+// RawPluginManifestDefaultPrompt normalization: every prompt collapses its
+// internal whitespace, entries that are empty or longer than 512 characters are
+// dropped, and at most three prompts survive. Only plugin manifests normalize
+// the value; catalog payloads that already carry an interface are passed
+// through unchanged.
+func normalizePluginManifestDefaultPrompts(manifest *pluginManifestFile) {
+	if manifest == nil || manifest.Interface == nil {
+		return
+	}
+	prompts := manifest.Interface.DefaultPrompt
+	if len(prompts) == 0 {
+		manifest.Interface.DefaultPrompt = nil
+		return
+	}
+	normalized := make([]string, 0, min(len(prompts), maxPluginDefaultPromptCount))
+	for _, prompt := range prompts {
+		if len(normalized) >= maxPluginDefaultPromptCount {
+			break
+		}
+		collapsed := strings.Join(strings.Fields(prompt), " ")
+		if collapsed == "" || utf8.RuneCountInString(collapsed) > maxPluginDefaultPromptRunes {
+			continue
+		}
+		normalized = append(normalized, collapsed)
+	}
+	if len(normalized) == 0 {
+		manifest.Interface.DefaultPrompt = nil
+		return
+	}
+	manifest.Interface.DefaultPrompt = normalized
+}
+
 func parseResolvedPluginManifest(pluginRoot string, path string, data []byte, overlayPath string, overlay []byte, isAgentPlugin bool) (*resolvedPluginManifest, error) {
 	if isAgentPlugin {
 		manifest, err := parseAgentPluginManifest(pluginRoot, data, overlayPath, overlay)
@@ -167,6 +207,10 @@ func parseResolvedPluginManifest(pluginRoot string, path string, data []byte, ov
 	manifest.ManifestPath = path
 	manifest.SkillsPath = filepath.Join(pluginRoot, "skills")
 	manifest.MCPServersPath = filepath.Join(pluginRoot, ".mcp.json")
+	if err := parsePluginManifestHooks(&manifest); err != nil {
+		return nil, err
+	}
+	normalizePluginManifestDefaultPrompts(&manifest)
 	return &resolvedPluginManifest{Path: path, Kind: pluginManifestLegacy, Manifest: manifest}, nil
 }
 
@@ -241,10 +285,19 @@ func parseAgentPluginManifest(pluginRoot string, data []byte, overlayPath string
 		if extension.Interface != nil {
 			manifest.Interface = extension.Interface
 		}
+		// Rust #65316: an agent plugin declares hooks through its Codex
+		// extension; the Agent Plugins manifest itself has no hook field.
+		if err := parsePluginManifestHooks(extension); err != nil {
+			return pluginManifestFile{}, err
+		}
+		manifest.hookPaths = extension.hookPaths
+		manifest.inlineHooks = extension.inlineHooks
+		manifest.hooksDeclared = extension.hooksDeclared
 		manifest.Apps = cloneAppSummaries(extension.Apps)
 		manifest.AppTemplates = cloneAppTemplateSummaries(firstPluginManifestAppTemplates(extension))
 		manifest.OnboardingSkill = firstNonEmpty(extension.OnboardingSkill, manifest.OnboardingSkill)
 	}
+	normalizePluginManifestDefaultPrompts(&manifest)
 	return manifest, nil
 }
 
@@ -278,4 +331,60 @@ func trimmedAgentAuthorName(author *rawAgentPluginAuthor) string {
 		return ""
 	}
 	return trimmedStringPtrValue(author.Name)
+}
+
+// parsePluginManifestHooks reads the manifest's declared hook bundle
+// (Rust #65316 PluginManifestPaths.hooks). The field is an untagged enum: a list
+// of relative JSON paths, or a list of inline hook files shaped like hooks.json.
+// Mixing both, or an empty entry, is a manifest error; a missing entry leaves
+// the conventional hooks/hooks.json discovery in charge.
+func parsePluginManifestHooks(manifest *pluginManifestFile) error {
+	if manifest == nil {
+		return nil
+	}
+	raw := bytes.TrimSpace(manifest.Hooks)
+	manifest.Hooks = nil
+	manifest.hookPaths = nil
+	manifest.inlineHooks = nil
+	manifest.hooksDeclared = false
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var entries []json.RawMessage
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return errors.New("plugin hooks must be a list of paths or inline hook files")
+	}
+	// An explicit empty list declares "no hooks"; it must not fall back to the
+	// conventional hooks/hooks.json bundle.
+	manifest.hooksDeclared = true
+	paths := make([]string, 0, len(entries))
+	inline := make([]json.RawMessage, 0, len(entries))
+	for _, entry := range entries {
+		trimmed := bytes.TrimSpace(entry)
+		if len(trimmed) == 0 {
+			return errors.New("plugin hooks entries must not be empty")
+		}
+		switch trimmed[0] {
+		case '"':
+			var value string
+			if err := json.Unmarshal(trimmed, &value); err != nil {
+				return errors.New("plugin hook paths must be strings")
+			}
+			value = strings.TrimSpace(value)
+			if value == "" {
+				return errors.New("plugin hook paths must not be empty")
+			}
+			paths = append(paths, value)
+		case '{':
+			inline = append(inline, append(json.RawMessage(nil), trimmed...))
+		default:
+			return errors.New("plugin hooks must be paths or inline hook files")
+		}
+	}
+	if len(paths) > 0 && len(inline) > 0 {
+		return errors.New("plugin hooks must be either paths or inline hook files, not both")
+	}
+	manifest.hookPaths = paths
+	manifest.inlineHooks = inline
+	return nil
 }

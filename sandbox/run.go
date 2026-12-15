@@ -21,6 +21,20 @@ var (
 	ErrPlatformSandboxUnsupported = errors.New("platform sandbox unsupported")
 )
 
+// LinuxSandboxPIDNamespace is the trusted startup-only PID namespace policy
+// re-exported so callers outside this package never import the helper directly.
+type LinuxSandboxPIDNamespace = linuxsandbox.LinuxSandboxPIDNamespace
+
+// LinuxSandboxCommandArgsOptions is the resolved Linux helper argv surface.
+type LinuxSandboxCommandArgsOptions = linuxsandbox.LinuxSandboxCommandArgsOptions
+
+const (
+	// LinuxSandboxPIDNamespaceIsolate is the default PID isolation mode.
+	LinuxSandboxPIDNamespaceIsolate = linuxsandbox.LinuxSandboxPIDNamespaceIsolate
+	// LinuxSandboxPIDNamespaceInherit reuses the caller's PID namespace.
+	LinuxSandboxPIDNamespaceInherit = linuxsandbox.LinuxSandboxPIDNamespaceInherit
+)
+
 type CommandRunRequest struct {
 	PermissionProfile             string
 	ResolvedPermissionProfile     *PermissionProfile
@@ -49,26 +63,41 @@ type CommandRunRequest struct {
 	// (Rust #42716). Empty keeps symlinked writable roots rejected.
 	AllowedSymlinkedCodexHome string
 	ManagedNetworkJSON        string
-	CodexLinuxSandboxExe      string
-	ConfigOverrides           []string
-	Command                   []string
+	// TransparentTCP mirrors the executor's trusted
+	// `--linux-sandbox-transparent-tcp` startup option (Rust #61372). It is
+	// applied only when the launch also has a managed network.
+	TransparentTCP bool
+	// LinuxSandboxPIDNamespace mirrors the executor's trusted startup-only
+	// `--linux-sandbox-pid-namespace` option (Rust #47989). It is never derived
+	// from repository config, a command environment or a sandbox state payload.
+	LinuxSandboxPIDNamespace linuxsandbox.LinuxSandboxPIDNamespace
+	CodexLinuxSandboxExe     string
+	ConfigOverrides          []string
+	Command                  []string
 }
 
 type CommandRunPlan struct {
-	Command                 []string
-	CWD                     string
-	CommandCWD              string
-	WorkspaceRoots          []string
-	SandboxType             SandboxType
-	PermissionProfileID     string
-	PermissionProfile       *PermissionProfile
-	PermissionProfileJSON   string
-	CodexLinuxSandboxExe    string
-	UseLegacyLandlock       bool
-	AllowNetworkForProxy    bool
-	ManagedNetworkJSON      string
-	RequiresPlatformSandbox bool
-	UnsupportedReason       string
+	Command                  []string
+	CWD                      string
+	CommandCWD               string
+	WorkspaceRoots           []string
+	SandboxType              SandboxType
+	PermissionProfileID      string
+	PermissionProfile        *PermissionProfile
+	PermissionProfileJSON    string
+	CodexLinuxSandboxExe     string
+	UseLegacyLandlock        bool
+	AllowNetworkForProxy     bool
+	ManagedNetworkJSON       string
+	TransparentTCP           bool
+	LinuxSandboxPIDNamespace linuxsandbox.LinuxSandboxPIDNamespace
+	RequiresPlatformSandbox  bool
+	UnsupportedReason        string
+	// PermissionEntryCount is the helper policy's entry count measured the
+	// way Rust sandboxing::launch::PreparedLaunchPolicy::resolve records
+	// permission_entries: after materializing project roots and before the
+	// minimal and runtime read grants are appended.
+	PermissionEntryCount int
 }
 
 // SandboxState is the opaque sandbox policy an MCP host forwards from tool-call
@@ -177,8 +206,14 @@ func BuildCommandRunPlan(req *CommandRunRequest) (*CommandRunPlan, error) {
 		UseLegacyLandlock:    req.UseLegacyLandlock,
 		AllowNetworkForProxy: req.AllowNetworkForProxy,
 		ManagedNetworkJSON:   strings.TrimSpace(req.ManagedNetworkJSON),
+		TransparentTCP:       req.TransparentTCP,
 		CodexLinuxSandboxExe: cleanRunPath(req.CodexLinuxSandboxExe),
 	}
+	normalizedPIDNamespace, err := linuxsandbox.ParseLinuxSandboxPIDNamespace(string(req.LinuxSandboxPIDNamespace))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidSandboxRunRequest, err)
+	}
+	plan.LinuxSandboxPIDNamespace = normalizedPIDNamespace
 	var unsupported []string
 	var sandboxState *SandboxState
 	permissionUnsupportedAdded := false
@@ -250,9 +285,6 @@ func BuildCommandRunPlan(req *CommandRunRequest) (*CommandRunPlan, error) {
 			plan.CodexLinuxSandboxExe = cleanRunPath(sandboxState.CodexLinuxSandboxExe)
 		}
 	}
-	if err := applySandboxStateOverrides(plan, req); err != nil {
-		return nil, err
-	}
 	if req.WorkspaceRoots != nil && plan.PermissionProfile != nil && !plan.PermissionProfile.Disabled {
 		materialized, materializeErr := MaterializePermissionProfileWorkspaceRoots(plan.PermissionProfile, plan.CWD, req.WorkspaceRoots)
 		if materializeErr != nil {
@@ -264,6 +296,12 @@ func BuildCommandRunPlan(req *CommandRunRequest) (*CommandRunPlan, error) {
 		}
 		plan.PermissionProfile = materialized
 		plan.PermissionProfileJSON = profileJSON
+		plan.PermissionEntryCount = permissionEntryCount(profileJSON)
+	}
+	// Rust adds the runtime read grants after measuring permission_entries, so
+	// the measurement stays on the pre-grant policy.
+	if err := applySandboxStateOverrides(plan, req); err != nil {
+		return nil, err
 	}
 	if !platformSupportsPermissionProfileSandbox() && plan.PermissionProfile != nil && !plan.PermissionProfile.Disabled && !permissionUnsupportedAdded {
 		unsupported = append(unsupported, "sandbox state")
@@ -280,22 +318,30 @@ func BuildCommandRunPlan(req *CommandRunRequest) (*CommandRunPlan, error) {
 		plan.RequiresPlatformSandbox = true
 		plan.UnsupportedReason = strings.Join(unsupported, ", ")
 	} else if runtime.GOOS == "linux" && plan.PermissionProfile != nil && !plan.PermissionProfile.Disabled {
+		// Rust #62215: resolve the effective backend once so the WSL1 gate and
+		// the helper argv cannot disagree about bubblewrap versus legacy Landlock.
+		linuxMode := linuxsandbox.ResolveLinuxSandboxMode(plan.UseLegacyLandlock, plan.AllowNetworkForProxy || strings.TrimSpace(plan.ManagedNetworkJSON) != "")
+		if err := EnsureLinuxSandboxModeSupportedOnWSL1(linuxMode, plan.PermissionProfile, utils.IsWSL1()); err != nil {
+			return nil, err
+		}
 		profileJSON, err := linuxPermissionProfileJSONForPlan(plan)
 		if err != nil {
 			return nil, err
 		}
-		wrapped, err := CreateLinuxSandboxCommandArgsForPermissionProfileJSONWithSandboxExeAndManagedNetwork(
-			plan.CodexLinuxSandboxExe,
-			plan.Command,
-			planCommandCWD(plan),
-			profileJSON,
-			plan.CWD,
-			plan.UseLegacyLandlock,
-			plan.AllowNetworkForProxy,
-			plan.ManagedNetworkJSON,
-		)
+		wrapped, err := linuxsandbox.CreateCommandArgsForLinuxSandbox(linuxsandbox.LinuxSandboxCommandArgsOptions{
+			SandboxExe:           plan.CodexLinuxSandboxExe,
+			Command:              plan.Command,
+			CommandCWD:           planCommandCWD(plan),
+			ProfileJSON:          profileJSON,
+			SandboxPolicyCWD:     plan.CWD,
+			UseLegacyLandlock:    plan.UseLegacyLandlock,
+			AllowNetworkForProxy: plan.AllowNetworkForProxy,
+			ManagedNetworkJSON:   plan.ManagedNetworkJSON,
+			TransparentTCP:       plan.TransparentTCP,
+			PIDNamespace:         plan.LinuxSandboxPIDNamespace,
+		})
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %v", ErrInvalidSandboxRunRequest, err)
 		}
 		plan.Command = wrapped
 		plan.SandboxType = SandboxTypeLinuxSeccomp
@@ -440,6 +486,21 @@ func parseSandboxStateJSON(raw string) (*SandboxState, error) {
 		return nil, fmt.Errorf("%w: sandbox state cwd is not native to this host", ErrInvalidSandboxRunRequest)
 	}
 	return &state, nil
+}
+
+// permissionEntryCount counts the file system entries of a serialized runtime
+// permission profile, the Go equivalent of
+// FileSystemSandboxPolicy::entries.len() at the Rust recording point.
+func permissionEntryCount(profileJSON string) int {
+	var profile struct {
+		FileSystem struct {
+			Entries []json.RawMessage `json:"entries"`
+		} `json:"file_system"`
+	}
+	if err := json.Unmarshal([]byte(profileJSON), &profile); err != nil {
+		return 0
+	}
+	return len(profile.FileSystem.Entries)
 }
 
 func applySandboxStateOverrides(plan *CommandRunPlan, req *CommandRunRequest) error {
@@ -649,6 +710,38 @@ type rustPermissionFilesystemPath struct {
 type rustPermissionFilesystemSpecial struct {
 	Kind    string  `json:"kind"`
 	Subpath *string `json:"subpath"`
+}
+
+func (p rustPermissionFilesystemSpecial) MarshalJSON() ([]byte, error) {
+	if p.Subpath == nil {
+		return json.Marshal(struct {
+			Kind string `json:"kind"`
+		}{Kind: p.Kind})
+	}
+	return json.Marshal(struct {
+		Kind    string  `json:"kind"`
+		Subpath *string `json:"subpath"`
+	}{Kind: p.Kind, Subpath: p.Subpath})
+}
+
+func (p rustPermissionFilesystemPath) MarshalJSON() ([]byte, error) {
+	switch p.Type {
+	case "special":
+		return json.Marshal(struct {
+			Type  string                          `json:"type"`
+			Value rustPermissionFilesystemSpecial `json:"value"`
+		}{Type: p.Type, Value: p.Value})
+	case "glob_pattern":
+		return json.Marshal(struct {
+			Type    string `json:"type"`
+			Pattern string `json:"pattern"`
+		}{Type: p.Type, Pattern: p.Pattern})
+	default:
+		return json.Marshal(struct {
+			Type string `json:"type"`
+			Path string `json:"path"`
+		}{Type: p.Type, Path: p.Path})
+	}
 }
 
 func (r rustPermissionProfileWire) toPermissionProfile() (*PermissionProfile, error) {
@@ -899,6 +992,12 @@ func rustPermissionProfileWireFromPermissionProfile(profile *PermissionProfile) 
 		network = string(NetworkEnabled)
 	}
 	policy := profile.LegacySandboxPolicy()
+	if policy.Kind == "external-sandbox" {
+		// Rust's PermissionProfile::External serializes as its own wire type;
+		// treating it as a managed restricted policy would misreport the
+		// enforcement boundary to executors.
+		return rustPermissionProfileWire{Type: "external", Network: network}
+	}
 	if policy.HasFullDiskWriteAccess() && !profile.HasDenyReadEntries() {
 		return rustPermissionProfileWire{
 			Type:    "managed",
@@ -951,12 +1050,18 @@ func rustPermissionProfileWireFromPermissionProfile(profile *PermissionProfile) 
 		}
 		addSpecial(FileSystemAccessRead, "project_roots", ".git")
 		addSpecial(FileSystemAccessRead, "project_roots", ".agents")
+		addSpecial(FileSystemAccessRead, "project_roots", ".codex")
 		addSpecial(FileSystemAccessRead, "project_roots", ".gcode")
 		// Rust #48176: `.aws` joins the default read-only project-root
 		// metadata subpaths (`FileSystemSandboxPolicy::restricted`).
 		addSpecial(FileSystemAccessRead, "project_roots", ".aws")
 		for _, root := range policy.WritableRoots {
 			addPath(FileSystemAccessWrite, root)
+			// Literal writable roots outside the project-root list still get the
+			// same generated read-only metadata children in Rust #64164.
+			for _, name := range compactFileSystemMetadataNames {
+				addPath(FileSystemAccessRead, filepath.Join(root, name))
+			}
 		}
 	default:
 		addSpecial(FileSystemAccessRead, "root", "")
@@ -1333,6 +1438,38 @@ func CreateLinuxSandboxCommandArgsForPermissionProfileJSONWithSandboxExeAndManag
 	managedNetworkJSON string,
 ) ([]string, error) {
 	args, err := linuxsandbox.CreateCommandArgsWithSandboxExeAndManagedNetwork(sandboxExe, command, commandCWD, profileJSON, sandboxPolicyCWD, useLegacyLandlock, allowNetworkForProxy, managedNetworkJSON)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidSandboxRunRequest, err)
+	}
+	return args, nil
+}
+
+// CreateLinuxSandboxCommandArgsForPermissionProfileJSONWithSandboxExeManagedNetworkAndTransparentTCP
+// is the transparent-TCP variant of
+// CreateLinuxSandboxCommandArgsForPermissionProfileJSONWithSandboxExeAndManagedNetwork.
+func CreateLinuxSandboxCommandArgsForPermissionProfileJSONWithSandboxExeManagedNetworkAndTransparentTCP(
+	sandboxExe string,
+	command []string,
+	commandCWD string,
+	profileJSON string,
+	sandboxPolicyCWD string,
+	useLegacyLandlock bool,
+	allowNetworkForProxy bool,
+	managedNetworkJSON string,
+	transparentTCP bool,
+) ([]string, error) {
+	args, err := linuxsandbox.CreateCommandArgsWithSandboxExeAndManagedNetworkAndTransparentTCP(sandboxExe, command, commandCWD, profileJSON, sandboxPolicyCWD, useLegacyLandlock, allowNetworkForProxy, managedNetworkJSON, transparentTCP)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidSandboxRunRequest, err)
+	}
+	return args, nil
+}
+
+// CreateLinuxSandboxCommandArgsForLinuxSandboxOptions builds the helper argv
+// from resolved launch options, including the trusted startup-only PID
+// namespace policy (Rust #47989).
+func CreateLinuxSandboxCommandArgsForLinuxSandboxOptions(opts linuxsandbox.LinuxSandboxCommandArgsOptions) ([]string, error) {
+	args, err := linuxsandbox.CreateCommandArgsForLinuxSandbox(opts)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidSandboxRunRequest, err)
 	}

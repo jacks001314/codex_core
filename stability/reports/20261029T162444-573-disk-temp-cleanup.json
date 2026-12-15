@@ -1,0 +1,61 @@
+{
+  "name": "disk-temp-cleanup",
+  "started_at": "2026-10-29T16:24:44.5736651+08:00",
+  "ended_at": "2026-10-29T16:24:44.5754868+08:00",
+  "env": {
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows",
+    "rollout": "C:\\Users\\huoga\\AppData\\Local\\Temp\\TestDiskTempCleanup2777998572\\001\\sessions\\2026\\10\\29\\rollout-2026-10-29T00-00-00-thread-temp-cleanup.jsonl",
+    "temp_files_after": "1"
+  },
+  "metrics": {
+    "disk.temp_files_after": 1,
+    "disk.total_bytes_after": 350
+  },
+  "disk": [
+    {
+      "at": "2026-10-29T16:24:44.5748725+08:00",
+      "root": "C:\\Users\\huoga\\AppData\\Local\\Temp\\TestDiskTempCleanup2777998572\\001",
+      "total_bytes": 350,
+      "files": 4,
+      "wal_bytes": 0,
+      "shm_bytes": 0,
+      "temp_files": 1,
+      "temp_bytes": 20
+    }
+  ],
+  "checks": [
+    {
+      "name": "disk.temp_cleanup.stale_removed",
+      "passed": true,
+      "detail": "path=C:\\Users\\huoga\\AppData\\Local\\Temp\\TestDiskTempCleanup2777998572\\001\\sessions\\2026\\10\\29\\rollout-compress-stale.tmp"
+    },
+    {
+      "name": "disk.temp_cleanup.fresh_kept",
+      "passed": true,
+      "detail": "path=C:\\Users\\huoga\\AppData\\Local\\Temp\\TestDiskTempCleanup2777998572\\001\\sessions\\2026\\10\\29\\rollout-compress-fresh.tmp"
+    },
+    {
+      "name": "disk.temp_cleanup.rollout_compressed",
+      "passed": true,
+      "detail": "path=C:\\Users\\huoga\\AppData\\Local\\Temp\\TestDiskTempCleanup2777998572\\001\\sessions\\2026\\10\\29\\rollout-2026-10-29T00-00-00-thread-temp-cleanup.jsonl.zst"
+    },
+    {
+      "name": "disk.temp_cleanup.source_removed",
+      "passed": true,
+      "detail": "path=C:\\Users\\huoga\\AppData\\Local\\Temp\\TestDiskTempCleanup2777998572\\001\\sessions\\2026\\10\\29\\rollout-2026-10-29T00-00-00-thread-temp-cleanup.jsonl"
+    },
+    {
+      "name": "disk.temp_cleanup.temp_files",
+      "passed": false,
+      "detail": "temp_files=1 budget=0"
+    },
+    {
+      "name": "disk.temp_cleanup.wal",
+      "passed": true,
+      "detail": "wal=0 budget=67108864"
+    }
+  ],
+  "passed": false
+}

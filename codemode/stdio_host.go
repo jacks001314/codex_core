@@ -32,12 +32,20 @@ type stdioHostServer struct {
 	enforceSessions bool
 	nextDelegate    atomic.Int64
 	wg              sync.WaitGroup
+	// toolPreloads are the trusted host helpers each cell installs when its
+	// catalog exposes the matching nested tool (Rust #62430 HostState).
+	toolPreloads     []tool.CodeModeToolPreload
+	sessionHeartbeat func(SessionID, uint32)
 }
 
 type codemodeHostOptions struct {
+	sessionHeartbeat func(SessionID, uint32)
 	// enforceSessionDelegateLimits mirrors the structured gRPC service, where
 	// each session owns a callback budget in addition to the shared host budget.
 	enforceSessionDelegateLimits bool
+	// toolPreloads are the trusted helpers this host installs in every session
+	// (Rust #62430 run_stdio_with_tool_preloads).
+	toolPreloads []tool.CodeModeToolPreload
 }
 
 type activeCellKey struct {
@@ -61,13 +69,19 @@ type delegateHostResult struct {
 }
 
 func RunStdioHost(ctx context.Context, stdin io.Reader, stdout io.Writer) error {
+	return RunStdioHostWithToolPreloads(ctx, stdin, stdout, nil)
+}
+
+// RunStdioHostWithToolPreloads serves the stdio protocol with the host's trusted
+// tool helpers, mirroring Rust #62430 run_stdio_with_tool_preloads.
+func RunStdioHostWithToolPreloads(ctx context.Context, stdin io.Reader, stdout io.Writer, preloads []ToolPreload) error {
 	reader := NewFramedReader(stdin)
 	writer := NewFramedWriter(stdout)
 	return runCodemodeHost(
 		ctx,
 		func(message *ClientToHost) (bool, error) { return reader.Read(message) },
 		func(message any) error { return writer.Write(message) },
-		codemodeHostOptions{},
+		codemodeHostOptions{toolPreloads: toolPreloadsForHost(preloads)},
 	)
 }
 
@@ -84,7 +98,9 @@ func runCodemodeHost(ctx context.Context, read func(*ClientToHost) (bool, error)
 		requests: map[RequestID]*stdioHostRequest{}, pending: map[DelegateRequestID]chan delegateHostResult{},
 		pendingSession: map[SessionID]int{}, activeCells: map[activeCellKey]struct{}{},
 		delegateLimit: LegacyMaxPendingDelegateCalls, activeCellLimit: MaxActiveCells,
-		enforceSessions: options.enforceSessionDelegateLimits,
+		enforceSessions:  options.enforceSessionDelegateLimits,
+		toolPreloads:     options.toolPreloads,
+		sessionHeartbeat: options.sessionHeartbeat,
 	}
 	if err := host.negotiate(); err != nil {
 		return err
@@ -136,7 +152,7 @@ func (h *stdioHostServer) negotiate() error {
 	// Rust #48123: the host advertises the supported optional capabilities the
 	// client asked for, and rejects a required capability it cannot provide.
 	supported := CapabilitySet{}
-	for _, name := range []string{SessionCellExecutionResourceLimitsCapability, YieldObservationCapability, LargeDelegateCapacityCapability} {
+	for _, name := range []string{SessionCellExecutionResourceLimitsCapability, YieldObservationCapability, LargeDelegateCapacityCapability, ToolCatalogCapability} {
 		if capability, err := NewCapability(name); err == nil {
 			supported = append(supported, capability)
 		}
@@ -209,12 +225,15 @@ func (h *stdioHostServer) handleRequest(ctx context.Context, id RequestID, reque
 		_, active := h.sessions[request.SessionID]
 		_, reused := h.seen[request.SessionID]
 		if !active && !reused {
-			session := newStdioHostSession(h, request.SessionID)
+			session := newStdioHostSession(h, request.SessionID, request.MCPResultDedup != nil && *request.MCPResultDedup)
 			if request.OutputTruncation != nil {
 				session.outputTruncation = *request.OutputTruncation
 			}
 			h.sessions[request.SessionID] = session
 			h.seen[request.SessionID] = struct{}{}
+			if h.sessionHeartbeat != nil {
+				h.sessionHeartbeat(request.SessionID, request.HeartbeatIntervalSeconds)
+			}
 		}
 		h.mu.Unlock()
 		if active || reused {
@@ -236,6 +255,11 @@ func (h *stdioHostServer) handleRequest(ctx context.Context, id RequestID, reque
 			_ = h.write(HostOperationResponse(id, ResultErr[HostResponse]("invalid code-mode execute request: "+err.Error())))
 			return
 		}
+		definitions, err := session.resolveHostCatalog(request.Request)
+		if err != nil {
+			_ = h.write(HostOperationResponse(id, ResultErr[HostResponse](err.Error())))
+			return
+		}
 		cellID := session.nextCellID()
 		if !h.reserveActiveCell(request.SessionID, cellID) {
 			_ = h.write(HostOperationResponse(id, ResultErr[HostResponse]("code-mode host has too many active cells")))
@@ -245,7 +269,7 @@ func (h *stdioHostServer) handleRequest(ctx context.Context, id RequestID, reque
 			h.releaseActiveCell(request.SessionID, cellID)
 			return
 		}
-		response := session.execute(ctx, cellID, request.Request, yield)
+		response := session.execute(ctx, cellID, request.Request, definitions, yield)
 		_ = h.write(InitialResponse(id, ResultOK(response)))
 		if response.Variant != "Yielded" {
 			h.releaseActiveCell(request.SessionID, cellID)
@@ -279,6 +303,9 @@ func (h *stdioHostServer) handleRequest(ctx context.Context, id RequestID, reque
 		h.mu.Lock()
 		session := h.sessions[request.SessionID]
 		delete(h.sessions, request.SessionID)
+		if h.sessionHeartbeat != nil {
+			h.sessionHeartbeat(request.SessionID, 0)
+		}
 		h.releaseSessionActiveCellsLocked(request.SessionID)
 		h.mu.Unlock()
 		if session == nil {
@@ -469,20 +496,30 @@ type stdioHostSession struct {
 	// session/open. Server mode bounds every observation with its own budget;
 	// client mode returns raw output for the caller to truncate (Rust #57272).
 	outputTruncation OutputTruncation
+	// mcpResultDedup records whether text() omits a duplicate MCP text fallback
+	// (Rust #63540); it is captured when the session opens.
+	mcpResultDedup bool
+	// catalogMu guards the session-local tool-catalog revision (Rust #61846).
+	catalogMu       sync.Mutex
+	catalogRevision uint64
+	catalogTools    []ProtocolToolDefinition
 }
 
-func newStdioHostSession(host *stdioHostServer, id SessionID) *stdioHostSession {
+func newStdioHostSession(host *stdioHostServer, id SessionID, mcpResultDedup bool) *stdioHostSession {
 	registry := tool.NewRegistry()
-	execExecutor, waitExecutor := tool.NewCodeModeExecutors(registry)
-	return &stdioHostSession{host: host, id: id, registry: registry, exec: execExecutor, waitExecutor: waitExecutor, definitions: map[string]struct{}{}, outputTruncation: OutputTruncationClient}
+	// Rust #63540: the session opens its code-mode runtime with the requested
+	// text() deduplication so every cell of the session prints the same way.
+	runtime := tool.NewCodeModeRuntimeWithOptions(nil, false, tool.CodeModeSessionOptions{MCPResultDedup: mcpResultDedup})
+	execExecutor, waitExecutor := runtime.Executors(registry)
+	return &stdioHostSession{host: host, id: id, registry: registry, exec: execExecutor, waitExecutor: waitExecutor, definitions: map[string]struct{}{}, outputTruncation: OutputTruncationClient, mcpResultDedup: mcpResultDedup}
 }
 
 func (s *stdioHostSession) nextCellID() CellID {
 	return NewCellID(fmt.Sprintf("cell-%d", s.nextCell.Add(1)))
 }
 
-func (s *stdioHostSession) execute(ctx context.Context, cellID CellID, request *ExecuteRequest, yield *tool.YieldSignal) RuntimeResponse {
-	allowed, err := s.registerDefinitions(request.EnabledTools)
+func (s *stdioHostSession) execute(ctx context.Context, cellID CellID, request *ExecuteRequest, definitions []ProtocolToolDefinition, yield *tool.YieldSignal) RuntimeResponse {
+	allowed, err := s.registerDefinitions(definitions)
 	if err != nil {
 		message := err.Error()
 		return Result(cellID, nil, &message)
@@ -503,6 +540,9 @@ func (s *stdioHostSession) execute(ctx context.Context, cellID CellID, request *
 	invocation.Context[tool.CodeModeCellClosedContextKey] = tool.CodeModeCellClosedFunc(func() {
 		s.host.releaseActiveCell(s.id, cellID)
 	})
+	if len(s.host.toolPreloads) > 0 {
+		invocation.Context[tool.CodeModeToolPreloadsContextKey] = s.host.toolPreloads
+	}
 	invocation.Context["code_mode_notify"] = tool.CodeModeNotifyFunc(func(callID, text string) {
 		_, _ = s.host.requestDelegate(ctx, s.id, NotifyRequest(callID, cellID, text))
 	})
@@ -605,7 +645,9 @@ func (e *stdioHostNestedExecutor) Execute(ctx context.Context, invocation *tool.
 		body = rawBody
 	}
 	errorText, _ := result["error"].(string)
-	return &tool.Output{CallID: invocation.CallID, ToolName: invocation.ToolName, Success: success, Body: body, Error: errorText, Data: result}, nil
+	// Rust #63540: the client's per-call format decides whether this cell may
+	// print the result without a duplicated MCP text fallback.
+	return &tool.Output{CallID: invocation.CallID, ToolName: invocation.ToolName, Success: success, Body: body, Error: errorText, Data: result, CodeModeResultFormat: response.ResultFormat}, nil
 }
 
 func hostToolSpec(name tool.ToolName, definition ProtocolToolDefinition) (tool.Spec, error) {

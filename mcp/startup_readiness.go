@@ -41,10 +41,19 @@ func (s *MCPService) cachedCatalogStartupTools(name string, config *ServerConfig
 			return tools, true
 		}
 	}
-	identity, ok := mcpToolCatalogIdentity(name, config)
+	identity, ok := s.toolCatalogIdentity(name, config)
 	if !ok {
 		return nil, false
 	}
+	if !IsCodexAppsMCPServerName(name) &&
+		s.hasPendingTransientStartupFailure(name) &&
+		!s.mcpServerHasFixedCredentialsForConfig(config) {
+		// Rust #67948: a retried startup may use different credentials, so the
+		// process-scoped catalog must not satisfy it. The Apps server keeps its
+		// host-prefetched connection-scoped fallback (Rust #65798).
+		return nil, false
+	}
+	s.waitAppsCatalogPrefetch(identity, config.StartupTimeout)
 	entry := s.toolCatalogCacheStore().Entry(identity)
 	if entry == nil {
 		return nil, false

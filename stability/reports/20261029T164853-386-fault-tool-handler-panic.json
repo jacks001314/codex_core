@@ -1,0 +1,23 @@
+{
+  "name": "fault-tool-handler-panic",
+  "started_at": "2026-10-29T16:48:53.3860781+08:00",
+  "ended_at": "2026-10-29T16:48:53.3865948+08:00",
+  "env": {
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows"
+  },
+  "checks": [
+    {
+      "name": "fault.tool.panic.contained",
+      "passed": true,
+      "detail": "err=Fatal error: tool probe panicked: probe handler exploded"
+    },
+    {
+      "name": "fault.tool.panic.next_call_works",
+      "passed": true,
+      "detail": "err=\u003cnil\u003e results=1"
+    }
+  ],
+  "passed": true
+}

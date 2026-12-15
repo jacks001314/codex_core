@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"codex_core/features"
@@ -175,6 +176,9 @@ type PluginRecommendationMessages struct {
 }
 
 type CollaborationModeMessages struct {
+	// Initial is optional guidance for Default before the first Plan turn
+	// (Rust #62896). It only applies when no caller-supplied instructions win.
+	Initial *string `json:"initial,omitempty"`
 	Default *string `json:"default"`
 	Plan    *string `json:"plan"`
 }
@@ -260,10 +264,14 @@ type PermissionMessages struct {
 	// keeps the bundled template; an empty value suppresses the section.
 	ApprovedPrefixes *string `json:"approved_prefixes,omitempty"`
 	// WritableRoot is the singular writable-root sentence with exactly one
-	// `{{ roots }}` placeholder (Rust #56309).
+	// `{{ roots }}` placeholder. An empty string suppresses the sentence;
+	// missing, null, invalid, or oversized values use the bundled wording
+	// (Rust #56309/#64837).
 	WritableRoot *string `json:"writable_root,omitempty"`
 	// WritableRoots is the plural writable-roots sentence with exactly one
-	// `{{ roots }}` placeholder (Rust #56309).
+	// `{{ roots }}` placeholder. An empty string suppresses the sentence;
+	// missing, null, invalid, or oversized values use the bundled wording
+	// (Rust #56309/#64837).
 	WritableRoots *string `json:"writable_roots,omitempty"`
 	// OmittedPaths is optional presentation before the harness-owned omitted
 	// path warning (Rust #57263).
@@ -436,6 +444,9 @@ type ToolMessages struct {
 	// (Rust #56313).
 	ContextManagement    *ContextManagementToolMessages `json:"context_management,omitempty"`
 	SendUserMessageAsync *ToolMessage                   `json:"send_user_message_async,omitempty"`
+	// SendMessageToUserAsync carries the free-form async message tool description
+	// and parameter schema override (Rust #65401).
+	SendMessageToUserAsync *ToolMessage `json:"send_message_to_user_async,omitempty"`
 	// IndirectDescriptionPrefixes adds model-owned guidance to namespace
 	// documentation in Code Mode prompts, ALL_TOOLS, and tool search results
 	// without altering direct tool specifications (Rust #47642).
@@ -443,8 +454,14 @@ type ToolMessages struct {
 	// IncrementalTools overrides harness-owned incremental catalog notices.
 	IncrementalTools *IncrementalToolMessages `json:"incremental_tools,omitempty"`
 	// FunctionsNamespaceFunctionsDescriptionPrefixes prepends model-owned
-	// guidance to available default-namespace function descriptions.
+	// guidance to available default-namespace function descriptions. All
+	// configured prefixes share DescriptionPrefixBudgetBytes with indirect
+	// namespace guidance (Rust #62534).
 	FunctionsNamespaceFunctionsDescriptionPrefixes map[string]string `json:"functions_namespace_functions_description_prefixes,omitempty"`
+	// DescriptionPrefixBudgetBytes bounds the total UTF-8 bytes of every
+	// trimmed prefix value configured in this catalog entry. Defaults to 512.
+	// Each configured entry counts once, including selectors that never apply.
+	DescriptionPrefixBudgetBytes *int `json:"description_prefix_budget_bytes,omitempty"`
 	// MultiAgent carries the Multi-Agent V2 tools' catalog overrides (Rust
 	// #46505).
 	MultiAgent *MultiAgentToolMessages `json:"multi_agent,omitempty"`
@@ -470,8 +487,49 @@ type CodeModeToolMessage = tool.CodeModeToolMessage
 // tools); MCP server keys are configured server names before namespace
 // normalization. Values are trimmed and empty values add no prefix.
 type IndirectDescriptionPrefixes struct {
+	// Namespaces carries exact rendered namespace selectors. Overlapping
+	// selectors must agree after trimming.
 	Namespaces map[string]string `json:"namespaces,omitempty"`
-	MCPServers map[string]string `json:"mcp_servers,omitempty"`
+	// BuiltinToolNamespaces annotates namespace headers of registered
+	// built-in tools, including headers shared with client tools. Flat
+	// listings omit this selector; external-only namespaces are ignored.
+	BuiltinToolNamespaces map[string]string `json:"builtin_tool_namespaces,omitempty"`
+	MCPServers            map[string]string `json:"mcp_servers,omitempty"`
+}
+
+// DefaultDescriptionPrefixBudgetBytes is Rust's
+// DEFAULT_DESCRIPTION_PREFIX_BUDGET_BYTES for catalog-configured tool
+// description prefixes (Rust #62534).
+const DefaultDescriptionPrefixBudgetBytes = 512
+
+// ValidateDescriptionPrefixBudget counts each configured prefix value once in
+// trimmed UTF-8 bytes across the functions and indirect namespace tables. Keys,
+// paragraph separators, and rendered copies are excluded. A missing limit uses
+// 512 bytes; a model may raise it.
+func (t *ToolMessages) ValidateDescriptionPrefixBudget() error {
+	if t == nil {
+		return nil
+	}
+	bytes := 0
+	addValues := func(values map[string]string) {
+		for _, value := range values {
+			bytes += len(strings.TrimSpace(value))
+		}
+	}
+	addValues(t.FunctionsNamespaceFunctionsDescriptionPrefixes)
+	if indirect := t.IndirectDescriptionPrefixes; indirect != nil {
+		addValues(indirect.Namespaces)
+		addValues(indirect.BuiltinToolNamespaces)
+		addValues(indirect.MCPServers)
+	}
+	limit := DefaultDescriptionPrefixBudgetBytes
+	if t.DescriptionPrefixBudgetBytes != nil {
+		limit = *t.DescriptionPrefixBudgetBytes
+	}
+	if bytes > limit {
+		return fmt.Errorf("Model catalog tool description prefixes total %d UTF-8 bytes, exceeding description_prefix_budget_bytes (%d)", bytes, limit)
+	}
+	return nil
 }
 
 // IncrementalToolMessages mirrors Rust's model-catalog overrides for
@@ -483,6 +541,8 @@ type IncrementalToolMessages struct {
 	RemovedNamespacesHeader      *string `json:"removed_namespaces_header,omitempty"`
 	NamespaceInstructionsPrefix  *string `json:"namespace_instructions_prefix,omitempty"`
 	NamespaceInstructionsCleared *string `json:"namespace_instructions_cleared,omitempty"`
+	ExecToolsUpdateHint          *string `json:"exec_tools_update_hint,omitempty"`
+	ExecToolsRemovedHeader       *string `json:"exec_tools_removed_definitions_header,omitempty"`
 }
 
 // ToolMessage mirrors Rust protocol::openai_models::ToolMessage (#41461):
@@ -508,6 +568,7 @@ type MultiAgentToolMessages struct {
 	FollowupTask   *ToolMessage `json:"followup_task,omitempty"`
 	WaitAgent      *ToolMessage `json:"wait_agent,omitempty"`
 	InterruptAgent *ToolMessage `json:"interrupt_agent,omitempty"`
+	StopAgent      *ToolMessage `json:"stop_agent,omitempty"`
 	ListAgents     *ToolMessage `json:"list_agents,omitempty"`
 	// Channel tools consume only the description; their parameter schemas are
 	// fixed by the message-board extension (Rust #47670).
@@ -549,6 +610,8 @@ func (m *ModelMessages) MultiAgentToolMessage(toolName string) *ToolMessage {
 		return tools.WaitAgent
 	case "interrupt_agent":
 		return tools.InterruptAgent
+	case "stop_agent":
+		return tools.StopAgent
 	case "list_agents":
 		return tools.ListAgents
 	case "create_channel":
@@ -660,6 +723,26 @@ func (m *ModelMessages) RequestUserInputAsyncParametersOverride() *string {
 		return nil
 	}
 	return m.Tools.SendUserMessageAsync.Parameters
+}
+
+// SendMessageToUserAsyncDescription returns the catalog description for the
+// free-form send_message_to_user_async tool (Rust #65401). A non-nil value
+// replaces the built-in description, including an empty string; nil keeps it.
+func (m *ModelMessages) SendMessageToUserAsyncDescription() *string {
+	if m == nil || m.Tools == nil || m.Tools.SendMessageToUserAsync == nil {
+		return nil
+	}
+	return m.Tools.SendMessageToUserAsync.Description
+}
+
+// SendMessageToUserAsyncParametersOverride returns the catalog JSON Schema
+// string for send_message_to_user_async, or nil to keep the bundled schema.
+// Parsing belongs to the tool consumer (Rust #65401).
+func (m *ModelMessages) SendMessageToUserAsyncParametersOverride() *string {
+	if m == nil || m.Tools == nil || m.Tools.SendMessageToUserAsync == nil {
+		return nil
+	}
+	return m.Tools.SendMessageToUserAsync.Parameters
 }
 
 func (m *ModelMessages) UnmarshalJSON(data []byte) error {
@@ -785,6 +868,44 @@ const (
 // A non-nil value with an empty Cyber list is distinct from missing metadata.
 type ModelAccessPrograms struct {
 	Cyber []CyberAccessProgram `json:"cyber"`
+	// DaybreakAvailability is the server-resolved status for this caller and
+	// model (Rust #62499). Missing or unrecognized values decode as Default.
+	DaybreakAvailability DaybreakAvailability `json:"daybreak_availability"`
+}
+
+// DaybreakAvailability is the server-resolved availability of Daybreak for a
+// caller and model (Rust `DaybreakAvailability`, #62499). It distinguishes a
+// caller who must enroll from a model that does not support Daybreak.
+type DaybreakAvailability string
+
+const (
+	DaybreakAvailabilityAvailable           DaybreakAvailability = "available"
+	DaybreakAvailabilityEnrollmentRequired  DaybreakAvailability = "enrollment_required"
+	DaybreakAvailabilityUnavailableForModel DaybreakAvailability = "unavailable_for_model"
+	DaybreakAvailabilityDefault             DaybreakAvailability = "default"
+)
+
+// MarshalJSON keeps Rust's wire spelling: a zero value serializes as "default".
+func (d DaybreakAvailability) MarshalJSON() ([]byte, error) {
+	if d == "" {
+		return json.Marshal(string(DaybreakAvailabilityDefault))
+	}
+	return json.Marshal(string(d))
+}
+
+// daybreakAvailabilityFromCatalog maps a catalog status to Rust's enum, whose
+// `#[serde(other)]` arm turns missing and unrecognized statuses into Default.
+func daybreakAvailabilityFromCatalog(value string) DaybreakAvailability {
+	switch DaybreakAvailability(strings.TrimSpace(value)) {
+	case DaybreakAvailabilityAvailable:
+		return DaybreakAvailabilityAvailable
+	case DaybreakAvailabilityEnrollmentRequired:
+		return DaybreakAvailabilityEnrollmentRequired
+	case DaybreakAvailabilityUnavailableForModel:
+		return DaybreakAvailabilityUnavailableForModel
+	default:
+		return DaybreakAvailabilityDefault
+	}
 }
 
 // SavedDaybreakChoice is the user's saved Daybreak preference resolved against
@@ -859,7 +980,8 @@ func (m *ModelAccessPrograms) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 	var raw struct {
-		Cyber []string `json:"cyber"`
+		Cyber                []string `json:"cyber"`
+		DaybreakAvailability string   `json:"daybreak_availability"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -873,6 +995,7 @@ func (m *ModelAccessPrograms) UnmarshalJSON(data []byte) error {
 		}
 	}
 	m.Cyber = programs
+	m.DaybreakAvailability = daybreakAvailabilityFromCatalog(raw.DaybreakAvailability)
 	return nil
 }
 
@@ -906,21 +1029,23 @@ type ModelInfo struct {
 	// SupportsReasoningSummaries mirrors Rust ModelInfo.supports_reasoning_summary_parameter
 	// (serde default_true: absent means true). The legacy Go wire name
 	// supports_reasoning_summaries is still accepted on parse.
-	SupportsReasoningSummaries bool   `json:"supports_reasoning_summary_parameter"`
-	DefaultReasoningSummary    string `json:"default_reasoning_summary"`
-	SupportVerbosity           bool   `json:"support_verbosity"`
-	DefaultVerbosity           string `json:"default_verbosity"`
-	WebSearchToolType          string `json:"web_search_tool_type"`
-	// WebSearchProvider is the provider preference selected by the resolved
-	// model catalog entry (Rust #59033).
-	WebSearchProvider         *string          `json:"web_search_provider,omitempty"`
-	TruncationPolicy          TruncationPolicy `json:"truncation_policy"`
-	SupportsParallelToolCalls bool             `json:"supports_parallel_tool_calls"`
-	ToolMode                  string           `json:"tool_mode"`
-	MultiAgentVersion         string           `json:"multi_agent_version"`
+	SupportsReasoningSummaries bool             `json:"supports_reasoning_summary_parameter"`
+	DefaultReasoningSummary    string           `json:"default_reasoning_summary"`
+	SupportVerbosity           bool             `json:"support_verbosity"`
+	DefaultVerbosity           string           `json:"default_verbosity"`
+	WebSearchToolType          string           `json:"web_search_tool_type"`
+	TruncationPolicy           TruncationPolicy `json:"truncation_policy"`
+	SupportsParallelToolCalls  bool             `json:"supports_parallel_tool_calls"`
+	ToolMode                   string           `json:"tool_mode"`
+	MultiAgentVersion          string           `json:"multi_agent_version"`
 	// MultiAgentReasoningEffort mirrors Rust ModelInfo.multi_agent_reasoning_effort
 	// (the reasoning effort used for multi-agent work when the user selects Ultra).
-	MultiAgentReasoningEffort     *string  `json:"multi_agent_reasoning_effort,omitempty"`
+	MultiAgentReasoningEffort *string `json:"multi_agent_reasoning_effort,omitempty"`
+	// MultiAgentToolsInCodeMode mirrors Rust ModelInfo.multi_agent_tools_in_code_mode:
+	// whether native multi-agent tools follow the model's tool mode instead of
+	// staying direct-only. Absent keeps the runtime's
+	// `multi_agent_v2.non_code_mode_only` setting in charge.
+	MultiAgentToolsInCodeMode     *bool    `json:"multi_agent_tools_in_code_mode,omitempty"`
 	SupportsImageDetailOriginal   bool     `json:"supports_image_detail_original"`
 	ContextWindow                 int64    `json:"context_window"`
 	MaxContextWindow              int64    `json:"max_context_window"`
@@ -934,6 +1059,15 @@ type ModelInfo struct {
 	// activated at session startup for this model.
 	SupportsExperimentalContext bool `json:"supports_experimental_context"`
 	UseResponsesLite            bool `json:"use_responses_lite"`
+	// CodeModeAllToolsSchema overrides the runtime's
+	// `code_mode_all_tools_schema` feature for this model (Rust #65564): true
+	// selects structured ALL_TOOLS entries, false the legacy shape, and nil
+	// defers to the runtime setting.
+	CodeModeAllToolsSchema *bool `json:"code_mode_all_tools_schema,omitempty"`
+	// CompressSkillPaths overrides the runtime `compress_skill_paths` feature
+	// for this model (Rust #66369): an explicit value enables or disables host
+	// skill path abbreviation, and nil defers to the runtime setting.
+	CompressSkillPaths *bool `json:"compress_skill_paths,omitempty"`
 	// SupportsReasoningEffortUpdates mirrors Rust
 	// ModelInfo.supports_reasoning_effort_updates (serde default false): whether
 	// the model accepts reasoning-effort `configuration_update` items. Missing
@@ -1152,11 +1286,12 @@ func (m *ModelInfo) UnmarshalJSON(data []byte) error {
 		SupportVerbosity                  bool                  `json:"support_verbosity"`
 		DefaultVerbosity                  any                   `json:"default_verbosity"`
 		WebSearchToolType                 string                `json:"web_search_tool_type"`
-		WebSearchProvider                 *string               `json:"web_search_provider"`
 		TruncationPolicy                  rawTruncationPolicy   `json:"truncation_policy"`
 		SupportsParallelToolCalls         bool                  `json:"supports_parallel_tool_calls"`
 		ToolMode                          any                   `json:"tool_mode"`
 		MultiAgentVersion                 any                   `json:"multi_agent_version"`
+		MultiAgentReasoningEffort         *string               `json:"multi_agent_reasoning_effort"`
+		MultiAgentToolsInCodeMode         *bool                 `json:"multi_agent_tools_in_code_mode"`
 		SupportsImageDetailOriginal       bool                  `json:"supports_image_detail_original"`
 		ContextWindow                     int64                 `json:"context_window"`
 		MaxContextWindow                  int64                 `json:"max_context_window"`
@@ -1166,6 +1301,8 @@ func (m *ModelInfo) UnmarshalJSON(data []byte) error {
 		SupportsSearchTool                bool                  `json:"supports_search_tool"`
 		SupportsExperimentalContext       bool                  `json:"supports_experimental_context"`
 		UseResponsesLite                  bool                  `json:"use_responses_lite"`
+		CodeModeAllToolsSchema            *bool                 `json:"code_mode_all_tools_schema"`
+		CompressSkillPaths                *bool                 `json:"compress_skill_paths"`
 		SupportsReasoningEffortUpdates    bool                  `json:"supports_reasoning_effort_updates"`
 		NodeReplAutoReviewRequired        bool                  `json:"node_repl_auto_review_required"`
 		NodeReplDisabled                  bool                  `json:"node_repl_disabled"`
@@ -1207,11 +1344,12 @@ func (m *ModelInfo) UnmarshalJSON(data []byte) error {
 		SupportVerbosity:               raw.SupportVerbosity,
 		DefaultVerbosity:               stringFromJSONValue(raw.DefaultVerbosity),
 		WebSearchToolType:              raw.WebSearchToolType,
-		WebSearchProvider:              raw.WebSearchProvider,
 		TruncationPolicy:               TruncationPolicy(raw.TruncationPolicy),
 		SupportsParallelToolCalls:      raw.SupportsParallelToolCalls,
 		ToolMode:                       knownToolMode(stringFromJSONValue(raw.ToolMode)),
 		MultiAgentVersion:              knownMultiAgentVersion(stringFromJSONValue(raw.MultiAgentVersion)),
+		MultiAgentReasoningEffort:      raw.MultiAgentReasoningEffort,
+		MultiAgentToolsInCodeMode:      raw.MultiAgentToolsInCodeMode,
 		SupportsImageDetailOriginal:    raw.SupportsImageDetailOriginal,
 		ContextWindow:                  raw.ContextWindow,
 		MaxContextWindow:               raw.MaxContextWindow,
@@ -1221,6 +1359,8 @@ func (m *ModelInfo) UnmarshalJSON(data []byte) error {
 		SupportsSearchTool:             raw.SupportsSearchTool,
 		SupportsExperimentalContext:    raw.SupportsExperimentalContext,
 		UseResponsesLite:               raw.UseResponsesLite,
+		CodeModeAllToolsSchema:         raw.CodeModeAllToolsSchema,
+		CompressSkillPaths:             raw.CompressSkillPaths,
 		SupportsReasoningEffortUpdates: raw.SupportsReasoningEffortUpdates,
 		NodeReplAutoReviewRequired:     raw.NodeReplAutoReviewRequired,
 		NodeReplDisabled:               raw.NodeReplDisabled,
@@ -1325,6 +1465,10 @@ const (
 )
 
 type ModelsManager interface {
+	// NeedsInitialization reports whether a catalog fetch must be scheduled,
+	// without waiting on the catalog lock or credentials (Rust #62627
+	// ModelsManager::needs_initialization). Static catalogs need no work.
+	NeedsInitialization() bool
 	ListModels(strategy RefreshStrategy) []ModelPreset
 	RawModelCatalog(strategy RefreshStrategy) ModelsResponse
 	// ModelCatalogWithOrigins mirrors Rust model_catalog_with_origins: the
@@ -1353,6 +1497,20 @@ type StaticModelsManager struct {
 	origin       ModelOrigin
 }
 
+// NewBundledModelsManager builds a models manager over the process-wide
+// bundled catalog. The shared entries are never mutated: lookups copy the
+// resolved model before applying request overrides (Rust #62525 borrows the
+// shared catalog for fallback lookups).
+func NewBundledModelsManager() *StaticModelsManager {
+	if catalog, err := loadBundledModelsResponse(); err == nil && len(catalog.Models) > 0 {
+		return NewStaticModelsManager(catalog)
+	}
+	if catalog, ok := sharedEmbeddedModelsCatalog(); ok {
+		return &StaticModelsManager{remoteModels: catalog.Models, origin: ModelOriginBundled}
+	}
+	return NewStaticModelsManager(fallbackBundledModelsResponse())
+}
+
 // NewStaticModelsManager builds a catalog whose entries are bundled models.
 func NewStaticModelsManager(modelCatalog ModelsResponse) *StaticModelsManager {
 	return NewStaticModelsManagerWithOrigin(modelCatalog, ModelOriginBundled)
@@ -1374,6 +1532,10 @@ func (m *StaticModelsManager) ModelCatalogWithOrigins(_ RefreshStrategy) []Catal
 		catalog = append(catalog, CatalogModel{Model: info, Origin: m.origin})
 	}
 	return catalog
+}
+
+func (m *StaticModelsManager) NeedsInitialization() bool {
+	return false
 }
 
 func (m *StaticModelsManager) ListModels(strategy RefreshStrategy) []ModelPreset {
@@ -1407,7 +1569,9 @@ func (m *StaticModelsManager) GetModelInfo(model string, config *ModelsManagerCo
 }
 
 func (m *StaticModelsManager) GetCatalogModel(model string, config *ModelsManagerConfig) CatalogModel {
-	return ConstructCatalogModelFromCandidates(model, m.GetRemoteModels(), m.origin, config)
+	// ConstructCatalogModelFromCandidates copies only the model it resolves,
+	// so the catalog can be read without cloning every entry (Rust #62525).
+	return ConstructCatalogModelFromCandidates(model, m.remoteModels, m.origin, config)
 }
 
 func (m *StaticModelsManager) RefreshIfNewETag(_ string) {}
@@ -1422,8 +1586,10 @@ func BundledModelsResponse() ModelsResponse {
 	if catalog, err := loadBundledModelsResponse(); err == nil && len(catalog.Models) > 0 {
 		return catalog
 	}
-	if catalog, err := loadEmbeddedModelsResponse(); err == nil && len(catalog.Models) > 0 {
-		return catalog
+	if catalog, ok := sharedEmbeddedModelsCatalog(); ok {
+		// Callers own this snapshot and may apply request overrides to it, so
+		// hand out a copy of the shared parse (Rust #62525).
+		return cloneModelsResponse(catalog)
 	}
 	return fallbackBundledModelsResponse()
 }
@@ -1434,6 +1600,21 @@ func BundledModelsCatalogJSON() []byte {
 	return bundledModelsCatalogJSON
 }
 
+// embeddedModelsCatalog parses the catalog compiled into the binary exactly
+// once. Its contents are fixed for the process lifetime (Rust #62525
+// LazyLock BUNDLED_CATALOG).
+var embeddedModelsCatalog = sync.OnceValues(loadEmbeddedModelsResponse)
+
+// sharedEmbeddedModelsCatalog returns the process-wide bundled catalog. The
+// result must be treated as read-only.
+func sharedEmbeddedModelsCatalog() (ModelsResponse, bool) {
+	catalog, err := embeddedModelsCatalog()
+	if err != nil || len(catalog.Models) == 0 {
+		return ModelsResponse{}, false
+	}
+	return catalog, true
+}
+
 // loadEmbeddedModelsResponse parses the catalog compiled into the binary.
 func loadEmbeddedModelsResponse() (ModelsResponse, error) {
 	var catalog ModelsResponse
@@ -1441,6 +1622,12 @@ func loadEmbeddedModelsResponse() (ModelsResponse, error) {
 		return ModelsResponse{}, err
 	}
 	return catalog, nil
+}
+
+// cloneModelsResponse copies a catalog so a caller can own and mutate it
+// without touching the shared parse.
+func cloneModelsResponse(in ModelsResponse) ModelsResponse {
+	return ModelsResponse{Models: cloneModelInfos(in.Models)}
 }
 
 // LoadModelsResponseFromFile mirrors Rust's load_catalog_json for the
@@ -1489,32 +1676,20 @@ func fallbackBundledModelsResponse() ModelsResponse {
 	response := ModelsResponse{
 		Models: []ModelInfo{
 			{
-				Slug: "gpt-6.1-sol", DisplayName: "GPT-6.1-Sol", Description: "Latest workhorse model for coding and everyday work.",
+				Slug: "gpt-6.3-astra", DisplayName: "GPT-6.3-Astra", Description: "Our most capable and intuitive model.",
 				Visibility: VisibilityList, SupportedInAPI: true, Priority: 1, BaseInstructions: BaseInstructions,
 				ToolMode: ToolModeCodeModeOnly, MultiAgentVersion: "v2", DefaultReasoningLevel: "low",
-				SupportedReasoningLevels: []string{"low", "medium", "high", "xhigh", "max", "ultra"},
+				SupportedReasoningLevels: []string{"low", "medium", "high", "xhigh", "max", "ultra", persistentReasoningEffort},
 				ServiceTiers:             []string{"priority"},
 				SupportVerbosity:         true, DefaultVerbosity: "low", WebSearchToolType: "text_and_image",
 				TruncationPolicy: TruncationPolicy{Mode: TruncationModeTokens, Limit: 10000}, SupportsImageDetailOriginal: true,
 				UseResponsesLite: true, DefaultReasoningSummary: "none", SupportsReasoningEffortUpdates: true,
 				ContextWindow: 272000, MaxContextWindow: 872000, EffectiveContextWindowPercent: 95,
-				InputModalities: []string{"text", "image"}, SupportsParallelToolCalls: true,
+				InputModalities: []string{"text", "image", "audio"}, SupportsParallelToolCalls: true,
 			},
 			{
-				Slug: "gpt-6-astra", DisplayName: "GPT-6-Astra", Description: "Frontier intelligence for the most demanding work.",
+				Slug: "gpt-6.2-sol", DisplayName: "GPT-6.2-Sol", Description: "Fast, go-to model for coding and everyday work.",
 				Visibility: VisibilityList, SupportedInAPI: true, Priority: 2, BaseInstructions: BaseInstructions,
-				ToolMode: ToolModeCodeModeOnly, MultiAgentVersion: "v2", DefaultReasoningLevel: "low",
-				SupportedReasoningLevels: []string{"low", "medium", "high", "xhigh", "max", "ultra"},
-				ServiceTiers:             []string{"priority"},
-				SupportVerbosity:         true, DefaultVerbosity: "low", WebSearchToolType: "text_and_image",
-				TruncationPolicy: TruncationPolicy{Mode: TruncationModeTokens, Limit: 10000}, SupportsImageDetailOriginal: true,
-				UseResponsesLite: true, DefaultReasoningSummary: "none", SupportsReasoningEffortUpdates: true,
-				ContextWindow: 272000, MaxContextWindow: 872000, EffectiveContextWindowPercent: 95,
-				InputModalities: []string{"text", "image"}, SupportsParallelToolCalls: true,
-			},
-			{
-				Slug: "gpt-6.1-terra", DisplayName: "GPT-6.1 Terra", Description: "GPT-6.1 Terra Codex model.",
-				Visibility: VisibilityList, SupportedInAPI: true, Priority: 7, BaseInstructions: BaseInstructions,
 				ToolMode: ToolModeCodeModeOnly, MultiAgentVersion: "v2", DefaultReasoningLevel: "low",
 				SupportedReasoningLevels: []string{"low", "medium", "high", "xhigh", "max", "ultra"},
 				ServiceTiers:             []string{"priority"},
@@ -1523,9 +1698,58 @@ func fallbackBundledModelsResponse() ModelsResponse {
 				UseResponsesLite: true, DefaultReasoningSummary: "none", SupportsReasoningEffortUpdates: true,
 				ContextWindow: 500000, MaxContextWindow: 872000, EffectiveContextWindowPercent: 95,
 				InputModalities: []string{"text", "image"}, SupportsParallelToolCalls: true,
-			}, {
-				Slug: "gpt-6-sol", DisplayName: "GPT-6-Sol", Description: "Previous generation workhorse model.",
+			},
+			{
+				Slug: "gpt-6.2-astra", DisplayName: "GPT-6.2-Astra", Description: "Previous generation model for complex coding and professional work.",
 				Visibility: VisibilityList, SupportedInAPI: true, Priority: 3, BaseInstructions: BaseInstructions,
+				ToolMode: ToolModeCodeModeOnly, MultiAgentVersion: "v2", DefaultReasoningLevel: "low",
+				SupportedReasoningLevels: []string{"low", "medium", "high", "xhigh", "max", "ultra"},
+				ServiceTiers:             []string{"priority"},
+				SupportVerbosity:         true, DefaultVerbosity: "low", WebSearchToolType: "text_and_image",
+				TruncationPolicy: TruncationPolicy{Mode: TruncationModeTokens, Limit: 10000}, SupportsImageDetailOriginal: true,
+				UseResponsesLite: true, DefaultReasoningSummary: "none", SupportsReasoningEffortUpdates: true,
+				ContextWindow: 272000, MaxContextWindow: 872000, EffectiveContextWindowPercent: 95,
+				InputModalities: []string{"text", "image"}, SupportsParallelToolCalls: true,
+			},
+			{
+				Slug: "gpt-6-astra", DisplayName: "GPT-6-Astra", Description: "Previous generation model for complex coding and professional work.",
+				Visibility: VisibilityList, SupportedInAPI: true, Priority: 6, BaseInstructions: BaseInstructions,
+				ToolMode: ToolModeCodeModeOnly, MultiAgentVersion: "v2", DefaultReasoningLevel: "low",
+				SupportedReasoningLevels: []string{"low", "medium", "high", "xhigh", "max", "ultra"},
+				ServiceTiers:             []string{"priority"},
+				SupportVerbosity:         true, DefaultVerbosity: "low", WebSearchToolType: "text_and_image",
+				TruncationPolicy: TruncationPolicy{Mode: TruncationModeTokens, Limit: 10000}, SupportsImageDetailOriginal: true,
+				UseResponsesLite: true, DefaultReasoningSummary: "none", SupportsReasoningEffortUpdates: true,
+				ContextWindow: 272000, MaxContextWindow: 872000, EffectiveContextWindowPercent: 95,
+				InputModalities: []string{"text", "image"}, SupportsParallelToolCalls: true,
+			},
+			{
+				Slug: "gpt-6.1-sol", DisplayName: "GPT-6.1-Sol", Description: "Previous generation model for coding and everyday work.",
+				Visibility: VisibilityList, SupportedInAPI: true, Priority: 5, BaseInstructions: BaseInstructions,
+				ToolMode: ToolModeCodeModeOnly, MultiAgentVersion: "v2", DefaultReasoningLevel: "low",
+				SupportedReasoningLevels: []string{"low", "medium", "high", "xhigh", "max", "ultra"},
+				ServiceTiers:             []string{"priority"},
+				SupportVerbosity:         true, DefaultVerbosity: "low", WebSearchToolType: "text_and_image",
+				TruncationPolicy: TruncationPolicy{Mode: TruncationModeTokens, Limit: 10000}, SupportsImageDetailOriginal: true,
+				UseResponsesLite: true, DefaultReasoningSummary: "none", SupportsReasoningEffortUpdates: true,
+				ContextWindow: 500000, MaxContextWindow: 872000, EffectiveContextWindowPercent: 95,
+				InputModalities: []string{"text", "image"}, SupportsParallelToolCalls: true,
+			},
+			{
+				Slug: "gpt-6.1-terra", DisplayName: "GPT-6.1 Terra", Description: "Efficient model that excels at visual understanding and computer use.",
+				Visibility: VisibilityList, SupportedInAPI: true, Priority: 4, BaseInstructions: BaseInstructions,
+				ToolMode: ToolModeCodeModeOnly, MultiAgentVersion: "v2", DefaultReasoningLevel: "low",
+				SupportedReasoningLevels: []string{"low", "medium", "high", "xhigh", "max", "ultra"},
+				ServiceTiers:             []string{"priority"},
+				SupportVerbosity:         true, DefaultVerbosity: "low", WebSearchToolType: "text_and_image",
+				TruncationPolicy: TruncationPolicy{Mode: TruncationModeTokens, Limit: 10000}, SupportsImageDetailOriginal: true,
+				UseResponsesLite: true, DefaultReasoningSummary: "none", SupportsReasoningEffortUpdates: true,
+				ContextWindow: 500000, MaxContextWindow: 872000, EffectiveContextWindowPercent: 95,
+				InputModalities: []string{"text", "image"}, SupportsParallelToolCalls: true,
+			},
+			{
+				Slug: "gpt-6-sol", DisplayName: "GPT-6-Sol", Description: "Legacy model for coding and everyday work.",
+				Visibility: VisibilityList, SupportedInAPI: true, Priority: 7, BaseInstructions: BaseInstructions,
 				ToolMode: ToolModeCodeModeOnly, MultiAgentVersion: "v2", DefaultReasoningLevel: "medium",
 				SupportedReasoningLevels: []string{"low", "medium", "high", "xhigh", "max", "ultra"},
 				ServiceTiers:             []string{"priority"},
@@ -1537,7 +1761,7 @@ func fallbackBundledModelsResponse() ModelsResponse {
 			},
 			{
 				Slug: "gpt-6-luna", DisplayName: "GPT-6-Luna", Description: "Fast and affordable model for easier tasks.",
-				Visibility: VisibilityList, SupportedInAPI: true, Priority: 4, BaseInstructions: BaseInstructions,
+				Visibility: VisibilityList, SupportedInAPI: true, Priority: 8, BaseInstructions: BaseInstructions,
 				ToolMode: ToolModeCodeModeOnly, MultiAgentVersion: "v2", DefaultReasoningLevel: "medium",
 				SupportedReasoningLevels: []string{"low", "medium", "high", "xhigh", "max"},
 				ServiceTiers:             []string{"priority"},
@@ -1548,8 +1772,8 @@ func fallbackBundledModelsResponse() ModelsResponse {
 				InputModalities: []string{"text", "image"}, SupportsParallelToolCalls: true,
 			},
 			{
-				Slug: "gpt-5.6-sol", DisplayName: "GPT-5.6-Sol", Description: "Older generation workhorse model.",
-				Visibility: VisibilityList, SupportedInAPI: true, Priority: 5, BaseInstructions: BaseInstructions,
+				Slug: "gpt-5.6-sol", DisplayName: "GPT-5.6-Sol", Description: "Legacy model for coding and everyday work.",
+				Visibility: VisibilityList, SupportedInAPI: true, Priority: 9, BaseInstructions: BaseInstructions,
 				ToolMode: ToolModeCodeModeOnly, MultiAgentVersion: "v2", DefaultReasoningLevel: "low",
 				SupportedReasoningLevels: []string{"low", "medium", "high", "xhigh", "max", "ultra"},
 				ServiceTiers:             []string{"priority"},
@@ -1560,8 +1784,8 @@ func fallbackBundledModelsResponse() ModelsResponse {
 				InputModalities: []string{"text", "image"}, SupportsParallelToolCalls: true,
 			},
 			{
-				Slug: "gpt-5.6-terra", DisplayName: "GPT-5.6-Terra", Description: "Older balanced model for straightforward work.",
-				Visibility: VisibilityList, SupportedInAPI: true, Priority: 8, BaseInstructions: BaseInstructions,
+				Slug: "gpt-5.6-terra", DisplayName: "GPT-5.6-Terra", Description: "Legacy balanced model for agentic coding.",
+				Visibility: VisibilityList, SupportedInAPI: true, Priority: 10, BaseInstructions: BaseInstructions,
 				ToolMode: ToolModeCodeModeOnly, MultiAgentVersion: "v2", DefaultReasoningLevel: "medium",
 				SupportedReasoningLevels: []string{"low", "medium", "high", "xhigh", "max", "ultra"},
 				ServiceTiers:             []string{"priority"},
@@ -1572,8 +1796,8 @@ func fallbackBundledModelsResponse() ModelsResponse {
 				InputModalities: []string{"text", "image"}, SupportsParallelToolCalls: true,
 			},
 			{
-				Slug: "gpt-5.6-luna", DisplayName: "GPT-5.6-Luna", Description: "Older fast and efficient model.",
-				Visibility: VisibilityList, SupportedInAPI: true, Priority: 9, BaseInstructions: BaseInstructions,
+				Slug: "gpt-5.6-luna", DisplayName: "GPT-5.6-Luna", Description: "Legacy fast model for simpler tasks.",
+				Visibility: VisibilityList, SupportedInAPI: true, Priority: 11, BaseInstructions: BaseInstructions,
 				ToolMode: ToolModeCodeModeOnly, MultiAgentVersion: "v1", DefaultReasoningLevel: "medium",
 				SupportedReasoningLevels: []string{"low", "medium", "high", "xhigh", "max"},
 				ServiceTiers:             []string{"priority"},
@@ -1697,18 +1921,22 @@ func AmazonBedrockModelCatalog() ModelsResponse {
 	bundled := BundledModelsResponse()
 	return normalizeBundledBedrockCatalog(ModelsResponse{
 		Models: []ModelInfo{
-			// Rust #49339 (a6e9eaa9bd): GPT-6.1 Sol leads the Bedrock Mantle
-			// catalog and is the default (priority 0); Rust #47347 (df30941072)
-			// supplied the GPT-6 Sol/Luna entries that predate it.
-			bedrockModel(bundled, "gpt-6.1-sol", AmazonBedrockGPT61SolModelID, "GPT-6.1 Sol", 0),
-			bedrockModel(bundled, "gpt-6-astra", AmazonBedrockGPT6AstraModelID, "GPT-6-Astra", 1),
-			bedrockModel(bundled, "gpt-6.1-terra", AmazonBedrockGPT61TerraModelID, "GPT-6.1 Terra", 2),
-			bedrockModel(bundled, "gpt-6-sol", AmazonBedrockGPT6SolModelID, "GPT-6 Sol", 3),
-			bedrockModel(bundled, "gpt-6-luna", AmazonBedrockGPT6LunaModelID, "GPT-6 Luna", 4),
-			bedrockModel(bundled, "gpt-5.6-sol", AmazonBedrockGPT56SolModelID, "GPT-5.6 Sol", 5),
-			bedrockModel(bundled, "gpt-5.6-terra", AmazonBedrockGPT56TerraModelID, "GPT-5.6 Terra", 6),
-			bedrockModel(bundled, "gpt-5.6-luna", AmazonBedrockGPT56LunaModelID, "GPT-5.6 Luna", 7),
-			gpt5BedrockModel(bundled, "gpt-5.5", AmazonBedrockGPT55ModelID, "GPT-5.5", 8),
+			// Rust #67276: GPT-6.3 Astra leads the Bedrock Mantle catalog and is
+			// the default (priority 0), demoting every earlier entry by one.
+			// #62106 supplied GPT-6.2 Sol/Astra, #49339 GPT-6.1 Sol and #47347
+			// the older GPT-6 Sol/Luna entries.
+			bedrockModel(bundled, "gpt-6.3-astra", AmazonBedrockGPT63AstraModelID, "GPT-6.3 Astra", 0),
+			bedrockModel(bundled, "gpt-6.2-sol", AmazonBedrockGPT62SolModelID, "GPT-6.2 Sol", 1),
+			bedrockModel(bundled, "gpt-6.2-astra", AmazonBedrockGPT62AstraModelID, "GPT-6.2 Astra", 2),
+			bedrockModel(bundled, "gpt-6.1-terra", AmazonBedrockGPT61TerraModelID, "GPT-6.1 Terra", 3),
+			bedrockModel(bundled, "gpt-6.1-sol", AmazonBedrockGPT61SolModelID, "GPT-6.1 Sol", 4),
+			bedrockModel(bundled, "gpt-6-astra", AmazonBedrockGPT6AstraModelID, "GPT-6-Astra", 5),
+			bedrockModel(bundled, "gpt-6-sol", AmazonBedrockGPT6SolModelID, "GPT-6 Sol", 6),
+			bedrockModel(bundled, "gpt-6-luna", AmazonBedrockGPT6LunaModelID, "GPT-6 Luna", 7),
+			bedrockModel(bundled, "gpt-5.6-sol", AmazonBedrockGPT56SolModelID, "GPT-5.6 Sol", 8),
+			bedrockModel(bundled, "gpt-5.6-terra", AmazonBedrockGPT56TerraModelID, "GPT-5.6 Terra", 9),
+			bedrockModel(bundled, "gpt-5.6-luna", AmazonBedrockGPT56LunaModelID, "GPT-5.6 Luna", 10),
+			gpt5BedrockModel(bundled, "gpt-5.5", AmazonBedrockGPT55ModelID, "GPT-5.5", 11),
 		},
 	}, bedrockEndpointMantle)
 }
@@ -1798,6 +2026,9 @@ const (
 // static_runtime_model_catalog: every Bedrock catalog entry except GPT-5.5 has
 // a Bedrock Runtime variant.
 var bedrockRuntimeBaseSlugs = map[string]bool{
+	AmazonBedrockGPT63AstraModelID: true,
+	AmazonBedrockGPT62SolModelID:   true,
+	AmazonBedrockGPT62AstraModelID: true,
 	AmazonBedrockGPT61SolModelID:   true,
 	AmazonBedrockGPT61TerraModelID: true,
 	AmazonBedrockGPT6AstraModelID:  true,
@@ -1811,6 +2042,51 @@ var bedrockRuntimeBaseSlugs = map[string]bool{
 // bedrockUltrafastServiceTierID is the service tier Rust #50472 advertises for
 // the Bedrock GPT-6 Astra entry.
 const bedrockUltrafastServiceTierID = "ultrafast"
+
+// removePersistentReasoningEffort ports Rust's `remove_persistent_effort`
+// (#67276): Bedrock and Vertex lack the `disabled` reasoning effort Persistent
+// relies on, so the level is dropped along with a Persistent default.
+func removePersistentReasoningEffort(model *ModelInfo) {
+	if model == nil {
+		return
+	}
+	model.SupportedReasoningLevels = removeStringValue(model.SupportedReasoningLevels, persistentReasoningEffort)
+	if model.DefaultReasoningLevel == persistentReasoningEffort {
+		model.DefaultReasoningLevel = ""
+	}
+}
+
+// persistentReasoningEffort is the catalog effort value Rust's
+// ReasoningEffort::Persistent serializes to.
+const persistentReasoningEffort = "persistent"
+
+// bedrockGPT63AstraSlug reports whether slug names GPT-6.3 Astra, either by its
+// bundled name or by one of the Bedrock spellings a configured catalog can use
+// (Rust #67276 keeps all four in the audio-stripping match).
+func bedrockGPT63AstraSlug(slug string) bool {
+	switch slug {
+	case "gpt-6.3-astra",
+		AmazonBedrockGPT63AstraModelID,
+		bedrockRuntimeGlobalSlugPrefix + AmazonBedrockGPT63AstraModelID,
+		bedrockRuntimeUSSlugPrefix + AmazonBedrockGPT63AstraModelID:
+		return true
+	}
+	return false
+}
+
+// removeStringValue returns values without every occurrence of target.
+func removeStringValue(values []string, target string) []string {
+	if len(values) == 0 {
+		return values
+	}
+	kept := make([]string, 0, len(values))
+	for _, value := range values {
+		if value != target {
+			kept = append(kept, value)
+		}
+	}
+	return kept
+}
 
 // bedrockEndpoint mirrors Rust BedrockEndpoint
 // (codex-rs/model-provider/src/amazon_bedrock/mod.rs, #38470): the Mantle
@@ -1838,9 +2114,11 @@ func normalizeBundledBedrockCatalog(catalog ModelsResponse, endpoint bedrockEndp
 		model.ServiceTierDefinitions = nil
 		model.DefaultServiceTier = ""
 		advertisesUltrafast := (endpoint == bedrockEndpointMantle &&
-			(model.Slug == AmazonBedrockGPT6AstraModelID || model.Slug == AmazonBedrockGPT61SolModelID)) ||
+			(model.Slug == AmazonBedrockGPT62AstraModelID || model.Slug == AmazonBedrockGPT6AstraModelID || model.Slug == AmazonBedrockGPT61SolModelID)) ||
 			(endpoint == bedrockEndpointRuntime &&
-				(model.Slug == bedrockRuntimeGlobalSlugPrefix+AmazonBedrockGPT6AstraModelID ||
+				(model.Slug == bedrockRuntimeGlobalSlugPrefix+AmazonBedrockGPT62AstraModelID ||
+					model.Slug == bedrockRuntimeUSSlugPrefix+AmazonBedrockGPT62AstraModelID ||
+					model.Slug == bedrockRuntimeGlobalSlugPrefix+AmazonBedrockGPT6AstraModelID ||
 					model.Slug == bedrockRuntimeUSSlugPrefix+AmazonBedrockGPT6AstraModelID ||
 					model.Slug == bedrockRuntimeGlobalSlugPrefix+AmazonBedrockGPT61SolModelID ||
 					model.Slug == bedrockRuntimeUSSlugPrefix+AmazonBedrockGPT61SolModelID))
@@ -1862,6 +2140,12 @@ func normalizeBundledBedrockCatalog(catalog ModelsResponse, endpoint bedrockEndp
 func normalizeBedrockCatalog(catalog ModelsResponse) ModelsResponse {
 	for i := range catalog.Models {
 		model := &catalog.Models[i]
+		// Rust #67276: Bedrock has no `disabled` reasoning effort, so Persistent
+		// is not offered, and GPT-6.3 Astra launches with text and image only.
+		removePersistentReasoningEffort(model)
+		if bedrockGPT63AstraSlug(model.Slug) {
+			model.InputModalities = removeStringValue(model.InputModalities, "audio")
+		}
 		model.WebSearchToolType = "text"
 	}
 	return catalog
@@ -2047,7 +2331,7 @@ func reasoningSummariesSupport(primary, legacy *bool) bool {
 
 func knownMultiAgentVersion(value string) string {
 	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "disabled", "v1", "v2":
+	case "disabled", "v1", "v2", "v3":
 		return strings.ToLower(strings.TrimSpace(value))
 	default:
 		return ""
@@ -2427,7 +2711,9 @@ func ConstructCatalogModelFromCandidates(model string, candidates []ModelInfo, o
 		origin = ModelOriginBundled
 	}
 	if ok {
-		info = remote
+		// The candidate may belong to a shared catalog, so copy it before the
+		// slug and request overrides rewrite it (Rust #62525).
+		info = cloneModelInfo(remote)
 		info.Slug = model
 		info.UsedFallbackModelMetadata = false
 	} else {
@@ -2586,6 +2872,7 @@ func cloneModelInfo(in ModelInfo) ModelInfo {
 		if messages.Tools != nil {
 			tools := *messages.Tools
 			tools.SendUserMessageAsync = cloneToolMessage(tools.SendUserMessageAsync)
+			tools.SendMessageToUserAsync = cloneToolMessage(tools.SendMessageToUserAsync)
 			tools.IndirectDescriptionPrefixes = cloneIndirectDescriptionPrefixes(tools.IndirectDescriptionPrefixes)
 			if tools.IncrementalTools != nil {
 				incremental := *tools.IncrementalTools
@@ -2594,6 +2881,8 @@ func cloneModelInfo(in ModelInfo) ModelInfo {
 				incremental.RemovedNamespacesHeader = cloneStringPointer(incremental.RemovedNamespacesHeader)
 				incremental.NamespaceInstructionsPrefix = cloneStringPointer(incremental.NamespaceInstructionsPrefix)
 				incremental.NamespaceInstructionsCleared = cloneStringPointer(incremental.NamespaceInstructionsCleared)
+				incremental.ExecToolsUpdateHint = cloneStringPointer(incremental.ExecToolsUpdateHint)
+				incremental.ExecToolsRemovedHeader = cloneStringPointer(incremental.ExecToolsRemovedHeader)
 				tools.IncrementalTools = &incremental
 			}
 			tools.FunctionsNamespaceFunctionsDescriptionPrefixes = cloneStringMap(tools.FunctionsNamespaceFunctionsDescriptionPrefixes)
@@ -2685,8 +2974,9 @@ func cloneIndirectDescriptionPrefixes(in *IndirectDescriptionPrefixes) *Indirect
 		return nil
 	}
 	return &IndirectDescriptionPrefixes{
-		Namespaces: cloneStringMap(in.Namespaces),
-		MCPServers: cloneStringMap(in.MCPServers),
+		Namespaces:            cloneStringMap(in.Namespaces),
+		BuiltinToolNamespaces: cloneStringMap(in.BuiltinToolNamespaces),
+		MCPServers:            cloneStringMap(in.MCPServers),
 	}
 }
 

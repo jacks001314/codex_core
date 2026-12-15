@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"codex_core/apps"
+	"codex_core/jsonschema"
+	"codex_core/plugin"
 	"codex_core/sandbox"
 	"codex_core/tool"
 )
@@ -95,6 +97,29 @@ const MCPToolApprovalRejectedMessage = "user rejected MCP tool call"
 // a Codex Apps tool the app configuration disables
 // (notify_mcp_tool_call_skip "MCP tool call blocked by app configuration").
 const MCPToolCallBlockedByAppConfigurationMessage = "MCP tool call blocked by app configuration"
+
+// MCPConversationGrantKey is the approval-request metadata key Core sets on a
+// privileged MCP tool approval that can save a conversation grant (Rust #65348
+// CONVERSATION_GRANT_KEY). It is meaningful only beside the MCP tool-call
+// approval kind.
+const MCPConversationGrantKey = "codex_conversation_grant"
+
+// MCPConversationGrantQuestionIDPrefix is the question-id prefix Rust uses for a
+// prompt that can store a conversation grant. It replaces the call-scoped
+// approval id so a resumed conversation cannot replay an old answer.
+const MCPConversationGrantQuestionIDPrefix = "codex-mcp-conversation-grant"
+
+// MCPToolApprovalGrantInvalidMessage is the failure Rust reports when the grant
+// no longer covers the call (McpToolApprovalApplication::validate_grant).
+const MCPToolApprovalGrantInvalidMessage = "conversation MCP approval is no longer valid"
+
+// MCPToolApprovalGrantScopeChangedMessage is the failure Rust reports when the
+// pinned store is no longer the thread's current store.
+const MCPToolApprovalGrantScopeChangedMessage = "conversation MCP approval scope changed"
+
+// MCPToolApprovalGrantSaveFailedMessage is the failure Rust reports when saving a
+// new conversation grant does not succeed; the call stops before handoff.
+const MCPToolApprovalGrantSaveFailedMessage = "failed to save conversation MCP approval"
 
 // MCPToolApprovalUserInputRootThreadMessage is Rust #46877's recovery guidance
 // for the legacy request_user_input approval path, which stays restricted to
@@ -195,6 +220,77 @@ type MCPToolApprovalKey struct {
 type MCPToolApprovalPromptOptions struct {
 	AllowSessionRemember    bool
 	AllowPersistentApproval bool
+	// AllowConversationGrant marks a prompt whose session-scoped approval also
+	// becomes a conversation grant (Rust #65348).
+	AllowConversationGrant bool
+}
+
+// MCPToolApprovalStore persists conversation-scoped MCP tool approvals for one
+// host-owned thread (Rust #65348 McpToolApprovalStore). A host opts in by
+// attaching an implementation to the thread; each instance is bound to one
+// authenticated workspace member and must check that member plus the exact key
+// on every lookup and save, including after a cold resume.
+type MCPToolApprovalStore interface {
+	// Contains reports whether the current principal and key hold a grant. It
+	// must not block, including at handoff time.
+	Contains(threadID string, key MCPToolApprovalKey) bool
+	// Save atomically adds one grant and returns only once it is durable.
+	Save(ctx context.Context, threadID string, key MCPToolApprovalKey) error
+}
+
+// MCPConversationGrantEligibility carries Rust #65348's eligibility inputs for a
+// conversation-scoped MCP tool approval grant.
+type MCPConversationGrantEligibility struct {
+	// Store is the host store attached to the thread; nil disables grants.
+	Store MCPToolApprovalStore
+	// Key is Rust's session_mcp_tool_approval_key, present only in Auto mode.
+	Key *MCPToolApprovalKey
+	// Server is the MCP server name; only a host-owned app tools server grants.
+	Server string
+	// Mode is the effective app-tool approval mode.
+	Mode apps.AppToolApproval
+	// ConnectorID and LinkID must both be resolved: a grant is bound to the exact
+	// connector and account link the user approved.
+	ConnectorID string
+	LinkID      string
+	// ElicitationAllowed mirrors Rust's ToolCallMcpElicitation feature gate.
+	ElicitationAllowed bool
+	// StrictAutoReview mirrors Rust's turn_context.strict_auto_review_enabled():
+	// a turn that must be auto-reviewed can neither reuse nor save a
+	// conversation grant (Rust #66269).
+	StrictAutoReview bool
+	// ApprovalPolicy and PolicyAllowsMCPElicitations mirror Rust's permits_prompt.
+	ApprovalPolicy              sandbox.AskForApproval
+	PolicyAllowsMCPElicitations bool
+}
+
+// MCPConversationGrantEligible ports the eligibility half of Rust #65348's
+// mcp_tool_approval_policy. Go's gate only runs for a live loaded turn, which is
+// Rust's `live_thread().is_some()` requirement.
+func MCPConversationGrantEligible(input MCPConversationGrantEligibility) bool {
+	return input.Store != nil &&
+		input.Key != nil &&
+		!input.StrictAutoReview &&
+		input.ElicitationAllowed &&
+		NormalizeAppToolApprovalMode(input.Mode) == apps.AppToolApprovalAuto &&
+		MCPToolApprovalPermitsPrompt(input.ApprovalPolicy, input.PolicyAllowsMCPElicitations) &&
+		IsCodexAppsMCPServerName(input.Server) &&
+		strings.TrimSpace(input.ConnectorID) != "" &&
+		strings.TrimSpace(input.LinkID) != ""
+}
+
+// MCPToolApprovalPermitsPrompt ports the permits_prompt half of Rust
+// mcp_tool_approval_policy: `never` never prompts, a granular policy prompts only
+// when it grants MCP elicitations, and the remaining policies may prompt.
+func MCPToolApprovalPermitsPrompt(policy sandbox.AskForApproval, allowsMCPElicitations bool) bool {
+	switch policy {
+	case sandbox.ApprovalNever:
+		return false
+	case sandbox.ApprovalGranular:
+		return allowsMCPElicitations
+	default:
+		return true
+	}
 }
 
 // MCPToolApprovalRequest is the turn-scoped context an approval handler needs to
@@ -241,6 +337,13 @@ type MCPToolApprovalRequest struct {
 	// non-Auto modes).
 	AllowSessionRemember    bool
 	AllowPersistentApproval bool
+	// ConversationGrant is Rust's McpToolApproval::grant: the exact key a
+	// conversation-scoped approval may reuse or save (#65348). Nil when this call
+	// is not eligible.
+	ConversationGrant *MCPToolApprovalKey
+	// ConversationStore is the store the grant was resolved from, pinned for the
+	// prompt and the MCP handoff.
+	ConversationStore MCPToolApprovalStore
 }
 
 // MCPToolApprovalHandler surfaces an MCP tool approval to the user. The app
@@ -272,6 +375,23 @@ type ToolApprovalOptions struct {
 	// connectors::AppToolPolicyEvaluator). Nil leaves codex_apps approvals
 	// server-driven, which is how Go behaved before this port.
 	AppPolicy *apps.AppToolPolicyEvaluator
+	// ConversationStore is the host's conversation-scoped approval store for this
+	// thread (Rust #65348). Nil leaves the feature off.
+	ConversationStore MCPToolApprovalStore
+	// ToolCallMCPElicitationAllowed mirrors Rust's ToolCallMcpElicitation feature,
+	// which also gates whether a call may carry a conversation grant.
+	ToolCallMCPElicitationAllowed bool
+	// ApprovalPolicyAllowsMCPElicitations carries Rust's
+	// AskForApproval::Granular::allows_mcp_elicitations.
+	ApprovalPolicyAllowsMCPElicitations bool
+	// StrictAutoReview mirrors Rust's turn-level strict auto review: the turn
+	// cannot fall back to the user, so a conversation grant is neither reused
+	// nor saved (Rust #66269).
+	StrictAutoReview bool
+	// PluginsConfig is the effective [plugins] policy (Rust #66308). It decides
+	// whether a connector is cleared to send an encrypted tool call to Guardian;
+	// nil blocks every encrypted call.
+	PluginsConfig *plugin.PluginsConfigToml
 }
 
 // NormalizeAppToolApprovalMode maps the unset value to Rust's Default
@@ -613,6 +733,12 @@ func (e *ToolExecutor) preparedPermissionSource(server string) *MCPServerPermiss
 // maybe_request_mcp_tool_approval: it returns a denied tool output when the call
 // must not run, and nil when the call may proceed.
 func (e *ToolExecutor) approveToolCallIfNeeded(ctx context.Context, callID string, arguments any, linkID string) (*tool.Output, error) {
+	// Rust #66308: a text-only approval exposes only ciphertext to the reviewer,
+	// so an encrypted call is refused unless a host-owned Apps connector is
+	// cleared to send it to Guardian.
+	if jsonschema.HasEncryptedArguments(e.toolInfo.InputSchema) && !e.encryptedToolCallSupported() {
+		return blockedMCPToolOutput(e.resolvedServerName(), e.resolvedRemoteToolName()), nil
+	}
 	options := e.toolApproval
 	if options == nil || options.Handler == nil {
 		return nil, nil
@@ -643,15 +769,9 @@ func (e *ToolExecutor) approveToolCallIfNeeded(ctx context.Context, callID strin
 			OpenWorldHint:   openWorldHint,
 		})
 		if !policy.Enabled {
-			body := MCPToolCallBlockedByAppConfigurationMessage
-			return &tool.Output{
-				Success:    false,
-				Body:       body,
-				Error:      body,
-				Data:       map[string]any{"server": server, "tool": toolName, "blocked": true},
-				LogPreview: body,
-			}, nil
+			return blockedMCPToolOutput(server, toolName), nil
 		}
+
 		mode = NormalizeAppToolApprovalMode(policy.Approval)
 	}
 	var profile *sandbox.PermissionProfile
@@ -678,6 +798,28 @@ func (e *ToolExecutor) approveToolCallIfNeeded(ctx context.Context, callID strin
 	if preparedPermissionSource != nil && strings.TrimSpace(preparedPermissionSource.EnvironmentID) != "" {
 		environmentID = strings.TrimSpace(preparedPermissionSource.EnvironmentID)
 	}
+	// Rust #65348: only a host-owned app tool auto-approved by policy on a live
+	// thread whose prompt may run, and only with both a connector and an account
+	// link, can reuse or save a conversation grant.
+	var conversationGrant *MCPToolApprovalKey
+	var conversationStore MCPToolApprovalStore
+	if MCPConversationGrantEligible(MCPConversationGrantEligibility{
+		Store:                       options.ConversationStore,
+		Key:                         sessionKeyPtr,
+		Server:                      server,
+		Mode:                        mode,
+		ConnectorID:                 e.connectorID,
+		LinkID:                      linkID,
+		ElicitationAllowed:          options.ToolCallMCPElicitationAllowed,
+		StrictAutoReview:            options.StrictAutoReview,
+		ApprovalPolicy:              options.ApprovalPolicy,
+		PolicyAllowsMCPElicitations: options.ApprovalPolicyAllowsMCPElicitations,
+	}) {
+		key := new(MCPToolApprovalKey)
+		*key = *sessionKeyPtr
+		conversationGrant = key
+		conversationStore = options.ConversationStore
+	}
 	outcome, err := options.Handler.ApproveMCPToolCall(ctx, &MCPToolApprovalRequest{
 		Server:                   server,
 		Tool:                     toolName,
@@ -699,6 +841,8 @@ func (e *ToolExecutor) approveToolCallIfNeeded(ctx context.Context, callID strin
 		LinkID:                   strings.TrimSpace(linkID),
 		AllowSessionRemember:     allowSessionRemember,
 		AllowPersistentApproval:  allowSessionRemember,
+		ConversationGrant:        conversationGrant,
+		ConversationStore:        conversationStore,
 	})
 	if err != nil {
 		return nil, err
@@ -706,6 +850,17 @@ func (e *ToolExecutor) approveToolCallIfNeeded(ctx context.Context, callID strin
 	decision := outcome.Decision
 	switch decision {
 	case MCPToolApprovalApprove, MCPToolApprovalApproveForSession, MCPToolApprovalApproveAndRemember:
+		// Rust #65348: revalidate a conversation grant right before the MCP
+		// handoff, because argument preparation can change who holds the grant.
+		if conversationGrant != nil && !conversationStore.Contains(e.threadID, *conversationGrant) {
+			return &tool.Output{
+				Success:    false,
+				Body:       MCPToolApprovalGrantInvalidMessage,
+				Error:      MCPToolApprovalGrantInvalidMessage,
+				Data:       map[string]any{"server": server, "tool": toolName, "rejected": true},
+				LogPreview: MCPToolApprovalGrantInvalidMessage,
+			}, nil
+		}
 		// The handler records the session/persistent choice; the call proceeds.
 		return nil, nil
 	default:
@@ -730,4 +885,27 @@ func (e *ToolExecutor) approveToolCallIfNeeded(ctx context.Context, callID strin
 			LogPreview: body,
 		}, nil
 	}
+}
+
+// blockedMCPToolOutput is the denied output for a call the configuration blocks
+// (Rust notify_mcp_tool_call_skip "MCP tool call blocked by app configuration").
+func blockedMCPToolOutput(server string, toolName string) *tool.Output {
+	body := MCPToolCallBlockedByAppConfigurationMessage
+	return &tool.Output{
+		Success:    false,
+		Body:       body,
+		Error:      body,
+		Data:       map[string]any{"server": server, "tool": toolName, "blocked": true},
+		LogPreview: body,
+	}
+}
+
+// encryptedToolCallSupported mirrors the encrypted-call conjunct of Rust's
+// mcp_tool_approval_policy: only a host-owned Apps tool whose connector is on
+// the encrypted-arguments allowlist may proceed to review.
+func (e *ToolExecutor) encryptedToolCallSupported() bool {
+	if e == nil || !e.hostOwnedApps || e.toolApproval == nil || e.toolApproval.PluginsConfig == nil {
+		return false
+	}
+	return e.toolApproval.PluginsConfig.ConnectorSupportsEncryptedArguments(e.connectorID)
 }

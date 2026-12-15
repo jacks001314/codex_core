@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"codex_core/tool"
+	"codex_core/utils"
 )
 
 // TestAgentPluginOversizedSchemaDegradesToAcceptAnything mirrors Rust
@@ -93,6 +94,10 @@ func TestMCPToolExecutorRunsCall(t *testing.T) {
 	}
 	if output.Data["server"] != "memory" || output.Data["tool"] != "create_entities" {
 		t.Fatalf("raw MCP identity = %#v", output.Data)
+	}
+	// Rust McpToolOutput::output_budget_applied is always true.
+	if !output.OutputBudgetApplied {
+		t.Fatal("MCP output budget not marked applied")
 	}
 	spec := executor.Spec()
 	if spec.Name.Key() != "memory.create_entities" || spec.Description != "Create memory entities" || spec.InputSchema["type"] != "object" {
@@ -620,7 +625,7 @@ func TestMCPToolModelContentItemsPreserveEncryptedContentLikeRust(t *testing.T) 
 			"_meta": map[string]any{"codex/encryptedContent": true},
 		}},
 	}}
-	got := mcpToolModelContentItems(response)
+	got := mcpToolModelContentItems(response, utils.DecoderLegacy)
 	want := []any{
 		map[string]any{"type": "input_text", "text": "Lookup completed"},
 		map[string]any{"type": "encrypted_content", "encrypted_content": "gAAAA-test"},
@@ -633,16 +638,17 @@ func TestMCPToolModelContentItemsPreserveEncryptedContentLikeRust(t *testing.T) 
 // Mirrors Rust convert_mcp_content_to_items (#40737): media and unknown
 // content are preserved as typed items instead of dropping or flattening them.
 func TestMCPToolModelContentItemsConvertMediaAndUnknownLikeRust(t *testing.T) {
+	const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 	response := &MCPToolCallResponse{Content: []MCPToolCallContent{
 		{Type: "text", Text: "hello"},
 		{Type: "image", Raw: map[string]any{
 			"type":     "image",
-			"data":     "data:image/png;base64,Zm9v",
+			"data":     "data:image/png;base64," + pngBase64,
 			"mimeType": "image/png",
 		}},
 		{Type: "image", Raw: map[string]any{
 			"type":     "image",
-			"data":     "Zm9v",
+			"data":     pngBase64,
 			"mimeType": "image/png",
 			"_meta":    map[string]any{"codex/imageDetail": "original"},
 		}},
@@ -656,11 +662,11 @@ func TestMCPToolModelContentItemsConvertMediaAndUnknownLikeRust(t *testing.T) {
 			"uri":  "file:///tmp/x",
 		}},
 	}}
-	got := mcpToolModelContentItems(response)
+	got := mcpToolModelContentItems(response, utils.DecoderLegacy)
 	want := []any{
 		map[string]any{"type": "input_text", "text": "hello"},
-		map[string]any{"type": "input_image", "image_url": "data:image/png;base64,Zm9v", "detail": "high"},
-		map[string]any{"type": "input_image", "image_url": "data:image/png;base64,Zm9v", "detail": "original"},
+		map[string]any{"type": "input_image", "image_url": "data:image/png;base64," + pngBase64, "detail": "high"},
+		map[string]any{"type": "input_image", "image_url": "data:image/png;base64," + pngBase64, "detail": "original"},
 		map[string]any{"type": "input_audio", "audio_url": "data:audio/wav;base64,Zm9v"},
 		map[string]any{"type": "input_text", "text": `{"type":"resource","uri":"file:///tmp/x"}`},
 	}
@@ -676,7 +682,7 @@ func TestMCPFunctionCallOutputPrefersStructuredTextUnlessEncrypted(t *testing.T)
 		Content:           []MCPToolCallContent{{Type: "text", Text: "hello"}},
 		StructuredContent: map[string]any{"answer": 42},
 	}
-	body, items, useItems := mcpFunctionCallOutput(structured)
+	body, items, useItems := mcpFunctionCallOutput(structured, utils.DecoderLegacy)
 	if body != `{"answer":42}` || items != nil || useItems {
 		t.Fatalf("structured output = %q, %#v, %t", body, items, useItems)
 	}
@@ -689,7 +695,7 @@ func TestMCPFunctionCallOutputPrefersStructuredTextUnlessEncrypted(t *testing.T)
 		},
 		StructuredContent: map[string]any{"answer": 42},
 	}
-	_, items, useItems = mcpFunctionCallOutput(encrypted)
+	_, items, useItems = mcpFunctionCallOutput(encrypted, utils.DecoderLegacy)
 	if !useItems || len(items) != 1 {
 		t.Fatalf("encrypted output items = %#v, use=%t", items, useItems)
 	}
@@ -901,67 +907,4 @@ func TestToolExecutorSkipsAuthElicitationOutsideCodexApps(t *testing.T) {
 	if requested {
 		t.Fatal("non-Codex-Apps server must not request an elicitation")
 	}
-}
-
-// Mirrors Rust's `McpAttributionSource` construction in
-// `core/src/mcp_tool_call.rs`: the connector id is reported only for a
-// host-owned apps server, the plugin id when a plugin contributed the server,
-// and the first turn is the originating turn id.
-func TestMcpCallSourceMatchesRust(t *testing.T) {
-	hosted := NewToolExecutor(&ToolExecutorOptions{
-		ServerName:  CodexAppsServerName,
-		ConnectorID: "connector_calendar",
-		PluginID:    "acme/calendar",
-		TurnID:      "turn_1",
-		ToolInfo:    &MCPToolInfo{Name: "calendar_create"},
-	})
-	source := hosted.mcpCallSource()
-	if source.ServerName != CodexAppsServerName || source.ToolName != "calendar_create" || source.FirstTurnID != "turn_1" {
-		t.Fatalf("source = %#v", source)
-	}
-	if source.ConnectorID == nil || *source.ConnectorID != "connector_calendar" {
-		t.Fatalf("connector id = %v, want connector_calendar", source.ConnectorID)
-	}
-	if source.PluginID == nil || *source.PluginID != "acme/calendar" {
-		t.Fatalf("plugin id = %v, want acme/calendar", source.PluginID)
-	}
-
-	// A custom server keeps the connector id out of the attribution even when a
-	// connector identity was configured, because it is not host-owned apps.
-	custom := NewToolExecutor(&ToolExecutorOptions{
-		ServerName:  "custom",
-		ConnectorID: "connector_calendar",
-		TurnID:      "turn_1",
-		ToolInfo:    &MCPToolInfo{Name: "read"},
-	})
-	if got := custom.mcpCallSource(); got.ConnectorID != nil {
-		t.Fatalf("custom server connector id = %q, want nil", *got.ConnectorID)
-	}
-}
-
-// TestToolExecutorReportsCompletedCallToMCPSourceObserver pins the producer
-// boundary: a completed tools/call is reported once to the observer with the
-// built source.
-func TestToolExecutorReportsCompletedCallToMCPSourceObserver(t *testing.T) {
-	var received []McpCallSource
-	executor := NewToolExecutor(&ToolExecutorOptions{
-		ServerName:        CodexAppsServerName,
-		ConnectorID:       "connector_drive",
-		TurnID:            "turn_9",
-		ToolInfo:          &MCPToolInfo{Name: "drive_search"},
-		MCPSourceObserver: func(source McpCallSource) { received = append(received, source) },
-	})
-	executor.recordMcpAttribution()
-	if len(received) != 1 {
-		t.Fatalf("observed sources = %#v, want one", received)
-	}
-	if received[0].ServerName != CodexAppsServerName || received[0].ToolName != "drive_search" || received[0].FirstTurnID != "turn_9" {
-		t.Fatalf("observed source = %#v", received[0])
-	}
-	if received[0].ConnectorID == nil || *received[0].ConnectorID != "connector_drive" {
-		t.Fatalf("observed connector id = %v", received[0].ConnectorID)
-	}
-
-	// Without an observer the recorder stays untouched.
-	NewToolExecutor(&ToolExecutorOptions{ServerName: "custom", ToolInfo: &MCPToolInfo{Name: "read"}}).recordMcpAttribution()
 }

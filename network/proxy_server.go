@@ -60,6 +60,10 @@ type ProxyServer struct {
 	// NetworkProxyState::proxy_private_ips_via_upstream); the wire policy
 	// cannot override it.
 	proxyPrivateIPsViaUpstream atomic.Bool
+	// tcpUpstreamProxy is the executor-provisioned mandatory HTTP CONNECT next
+	// hop for opaque SOCKS TCP (Rust #61372 NetworkProxyState::tcp_upstream_proxy).
+	// The wire policy cannot set or clear it.
+	tcpUpstreamProxy atomic.Pointer[TcpUpstreamProxy]
 	// serveErr records the first listener failure so Wait can fail fast
 	// (Rust NetworkProxyHandle::wait).
 	serveErrMu sync.Mutex
@@ -106,6 +110,10 @@ type proxyRuntimePolicy struct {
 	mitmHooks        ProxyMITMHooksByHost
 	broker           *ProxyCredentialBroker
 	headerInjections []ProxyHeaderInjection
+	// constraints is the controller-side managed policy (Rust #62882).
+	constraints ProxyConstraints
+	// standalone marks the codex-network-proxy process.
+	standalone bool
 }
 
 func StartProxyManagedNetwork(ctx context.Context, config ProxyConfig, baseEnv map[string]string) (*PreparedProxyManagedNetwork, error) {
@@ -166,6 +174,8 @@ func startProxyServer(parent context.Context, config ProxyConfig, runtimeConfig 
 		return nil, err
 	}
 	policy.headerInjections = cloneProxyHeaderInjections(config.HeaderInjections)
+	policy.constraints = cloneProxyConstraints(config.Constraints)
+	policy.standalone = config.Standalone
 	var mitmRuntime *proxyMITMRuntime
 	if settings.MITM {
 		mitmRuntime, err = newProxyMITMRuntime(baseEnv, settings.MITMCA)
@@ -197,6 +207,7 @@ func startProxyServer(parent context.Context, config ProxyConfig, runtimeConfig 
 	}
 	server.policy.Store(policy)
 	server.SetProxyPrivateIPsViaUpstream(config.PrivateIPsViaUpstream)
+	server.SetTcpUpstreamProxy(config.TcpUpstreamProxy)
 	server.httpProxy, err = server.newHTTPProxy(baseEnv)
 	if err != nil {
 		_ = httpListener.Close()
@@ -253,6 +264,9 @@ func StartStandaloneProxy(ctx context.Context, config ProxyConfig, baseEnv map[s
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// The standalone process may narrow a managed wildcard to an explicit local
+	// grant (Rust #62882).
+	config.Standalone = true
 	runtimeConfig, err := ResolveProxyRuntime(config)
 	if err != nil {
 		return nil, err
@@ -298,6 +312,28 @@ func (s *ProxyServer) runtimePolicy() *proxyRuntimePolicy {
 	return &proxyRuntimePolicy{broker: NewProxyCredentialBroker(false)}
 }
 
+// validateProxyConfigUpdate mirrors Rust NetworkProxy::validate_config_update
+// (#60046): an in-place reload may change policy, but every setting that
+// decides which listeners the process already bound must stay put.
+func validateProxyConfigUpdate(current ProxySettings, next ProxySettings) error {
+	if next.Enabled != current.Enabled {
+		return fmt.Errorf("cannot update network.enabled on a running proxy")
+	}
+	if next.ProxyURL != current.ProxyURL {
+		return fmt.Errorf("cannot update network.proxy_url on a running proxy")
+	}
+	if next.SocksURL != current.SocksURL {
+		return fmt.Errorf("cannot update network.socks_url on a running proxy")
+	}
+	if next.EnableSocks5 != current.EnableSocks5 {
+		return fmt.Errorf("cannot update network.enable_socks5 on a running proxy")
+	}
+	if next.EnableSocks5UDP != current.EnableSocks5UDP {
+		return fmt.Errorf("cannot update network.enable_socks5_udp on a running proxy")
+	}
+	return nil
+}
+
 func (s *ProxyServer) ReloadConfig(config ProxyConfig) error {
 	if s == nil {
 		return fmt.Errorf("network proxy is unavailable")
@@ -306,11 +342,11 @@ func (s *ProxyServer) ReloadConfig(config ProxyConfig) error {
 		return err
 	}
 	settings := config.Network
+	if err := validateProxyConfigUpdate(s.runtimePolicy().settings, settings); err != nil {
+		return err
+	}
 	if settings.EnableSocks5 != (s.socksListener != nil) {
 		return fmt.Errorf("changing enable_socks5 requires restarting the network proxy")
-	}
-	if settings.EnableSocks5UDP != s.runtimePolicy().settings.EnableSocks5UDP {
-		return fmt.Errorf("changing enable_socks5_udp requires restarting the network proxy")
 	}
 	if settings.MITM && s.mitm == nil {
 		return fmt.Errorf("enabling MITM requires restarting the network proxy")
@@ -319,6 +355,8 @@ func (s *ProxyServer) ReloadConfig(config ProxyConfig) error {
 	if err != nil {
 		return err
 	}
+	policy.constraints = cloneProxyConstraints(s.runtimePolicy().constraints)
+	policy.standalone = s.runtimePolicy().standalone
 	s.policy.Store(policy)
 	return nil
 }
@@ -523,7 +561,7 @@ func (s *ProxyServer) newHTTPProxy(baseEnv map[string]string) (*goproxy.ProxyHtt
 	}
 	proxy := goproxy.NewProxyHttpServer()
 	upstreamProxy := proxyUpstreamFunc(true, baseEnv)
-	proxy.Tr = &http.Transport{
+	transport := &http.Transport{
 		Proxy: func(request *http.Request) (*url.URL, error) {
 			if !s.runtimePolicy().settings.AllowUpstreamProxy || !s.requestMayUseUpstreamProxy(request) {
 				return nil, nil
@@ -535,13 +573,31 @@ func (s *ProxyServer) newHTTPProxy(baseEnv map[string]string) (*goproxy.ProxyHtt
 		TLSClientConfig:     &tls.Config{RootCAs: rootCAs, MinVersion: tls.VersionTLS12},
 		TLSHandshakeTimeout: 30 * time.Second,
 	}
+	// Rust #61860: an MITM'd HTTPS request carries the attribution on the outer
+	// CONNECT the transport opens toward the upstream proxy.
+	transport.GetProxyConnectHeader = s.upstreamProxyConnectHeader
+	proxy.Tr = transport
 	var upstreamConnectDial func(network, address string) (net.Conn, error)
 	if upstream := ProxyAddressForConnect(baseEnv); upstream != nil {
 		upstreamConnectDial = proxy.NewConnectDialToProxy(upstream.Raw)
 	}
 	proxy.ConnectDialWithReq = func(request *http.Request, networkName, address string) (net.Conn, error) {
-		if s.runtimePolicy().settings.AllowUpstreamProxy && upstreamConnectDial != nil && s.mayUseUpstreamProxyForAddress(address) {
-			return upstreamConnectDial(networkName, address)
+		if s.runtimePolicy().settings.AllowUpstreamProxy && s.mayUseUpstreamProxyForAddress(address) {
+			if upstream := ProxyAddressForConnect(baseEnv); upstream != nil {
+				// Rust #61860: the tunnel's CONNECT carries the attribution only
+				// when the selected upstream is the designated endpoint.
+				if value := s.toolCallAttribution().headerValueFor(upstream); value != "" {
+					dial := proxy.NewConnectDialToProxyWithHandler(upstream.Raw, func(connectReq *http.Request) {
+						connectReq.Header.Set(ToolCallAttributionHeader, value)
+					})
+					if dial != nil {
+						return dial(networkName, address)
+					}
+				}
+				if upstreamConnectDial != nil {
+					return upstreamConnectDial(networkName, address)
+				}
+			}
 		}
 		return s.dialCheckedTarget(request.Context(), networkName, address)
 	}
@@ -592,6 +648,24 @@ func (s *ProxyServer) proxyPrivateIPsViaUpstreamEnabled() bool {
 		return false
 	}
 	return s.proxyPrivateIPsViaUpstream.Load()
+}
+
+// SetTcpUpstreamProxy records the executor-provisioned mandatory HTTP CONNECT
+// next hop for opaque SOCKS TCP (Rust #61372
+// NetworkProxyState::set_tcp_upstream_proxy). It never changes destination
+// policy, and the wire policy cannot set or clear it.
+func (s *ProxyServer) SetTcpUpstreamProxy(proxy *TcpUpstreamProxy) {
+	if s == nil {
+		return
+	}
+	s.tcpUpstreamProxy.Store(normalizeTcpUpstreamProxy(proxy))
+}
+
+func (s *ProxyServer) tcpUpstreamProxyValue() *TcpUpstreamProxy {
+	if s == nil {
+		return nil
+	}
+	return s.tcpUpstreamProxy.Load()
 }
 
 // requestMayUseUpstreamProxy is the managed-network half of the upstream proxy
@@ -855,6 +929,7 @@ func (s *ProxyServer) handlePlaintextHTTPTunnel(client net.Conn, reader *bufio.R
 		}
 		removeProxyHopByHopRequestHeaders(request.Header)
 		request.Header.Del("Proxy-Connection")
+		request.Header.Del(ToolCallAttributionHeader)
 		policy.broker.InjectRequestHeadersForDestination("http", host, port, request.URL.Path, map[string][]string(request.Header))
 		response, err := transport.RoundTrip(request)
 		if err != nil {
@@ -963,6 +1038,7 @@ func (s *ProxyServer) handlePlaintextTunnelHTTP2(client net.Conn, reader *bufio.
 		outgoing.RequestURI = ""
 		outgoing.Header = request.Header.Clone()
 		removeProxyHopByHopRequestHeaders(outgoing.Header)
+		outgoing.Header.Del(ToolCallAttributionHeader)
 		policy.broker.InjectRequestHeadersForDestination("http", host, port, outgoing.URL.Path, map[string][]string(outgoing.Header))
 		response, err := transport.RoundTrip(outgoing)
 		if err != nil {
@@ -1015,6 +1091,7 @@ func (s *ProxyServer) handlePlaintextTunnelUpgrade(client net.Conn, reader *bufi
 	request.URL.Scheme = "http"
 	request.URL.Host = net.JoinHostPort(host, strconv.Itoa(int(port)))
 	request.RequestURI = ""
+	request.Header.Del(ToolCallAttributionHeader)
 	s.runtimePolicy().broker.InjectRequestHeadersForDestination("http", host, port, request.URL.Path, map[string][]string(request.Header))
 	upstream, err := net.DialTimeout("tcp", request.URL.Host, 30*time.Second)
 	if err != nil {
@@ -1120,6 +1197,8 @@ func (s *ProxyServer) handleHTTPRequest(request *http.Request, ctx *goproxy.Prox
 			return request, proxyBlockedHTTPResponse(request, reason)
 		}
 	}
+	// Rust #61860: never forward a caller-supplied attribution header.
+	request.Header.Del(ToolCallAttributionHeader)
 	scheme := "http"
 	if isMITM {
 		scheme = "https"
@@ -1180,6 +1259,13 @@ func (s *ProxyServer) handleHTTPRequest(request *http.Request, ctx *goproxy.Prox
 		policy.broker.InjectRequestHeadersForDestination(scheme, host, requestPort, path, request.Header)
 	}
 	removeProxyHopByHopRequestHeaders(request.Header)
+	if !isMITM {
+		// Rust #61860: plaintext HTTP requests carry attribution only when the
+		// selected upstream is the designated endpoint.
+		if value := s.upstreamAttributionHeaderForRequest(request); value != "" {
+			request.Header.Set(ToolCallAttributionHeader, value)
+		}
+	}
 	if substitution != nil {
 		if err := substitution.Apply(request, bodyFramingSupported); err != nil {
 			return request, proxyBlockedHTTPResponse(request, ProxyReasonMITMHookDenied)
@@ -1707,6 +1793,11 @@ func (s *ProxyServer) dialCheckedTargetForProtocol(ctx context.Context, network 
 		if !settings.AllowLocalBinding && IsNonPublicProxyIP(ip) {
 			return nil, fmt.Errorf("network target rejected by policy")
 		}
+		// Rust #66295: an address literal is checked against deny and review
+		// rules for every spelling that dials the same peer, including NAT64.
+		if reason := s.resolvedAddressPolicyReason(ctx, protocol, host, port, ip); reason != "" {
+			return nil, fmt.Errorf("network target rejected by policy: %s", reason)
+		}
 		return dialer.DialContext(ctx, network, address)
 	}
 	addresses, err := proxyLookupIPAddr(ctx, host)
@@ -1764,21 +1855,19 @@ func (s *ProxyServer) resolvedAddressPolicyReason(ctx context.Context, protocol 
 		Port:          port,
 		EnvironmentID: s.environmentID,
 	}
-	for _, spelling := range proxyIPSpellings(ip) {
-		if policy.denyMatcher != nil && policy.denyMatcher.Match(spelling) {
-			decision := DenyProxyDecisionWithSource(ProxyReasonDenied, ProxyDecisionSourceBaselinePolicy)
-			s.emitProxyPolicyAudit(request, decision, false)
-			s.recordBlockedRequest(ctx, request, decision, policy.settings.Mode)
-			return decision.Reason
-		}
-		if policy.reviewMatcher != nil && policy.reviewMatcher.Match(spelling) {
-			// A review rule scoped to this address is not satisfied by an
-			// approval granted for the hostname, so the connection fails closed.
-			decision := DenyProxyDecisionWithSource(ProxyReasonPolicyDenied, ProxyDecisionSourceBaselinePolicy)
-			s.emitProxyPolicyAudit(request, decision, false)
-			s.recordBlockedRequest(ctx, request, decision, policy.settings.Mode)
-			return decision.Reason
-		}
+	if policy.denyMatcher != nil && policy.denyMatcher.RestrictsIP(ip) {
+		decision := DenyProxyDecisionWithSource(ProxyReasonDenied, ProxyDecisionSourceBaselinePolicy)
+		s.emitProxyPolicyAudit(request, decision, false)
+		s.recordBlockedRequest(ctx, request, decision, policy.settings.Mode)
+		return decision.Reason
+	}
+	if policy.reviewMatcher != nil && policy.reviewMatcher.RestrictsIP(ip) {
+		// A review rule scoped to this address is not satisfied by an
+		// approval granted for the hostname, so the connection fails closed.
+		decision := DenyProxyDecisionWithSource(ProxyReasonPolicyDenied, ProxyDecisionSourceBaselinePolicy)
+		s.emitProxyPolicyAudit(request, decision, false)
+		s.recordBlockedRequest(ctx, request, decision, policy.settings.Mode)
+		return decision.Reason
 	}
 	return ""
 }
@@ -1827,6 +1916,12 @@ func (s *ProxyServer) dialSOCKSUpstreamTunnel(ctx context.Context, address strin
 	if s == nil {
 		return nil, false, nil
 	}
+	if upstream := s.tcpUpstreamProxyValue(); upstream != nil {
+		// Rust #61372: a provisioned next hop is mandatory for opaque SOCKS
+		// TCP. Failures never fall back to a direct dial.
+		conn, err := s.dialMandatoryTCPUpstream(ctx, upstream, address)
+		return conn, true, err
+	}
 	policy := s.runtimePolicy()
 	if policy == nil || !policy.settings.AllowUpstreamProxy || !s.mayUseUpstreamProxyForAddress(address) {
 		return nil, false, nil
@@ -1856,6 +1951,106 @@ func (s *ProxyServer) dialSOCKSUpstreamTunnel(ctx context.Context, address strin
 		return nil, true, err
 	}
 	return tunnel, true, nil
+}
+
+// dialMandatoryTCPUpstream forwards one already-authorized SOCKS TCP target
+// through the executor's provisioned HTTP CONNECT next hop (Rust #61372
+// TcpUpstreamProxy::connect). Destination policy ran before this point; the
+// checks here preserve the Rust restrictions on the target spelling and on
+// tunnelling back into the upstream listener.
+func (s *ProxyServer) dialMandatoryTCPUpstream(ctx context.Context, upstream *TcpUpstreamProxy, address string) (net.Conn, error) {
+	policy := s.runtimePolicy()
+	if policy == nil || !policy.settings.AllowUpstreamProxy {
+		return nil, errors.New("upstream proxies are disabled by network policy")
+	}
+	host, portText, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	port, err := strconv.ParseUint(portText, 10, 16)
+	if err != nil || port == 0 {
+		return nil, fmt.Errorf("invalid SOCKS TCP target port %q", portText)
+	}
+	targetHost := NormalizeProxyHost(host)
+	upstreamAddress := upstream.Address()
+	if upstreamAddress == "" {
+		return nil, errors.New("TCP upstream proxy is unconfigured")
+	}
+	if uint16(port) == upstream.Port && targetHost == NormalizeProxyHost(upstream.Host) {
+		return nil, errors.New("cannot tunnel back into the TCP upstream proxy")
+	}
+	authority := address
+	targetIP := proxyIPLiteral(targetHost)
+	if targetIP != nil {
+		if reason := s.resolvedAddressPolicyReason(ctx, ProxyProtocolSocks5TCP, host, portText, targetIP); reason != "" {
+			return nil, fmt.Errorf("IP destination cannot use the TCP upstream proxy: %s", reason)
+		}
+		if IsNonPublicProxyIP(targetIP) && !(s.proxyPrivateIPsViaUpstreamEnabled() && IsPrivateNetworkProxyIP(targetIP)) {
+			return nil, errors.New("IP destination cannot use the TCP upstream proxy")
+		}
+		authority = net.JoinHostPort(targetIP.String(), portText)
+	} else if targetHost == "localhost" || strings.HasSuffix(targetHost, ".localhost") || !s.permitsRemoteTCPDNS() {
+		return nil, errors.New("destination requires local address enforcement")
+	}
+	dialer := net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	raw, err := dialer.DialContext(ctx, "tcp", upstreamAddress)
+	if err != nil {
+		return nil, fmt.Errorf("dial TCP upstream proxy: %w", err)
+	}
+	if targetIP != nil && uint16(port) == upstream.Port {
+		if peer, ok := raw.RemoteAddr().(*net.TCPAddr); ok && peer != nil && peer.IP.Equal(targetIP) {
+			_ = raw.Close()
+			return nil, errors.New("cannot tunnel back into the TCP upstream proxy")
+		}
+	}
+	_ = raw.SetDeadline(time.Now().Add(10 * time.Second))
+	tunnel, err := authenticateProxyTunnel(ctx, raw, authority, upstream.Host, nil)
+	_ = raw.SetDeadline(time.Time{})
+	if err != nil {
+		_ = raw.Close()
+		return nil, err
+	}
+	return tunnel, nil
+}
+
+// permitsRemoteTCPDNS mirrors Rust's
+// NetworkProxyState::permits_remote_tcp_dns: a hostname target may be sent to
+// the upstream proxy only when local binding is allowed and no deny or review
+// rule can constrain the addresses it resolves to.
+func (s *ProxyServer) permitsRemoteTCPDNS() bool {
+	if s == nil {
+		return false
+	}
+	policy := s.runtimePolicy()
+	if policy == nil {
+		return false
+	}
+	return policy.settings.AllowLocalBinding &&
+		!proxyPatternsMayRestrictIP(policy.settings.DeniedDomains()) &&
+		!proxyPatternsMayRestrictIP(policy.settings.ReviewDomains)
+}
+
+// proxyPatternsMayRestrictIP reports whether any selector is written in an
+// address-only spelling, including IPv4/IPv6 literals and numeric wildcards.
+// Domain selectors never restrict an address the upstream proxy resolves.
+func proxyPatternsMayRestrictIP(patterns []string) bool {
+	for _, pattern := range patterns {
+		value := strings.TrimSpace(pattern)
+		if value == "" {
+			continue
+		}
+		if value == "*" {
+			return true
+		}
+		unbracketed := strings.Trim(value, "[]")
+		if ip := net.ParseIP(strings.SplitN(unbracketed, "%", 2)[0]); ip != nil {
+			return true
+		}
+		if !strings.ContainsAny(value, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_") {
+			return true
+		}
+	}
+	return false
 }
 
 // listenerOwnsAddress reports whether address is one of this proxy's own listen
@@ -1963,7 +2158,7 @@ func (s *ProxyServer) evaluateProxyPolicy(ctx context.Context, request ProxyPoli
 	// so a matching host is not yet authorized for the pre-approval DNS guard.
 	needsReview := policy.reviewMatcher != nil && policy.reviewMatcher.Match(request.Host)
 	if !settings.AllowLocalBinding {
-		if baselineLocalBindingReason(request, allowlist, allowed && !needsReview) != "" {
+		if baselineLocalBindingReason(request, allowlist, allowed && !needsReview, policy) != "" {
 			return deny(ProxyReasonNotAllowedLocal, ProxyDecisionSourceBaselinePolicy)
 		}
 	}
@@ -1983,7 +2178,7 @@ func (s *ProxyServer) evaluateProxyPolicy(ctx context.Context, request ProxyPoli
 			// or explicit deny policy. Re-run the local/private guard for the now
 			// authorized host before honoring the approval, so an approved host
 			// that resolves (or rebinds) to a non-public address is still rejected.
-			if !settings.AllowLocalBinding && approvedLocalBindingReason(request, allowlist) != "" {
+			if !settings.AllowLocalBinding && approvedLocalBindingReason(request, allowlist, policy) != "" {
 				return deny(ProxyReasonNotAllowedLocal, ProxyDecisionSourceBaselinePolicy)
 			}
 			decision.Reason = ProxyReasonNotAllowed
@@ -2007,8 +2202,8 @@ func (s *ProxyServer) evaluateProxyPolicy(ctx context.Context, request ProxyPoli
 // branch only runs for a host that is already allowlisted. A request that is
 // merely *decidable* (policyDecider configured) is not yet authorized to touch
 // DNS; an approval grants that later, in approvedLocalBindingReason.
-func baselineLocalBindingReason(request ProxyPolicyRequest, allowlist []string, authorized bool) string {
-	if handled, reason := literalLocalBindingReason(request, allowlist); handled {
+func baselineLocalBindingReason(request ProxyPolicyRequest, allowlist []string, authorized bool, policy *proxyRuntimePolicy) string {
+	if handled, reason := literalLocalBindingReason(request, allowlist, policy); handled {
 		return reason
 	}
 	if authorized && proxyHostResolvesToNonPublicIP(request.Host, request.Port) {
@@ -2023,8 +2218,8 @@ func baselineLocalBindingReason(request ProxyPolicyRequest, allowlist []string, 
 // restriction. Mirrors Rust #51650's
 // host_blocked_with_local_binding(HostAuthorization::Approved) recheck after
 // the decider, and its inner-HTTPS re-check after an approved CONNECT.
-func approvedLocalBindingReason(request ProxyPolicyRequest, allowlist []string) string {
-	if handled, reason := literalLocalBindingReason(request, allowlist); handled {
+func approvedLocalBindingReason(request ProxyPolicyRequest, allowlist []string, policy *proxyRuntimePolicy) string {
+	if handled, reason := literalLocalBindingReason(request, allowlist, policy); handled {
 		return reason
 	}
 	if proxyHostResolvesToNonPublicIP(request.Host, request.Port) {
@@ -2037,16 +2232,40 @@ func approvedLocalBindingReason(request ProxyPolicyRequest, allowlist []string) 
 // any DNS lookup. handled reports whether the host was such a literal, so the
 // caller must not additionally fall through to the DNS-backed branch (mirrors
 // the original `if literal { .. } else if resolves_non_public { .. }`).
-func literalLocalBindingReason(request ProxyPolicyRequest, allowlist []string) (handled bool, reason string) {
+func literalLocalBindingReason(request ProxyPolicyRequest, allowlist []string, policy *proxyRuntimePolicy) (handled bool, reason string) {
 	normalizedHost := request.Host
 	parsedHost, _ := ParseProxyHost(normalizedHost)
 	if ip := proxyIPLiteral(normalizedHost); IsNonPublicProxyIP(ip) || IsLoopbackProxyHost(parsedHost) {
-		if !explicitLocalProxyAllowlisted(allowlist, normalizedHost) {
+		if !explicitLocalGrantAllowed(policy, allowlist, normalizedHost) {
 			return true, ProxyReasonNotAllowedLocal
 		}
 		return true, ""
 	}
 	return false, ""
+}
+
+// explicitLocalGrantAllowed mirrors Rust #62882's explicit_local_allow check: the
+// effective policy must name the literal, and an attached executor's grant must
+// also satisfy the controller's allowlist constraints. A standalone proxy may
+// narrow a managed wildcard to an explicit local grant.
+func explicitLocalGrantAllowed(policy *proxyRuntimePolicy, allowlist []string, host string) bool {
+	if !explicitLocalProxyAllowlisted(allowlist, host) {
+		return false
+	}
+	if policy == nil {
+		return true
+	}
+	constraints := policy.constraints
+	if policy.standalone && constraints.AllowlistExpansionEnabled == nil {
+		return true
+	}
+	if constraints.AllowlistExpansionEnabled != nil && *constraints.AllowlistExpansionEnabled {
+		return true
+	}
+	if constraints.AllowedDomains == nil {
+		return true
+	}
+	return explicitLocalProxyAllowlisted(*constraints.AllowedDomains, host)
 }
 
 const maxProxyBlockedEvents = 200

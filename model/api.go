@@ -66,6 +66,8 @@ func (p *ModelListParams) MarshalJSON() ([]byte, error) {
 // discovery access metadata (Rust #44893). Program names are camelCase.
 type ModelAccessProgramsSummary struct {
 	Cyber []string `json:"cyber"`
+	// DaybreakAvailability is the app-server camelCase status (Rust #62499).
+	DaybreakAvailability string `json:"daybreakAvailability"`
 }
 
 // ModelAccessProgramsSummaryFromInfo converts catalog metadata (snake_case) to
@@ -74,7 +76,10 @@ func ModelAccessProgramsSummaryFromInfo(programs *ModelAccessPrograms) *ModelAcc
 	if programs == nil {
 		return nil
 	}
-	out := &ModelAccessProgramsSummary{Cyber: make([]string, 0, len(programs.Cyber))}
+	out := &ModelAccessProgramsSummary{
+		Cyber:                make([]string, 0, len(programs.Cyber)),
+		DaybreakAvailability: DaybreakAvailabilityWireValue(programs.DaybreakAvailability),
+	}
 	for _, program := range programs.Cyber {
 		switch program {
 		case CyberAccessProgramStandard:
@@ -86,6 +91,22 @@ func ModelAccessProgramsSummaryFromInfo(programs *ModelAccessPrograms) *ModelAcc
 		}
 	}
 	return out
+}
+
+// DaybreakAvailabilityWireValue maps the catalog's snake_case status to the
+// app-server camelCase wire value; missing and unknown statuses normalize to
+// "default" (Rust v2 protocol, #62499).
+func DaybreakAvailabilityWireValue(value DaybreakAvailability) string {
+	switch value {
+	case DaybreakAvailabilityAvailable:
+		return "available"
+	case DaybreakAvailabilityEnrollmentRequired:
+		return "enrollmentRequired"
+	case DaybreakAvailabilityUnavailableForModel:
+		return "unavailableForModel"
+	default:
+		return "default"
+	}
 }
 
 type ModelSummary struct {
@@ -231,6 +252,12 @@ type ProviderCapabilitiesReadResponse struct {
 // ProviderListParams is the empty request body for modelProvider/list.
 type ProviderListParams struct{}
 
+// ProviderDefaultSetParams mirrors Rust's ModelProviderDefaultSetParams: the
+// configured provider used by default for new threads and unscoped model lists.
+type ProviderDefaultSetParams struct {
+	ProviderID string `json:"providerId"`
+}
+
 // ProviderListResponse mirrors Rust's app-server ModelProviderListResponse.
 type ProviderListResponse struct {
 	Data              []ProviderSummary `json:"data"`
@@ -340,6 +367,16 @@ func NewModelService(manager ModelsManager) *ModelService {
 		manager = NewStaticModelsManager(BundledModelsResponse())
 	}
 	return &ModelService{manager: manager}
+}
+
+// Manager exposes the catalog manager backing the service. Callers that own a
+// thread-scoped catalog comparison use it to reuse the startup manager when a
+// thread resolves to the same provider and catalog (Rust ThreadModelCatalog).
+func (s *ModelService) Manager() ModelsManager {
+	if s == nil || s.manager == nil {
+		return NewStaticModelsManager(BundledModelsResponse())
+	}
+	return s.manager
 }
 
 // RefreshAfterAuthChange forwards Rust #46508's best-effort catalog refresh
@@ -538,6 +575,17 @@ func parseStrategy(value string) RefreshStrategy {
 	}
 }
 
+// appServerMultiAgentVersion projects a model's core multi-agent version onto
+// the app-server enum, which has no V3 member: Rust #64735 reports V3 as `v2`
+// because both selections run on the same runtime.
+func appServerMultiAgentVersion(value string) string {
+	version := strings.TrimSpace(value)
+	if strings.EqualFold(version, "v3") {
+		return "v2"
+	}
+	return version
+}
+
 func summaryFromModel(info ModelInfo, hidden bool) ModelSummary {
 	summary := ModelSummary{
 		ID:                        info.Slug,
@@ -557,7 +605,7 @@ func summaryFromModel(info ModelInfo, hidden bool) ModelSummary {
 		priority:                  info.Priority,
 	}
 	summary.AvailableAccessPrograms = ModelAccessProgramsSummaryFromInfo(info.AvailableAccessPrograms)
-	if version := strings.TrimSpace(info.MultiAgentVersion); version != "" {
+	if version := appServerMultiAgentVersion(info.MultiAgentVersion); version != "" {
 		summary.MultiAgentVersion = &version
 	}
 	if info.DefaultServiceTier != "" {

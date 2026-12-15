@@ -9,6 +9,7 @@ import (
 	"codex_core/agent"
 	"codex_core/agentboard"
 	"codex_core/apps"
+	"codex_core/codemode"
 	"codex_core/compact"
 	"codex_core/execserver"
 	featureflags "codex_core/features"
@@ -52,10 +53,18 @@ type ToolRegistryOptions struct {
 	MCPTools      []mcp.RuntimeToolInfo
 	MCPConnectors []mcp.RuntimeConnector
 	MCPExposure   tool.Exposure
+	// SafeImageDecoder mirrors the safe_image_decoder feature: MCP image content
+	// is validated through the reviewed sanitizer.
+	SafeImageDecoder bool
 	// AppsConfigValues is the effective `[apps]` config section, used for the
 	// per-connector tool-exposure omissions Rust reads from the config layer
 	// stack in its tool spec plan (#46035). Nil disables connector omissions.
 	AppsConfigValues map[string]any
+	// PluginsConfigValues is the effective `[plugins]` config section. Rust #66308
+	// gates an encrypted MCP tool on an allowlisted connector whose plugin is
+	// enabled, so the exposure policy needs the same policy snapshot the plugin
+	// activation checks use. Nil means no plugin is explicitly enabled.
+	PluginsConfigValues map[string]any
 	// MCPTurnMetadata supplies the turn-metadata document every MCP tool call
 	// reports in `_meta` (Rust build_mcp_tool_call_request_meta). Nil omits the
 	// entry; the callback runs per call so live turn state is current.
@@ -73,10 +82,17 @@ type ToolRegistryOptions struct {
 	// MCPToolRequestMetaHook is the host-scoped private metadata hook for one
 	// server/tool registration. Nil disables the hook.
 	MCPToolRequestMetaHook *mcp.MCPToolRequestMetaHook
-	// MCPToolAdmission rejects a prepared MCP call before approval or dispatch.
-	// Search uses it to keep one provider responsible for a thread's browsing
-	// references when a background call outlives its sampling step.
-	MCPToolAdmissionHook func(info *mcp.RuntimeToolInfo, callID string) error
+	// MCPSearch carries the issuing step's Search MCP admission and metadata
+	// policy. Nil preserves the ordinary MCP path.
+	MCPSearch *mcp.SearchMCPOptions
+	// MCPWorkBudgetCheck rechecks the shared rollout budget immediately before
+	// the MCP request is handed to the server (Rust #61578). A denial is
+	// reported to the model as an aborted call; nil disables the check.
+	MCPWorkBudgetCheck func() error
+	// MCPDirectAppsToolStartObserver reports a direct, host-owned Apps call that
+	// passed admission for the turn's pending milestone watch (Rust #65560).
+	// Nil disables the report.
+	MCPDirectAppsToolStartObserver func(callID string, resourceURI string)
 	// MCPCyberAccessProgram supplies the issuing turn's explicit Cyber program
 	// for a matching agent registration (Rust turn_context.cyber_access_program).
 	MCPCyberAccessProgram func() string
@@ -99,16 +115,16 @@ type ToolRegistryOptions struct {
 	// #45409). WindowID is the same `{thread_id}:{window_number}` string the
 	// turn's Responses client metadata reports as `x-codex-window-id`.
 	WindowID string
+	// MCPResultBodyCapture permits direct Apps calls to retain their connector
+	// result body for this turn (Rust connector_tool_result_passthrough,
+	// #62392). Nil leaves every call without a captured body.
+	MCPResultBodyCapture *McpResultBodyCapture
 	// MCPConnectorAuthFailureObserver reports a host-owned apps call whose raw
 	// result is a trusted connector authentication failure, so the caller can
 	// classify the call for analytics (Rust #45716). Nil leaves the report off.
 	MCPConnectorAuthFailureObserver func(callID string)
-	// MCPSourceObserver receives every completed MCP tools/call so the thread can
-	// accumulate its cumulative MCP attribution (Rust `record_mcp_source`). Nil
-	// leaves the report off.
-	MCPSourceObserver         func(source mcp.McpCallSource)
-	OrchestratorSkillsEnabled *bool
-	SkillProviders            *skillprovider.Registry
+	OrchestratorSkillsEnabled       *bool
+	SkillProviders                  *skillprovider.Registry
 	// CloudSkillProvider replaces MCP resource discovery for the cloud
 	// (orchestrator) catalog when the host supplies a frozen snapshot
 	// (Rust #55631). Nil keeps the MCP-backed path.
@@ -130,6 +146,11 @@ type ToolRegistryOptions struct {
 	// FunctionDescriptionPrefixes carries the active model's
 	// functions-namespace per-tool guidance (Rust #51930).
 	FunctionDescriptionPrefixes map[string]string
+	// ModelToolMessages carries the selected model's tool catalog entry. Its
+	// four prefix tables share description_prefix_budget_bytes, validated
+	// before any tool availability is resolved (Rust #62534). Nil skips the
+	// catalog-level check while still preparing the explicit prefix maps.
+	ModelToolMessages *model.ToolMessages
 	// IndirectDescriptionPrefixes carries the active model's guidance for
 	// Code Mode, ALL_TOOLS, and tool search renderings (Rust #47642).
 	IndirectDescriptionPrefixes *tool.IndirectDescriptionPrefixes
@@ -137,9 +158,20 @@ type ToolRegistryOptions struct {
 	// metadata (Guardian review sessions).
 	SuppressActorConfirmationPolicies bool
 
-	AgentController                agent.ToolController
-	AgentExposure                  tool.Exposure
-	AgentVersion                   agent.MultiAgentVersion
+	AgentController agent.ToolController
+	AgentExposure   tool.Exposure
+	AgentVersion    agent.MultiAgentVersion
+	// AgentCatalogVersion is the multi-agent version the active model catalog
+	// declares; V3 selects its own tool descriptions unless the catalog
+	// declares V3 (Rust #65076).
+	AgentCatalogVersion agent.MultiAgentVersion
+	// AgentDisableDelegation omits spawn_agent for a V3 worker whose model does
+	// not allow delegation. Its send_message/stop_agent tools stay required.
+	AgentDisableDelegation bool
+	// AgentNativeToolsDisabled reports that multi_agent_v2.disable_native_tools
+	// removed the native collaboration surface, so a V3 worker has no reporting
+	// tools to require (Rust #65076 checks only when they are enabled).
+	AgentNativeToolsDisabled       bool
 	AgentNamespace                 string
 	AgentUsageHintText             *string
 	AgentWaitDefault               time.Duration
@@ -148,6 +180,12 @@ type ToolRegistryOptions struct {
 	AgentWaitConfigured            bool
 	AgentHideSpawnMetadata         bool
 	AgentExposeSpawnModelOverrides bool
+	// AgentModelListing supplies the `list_agent_models` output when the
+	// model-catalog lookup feature is enabled (Rust #66478).
+	AgentModelListing func() string
+	// AgentExposeSpawnServiceTier exposes the optional `service_tier` spawn
+	// argument (Rust #63376).
+	AgentExposeSpawnServiceTier bool
 	// AgentToolOverrides carries the model catalog's per-tool Multi-Agent V2
 	// overrides (Rust ModelMessages::multi_agent_tool_*, #46505).
 	AgentToolOverrides map[string]agent.MultiAgentToolOverride
@@ -156,6 +194,9 @@ type ToolRegistryOptions struct {
 	AgentToolOverrideStore *agent.MultiAgentToolOverrideStore
 	AgentRoles             map[string]agent.RoleConfig
 	AgentDefaults          agent.SpawnDefaults
+	// AgentWakeOnAgentMessages tells the V2 send_message description that the
+	// wake_on_agent_messages feature is enabled (Rust #67139).
+	AgentWakeOnAgentMessages bool
 	// AgentGuardianNativeMultiAgentReview opts state-changing MAv2 calls into
 	// synchronous Guardian review (Rust #57451).
 	AgentGuardianNativeMultiAgentReview bool
@@ -171,16 +212,9 @@ type ToolRegistryOptions struct {
 	ImageGeneration *ImageGenerationOptions
 	ViewImage       *tool.ViewImageOptions
 
-	EnableCore        bool
-	EnableShell       bool
-	EnableUnifiedExec bool
-	// StableEnvironmentTools mirrors the default-off `stable_environment_tools`
-	// feature (Rust #50962): environment-backed tools stay advertised while an
-	// executor starts, an explicit environment selector only needs to be a
-	// selected environment, and `shell`/`login` stay on the exec_command schema.
-	// The default (off) exposes environment-backed tools only when a usable
-	// environment exists, which is upstream's default.
-	StableEnvironmentTools       bool
+	EnableCore                   bool
+	EnableShell                  bool
+	EnableUnifiedExec            bool
 	EnableCodeMode               bool
 	CodeModeProvider             tool.CodeModeRemoteProvider
 	CodeModeRuntime              *tool.CodeModeRuntime
@@ -210,7 +244,13 @@ type ToolRegistryOptions struct {
 	// CodeModeToolInputSchemaMaxBytes enlarges the rendered Code Mode input
 	// type budget when set (Rust #47936).
 	CodeModeToolInputSchemaMaxBytes int
-	DisableCodeModeFallback         bool
+	// CodeModeSchemaComposition selects Rust #65597's composed JSON Schema
+	// rendering for Code Mode signatures (`code_mode_schema_composition`).
+	CodeModeSchemaComposition bool
+	// CodeModeAllToolsSchema selects Rust #64939's structured ALL_TOOLS entries
+	// (`code_mode_all_tools_schema`), either from the feature or a model override.
+	CodeModeAllToolsSchema  bool
+	DisableCodeModeFallback bool
 	// ToolMode is the turn's resolved tool mode (Rust `effective_tool_mode`).
 	// CodeModeOnly keeps the MCP resource helpers registered even without
 	// configured servers (Rust #50546).
@@ -221,16 +261,28 @@ type ToolRegistryOptions struct {
 	// feature (Rust #54741 `6d8b4c7479`): the host installs the file-copy
 	// extension, and the tool stays advertised whether or not the turn selected
 	// an environment.
-	EnableMultiEnvCopyFile     bool
-	EnableRequestPermissions   bool
+	EnableMultiEnvCopyFile   bool
+	EnableRequestPermissions bool
+	// PerEnvironmentContext mirrors the `per_environment_context` feature
+	// (Rust #65434): request_permissions describes its selector as required as
+	// soon as a second environment is attached.
+	PerEnvironmentContext      bool
 	RequestPermissionsReviewer tool.RequestPermissionsReviewer
-	EnableAgents               bool
-	EnableToolSearch           bool
-	OmitToolSearchSources      bool
+	// EnvironmentIDDescription is Rust #65434's
+	// `executor_environment_id_description` for the turn: the exact
+	// `environment_id` schema description the shell family and view_image
+	// declare. Nil keeps Go's derivation from the resolved environment list.
+	EnvironmentIDDescription *string
+	EnableAgents             bool
+	EnableToolSearch         bool
+	OmitToolSearchSources    bool
 	// DisableRequestUserInput hides request_user_input when
 	// tools.experimental_request_user_input.enabled is false (Rust #51908).
 	DisableRequestUserInput bool
 	EnableCurrentTimeTool   bool
+	// CurrentTimeToolExposure defers the clock tool when the host selects the
+	// `defer_current_time_tool` feature and Code Mode can discover it (Rust #66580).
+	CurrentTimeToolExposure tool.Exposure
 	EnableSleepTool         bool
 	// NonfatalClockReadErrors mirrors the feature of the same name (#46006).
 	NonfatalClockReadErrors  bool
@@ -240,14 +292,17 @@ type ToolRegistryOptions struct {
 	// model-visible surface unless the `token_budget` feature is enabled
 	// (Rust core/src/tools/spec_plan.rs).
 	DisableGetContextRemaining bool
-	NewContextWindow           func()
+	NewContextWindow           func() error
 	// SendUserMessageAsync, when set, emits an asynchronous user-visible
 	// agent message for the send_user_message_async tool (#39319).
 	SendUserMessageAsync func(message string)
-	// SendUserMessageAsyncDescription, when set, overrides the built-in
-	// description of the send_user_message_async tool with the model-catalog
-	// value (#41461). A non-nil pointer to an empty string keeps it empty.
-	SendUserMessageAsyncDescription *string
+	// SendMessageToUserAsyncDescription/Parameters carry the model catalog
+	// send_message_to_user_async entry into the free-form async message tool
+	// (Rust #65401). A non-nil description - including an empty string -
+	// replaces the built-in one; a missing or invalid schema keeps the bundled
+	// parameters.
+	SendMessageToUserAsyncDescription *string
+	SendMessageToUserAsyncParameters  *string
 	// RequestUserInputAsyncDescription/Parameters carry the model catalog's
 	// `send_user_message_async` entry into the request_user_input_async schema
 	// (Rust #47773).
@@ -300,6 +355,17 @@ func MultiAgentToolOverridesFromCatalog(messages *model.ModelMessages) map[strin
 		return nil
 	}
 	return out
+}
+
+// MultiAgentToolsInCodeMode mirrors Rust #61854: model metadata can decide
+// whether native multi-agent tools follow the model's tool mode. When the
+// catalog omits the flag, the runtime's `multi_agent_v2.non_code_mode_only`
+// setting keeps its historical meaning.
+func MultiAgentToolsInCodeMode(info *model.ModelInfo, nonCodeModeOnly bool) bool {
+	if info != nil && info.MultiAgentToolsInCodeMode != nil {
+		return *info.MultiAgentToolsInCodeMode
+	}
+	return !nonCodeModeOnly
 }
 
 // MessageBoardOptions supplies the caller-bound board and the host-owned
@@ -387,7 +453,6 @@ func DefaultToolRegistryOptions(cwd string) *ToolRegistryOptions {
 		EnableCore:                   true,
 		EnableShell:                  true,
 		EnableUnifiedExec:            featureflags.Enabled(nil, "unified_exec"),
-		StableEnvironmentTools:       featureflags.Enabled(nil, "stable_environment_tools"),
 		// Rust registers the code-mode exec/wait executors from the effective
 		// tool mode, not the code_mode feature flag (finalize_tool_router in
 		// codex-rs/core/src/tools/spec_plan.rs). Register them unconditionally
@@ -406,15 +471,16 @@ func DefaultToolRegistryOptions(cwd string) *ToolRegistryOptions {
 // selector mode the exec_command schema uses, and the readiness facts the
 // executors report when they cannot resolve an environment.
 type TurnEnvironmentPlan struct {
-	// Advertise is Rust's `advertise_environment_tools`: with the
-	// `stable_environment_tools` feature off, environment-backed tools (the
-	// shell family, apply_patch, view_image, request_permissions) exist only
-	// while the turn has a usable environment.
+	// Advertise is Rust's `advertise_environment_tools`. Rust #54098 keeps the
+	// environment-backed tools (the shell family, apply_patch, view_image,
+	// request_permissions) advertised while an executor starts, so a turn always
+	// advertises them and a call against an unready environment reports that
+	// environment instead of the tool disappearing.
 	Advertise bool
-	// IncludeEnvironmentID is Rust's `include_environment_id`
-	// (`ToolEnvironmentMode::Multiple`). Nil keeps Go's pre-#50962 derivation
-	// from the resolved environment list, for hosts that do not model readiness.
-	IncludeEnvironmentID *bool
+	// EnvironmentIDDescription is Rust #65434's
+	// `executor_environment_id_description` supplied by the host. Nil keeps Go's
+	// derivation from the resolved environment list.
+	EnvironmentIDDescription *string
 	// Check carries the readiness facts to the executors. Nil means the host
 	// resolved no readiness, so the executors keep their pre-#50962 behavior.
 	Check *tool.UnifiedExecEnvironmentCheck
@@ -423,28 +489,28 @@ type TurnEnvironmentPlan struct {
 // resolveTurnEnvironmentPlan computes the plan from the host-supplied
 // selections, resolved executors and readiness waiter.
 func resolveTurnEnvironmentPlan(options *ToolRegistryOptions) TurnEnvironmentPlan {
-	stable := options != nil && options.StableEnvironmentTools
 	ready, known := readyEnvironmentCount(options)
-	plan := TurnEnvironmentPlan{Advertise: stable || !known || ready > 0}
+	plan := TurnEnvironmentPlan{Advertise: true}
 	if !known {
 		return plan
 	}
-	selected := 1
-	if options != nil && len(options.SelectedEnvironmentIDs) > 0 {
-		selected = len(options.SelectedEnvironmentIDs)
-	}
-	count := ready
-	if stable {
-		// Rust #50962: the selectors stay stable as readiness changes.
-		count = selected
-	}
-	multiple := count > 1
-	plan.IncludeEnvironmentID = &multiple
 	plan.Check = &tool.UnifiedExecEnvironmentCheck{
 		SelectedEnvironmentIDs: append([]string(nil), options.SelectedEnvironmentIDs...),
 		ReadyEnvironmentCount:  ready,
-		StableEnvironmentTools: stable,
 	}
+	// Rust `tool_environment_mode` counts the turn's selections, so the
+	// selector stays stable while executors come online. The host supplies the
+	// description when the turn's feature set changes the wording
+	// (per_environment_context); otherwise several selections keep the legacy
+	// text and a single selection supplies the default and omits the selector.
+	description := ""
+	switch {
+	case options != nil && options.EnvironmentIDDescription != nil:
+		description = *options.EnvironmentIDDescription
+	case len(options.SelectedEnvironmentIDs) > 1:
+		description = tool.EnvironmentIDLegacyDescription
+	}
+	plan.EnvironmentIDDescription = &description
 	return plan
 }
 
@@ -503,48 +569,17 @@ func isImplicitLocalEnvironmentID(environmentID string) bool {
 }
 
 // execCommandShellParameter mirrors Rust #50962's `include_shell_parameter`.
-func execCommandShellParameter(options *ToolRegistryOptions) bool {
-	if options == nil {
-		return true
-	}
-	if options.StableEnvironmentTools {
-		return true
-	}
-	if options.Shell == nil || options.Shell.Validation.ShellMode != tool.UnifiedExecShellModeZshFork {
-		return true
-	}
-	for i := range options.Shell.UnifiedExecEnvironments {
-		if options.Shell.UnifiedExecEnvironments[i].Remote() {
-			return true
-		}
-	}
-	return false
+// Rust #54098 keeps the argument on the schema regardless of readiness, so a
+// model never has to re-read the declaration as an executor starts.
+func execCommandShellParameter(_ *ToolRegistryOptions) bool {
+	return true
 }
 
-// execCommandLoginParameter mirrors Rust #50962's `include_login_parameter`:
-// with the feature off the `login` argument follows the usable environments'
-// login-shell policy, and the turn-level policy stands in for the implicit
-// local environment.
-func execCommandLoginParameter(options *ToolRegistryOptions) bool {
-	if options == nil || options.Shell == nil {
-		return true
-	}
-	if options.StableEnvironmentTools {
-		return true
-	}
-	environments := options.Shell.UnifiedExecEnvironments
-	if len(environments) == 0 {
-		return options.Shell.Validation.AllowLoginShell
-	}
-	allow := false
-	for i := range environments {
-		if environments[i].AllowLoginShell != nil {
-			allow = allow || *environments[i].AllowLoginShell
-			continue
-		}
-		allow = allow || options.Shell.Validation.AllowLoginShell
-	}
-	return allow
+// execCommandLoginParameter mirrors Rust #50962's `include_login_parameter`.
+// Rust #54098 keeps the argument on the schema; the launch-time policy still
+// decides whether a login shell is honoured.
+func execCommandLoginParameter(_ *ToolRegistryOptions) bool {
+	return true
 }
 
 // contextManagementCatalogOverride converts one context-management catalog
@@ -557,12 +592,25 @@ func contextManagementCatalogOverride(messages *model.ContextManagementToolMessa
 	return &tool.CatalogToolOverride{Description: message.Description, Parameters: message.Parameters}
 }
 
+// codeModeCatalogFormat maps the structured-ALL_TOOLS setting onto the Rust
+// #64939 catalog format.
+func codeModeCatalogFormat(structured bool) tool.CodeModeToolCatalogFormat {
+	if structured {
+		return tool.CodeModeToolCatalogStructured
+	}
+	return tool.CodeModeToolCatalogLegacy
+}
+
 func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 	if options == nil {
 		options = DefaultToolRegistryOptions("")
 	}
+	if err := options.ModelToolMessages.ValidateDescriptionPrefixBudget(); err != nil {
+		return nil, err
+	}
 	registry := tool.NewRegistry()
 	registry.SetDefaultInputSchemaMaxBytes(maxIntTurn(tool.DefaultCodeModeInputSchemaMaxBytes, options.CodeModeToolInputSchemaMaxBytes))
+	registry.SetDefaultCodeModeSchemaComposition(options.CodeModeSchemaComposition)
 	// Rust #50741/#50962: the environment-backed tools are advertised by the
 	// same readiness decision, so it is resolved once per registry.
 	environmentPlan := resolveTurnEnvironmentPlan(options)
@@ -578,6 +626,7 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 			VerifiedAnswerRecorder:         options.VerifiedAnswerRecorder,
 			ClockProvider:                  options.ClockProvider,
 			ThreadID:                       options.ThreadID,
+			CurrentTimeExposure:            options.CurrentTimeToolExposure,
 			EnableCurrentTime:              options.EnableCurrentTimeTool,
 			EnableClockSleep:               options.EnableSleepTool,
 			DisableUpdatePlan:              options.DisableUpdatePlan,
@@ -596,7 +645,10 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 				}
 			}
 			if supported == tool.DefaultSendMessageToUserAsyncToolName {
-				if err := registry.Register(tool.NewSendMessageToUserAsyncHandler(options.SendUserMessageAsync)); err != nil {
+				handler := tool.NewSendMessageToUserAsyncHandler(options.SendUserMessageAsync)
+				handler.Description = options.SendMessageToUserAsyncDescription
+				handler.Parameters = options.SendMessageToUserAsyncParameters
+				if err := registry.Register(handler); err != nil {
 					return nil, err
 				}
 			}
@@ -629,7 +681,7 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 		shellOptions.PluginMetricsResolver = options.PluginMetricsResolver
 		shellOptions.PluginMeasurementTracker = options.PluginMeasurementTracker
 		shellOptions.EnvironmentCheck = environmentPlan.Check
-		shellOptions.IncludeEnvironmentID = environmentPlan.IncludeEnvironmentID
+		shellOptions.EnvironmentIDDescription = environmentPlan.EnvironmentIDDescription
 		shellParameter := execCommandShellParameter(options)
 		loginParameter := execCommandLoginParameter(options)
 		shellOptions.IncludeShellParameter = &shellParameter
@@ -721,13 +773,18 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 			WaitConfigured:                 options.AgentWaitConfigured,
 			HideSpawnMetadata:              options.AgentHideSpawnMetadata,
 			ExposeSpawnModelOverrides:      options.AgentExposeSpawnModelOverrides,
+			ListAgentModels:                options.AgentModelListing,
+			ExposeSpawnServiceTier:         options.AgentExposeSpawnServiceTier,
 			Roles:                          options.AgentRoles,
 			Defaults:                       options.AgentDefaults,
 			DisableWaitAgent:               options.DisableWaitAgent,
 			DisableDirectMessage:           options.DisableDirectMessage,
+			DisableDelegation:              options.AgentDisableDelegation,
+			CatalogMultiAgentVersion:       options.AgentCatalogVersion,
 			ToolOverrides:                  options.AgentToolOverrides,
 			ToolOverrideStore:              options.AgentToolOverrideStore,
 			GuardianNativeMultiAgentReview: options.AgentGuardianNativeMultiAgentReview,
+			WakeOnAgentMessages:            options.AgentWakeOnAgentMessages,
 		}); err != nil {
 			return nil, err
 		}
@@ -752,11 +809,15 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 		}
 	}
 	if options.ViewImage != nil && environmentPlan.Advertise {
-		// Rust #50962: same readiness facts as the shell family, so an explicit
-		// environment_id resolves instead of being silently ignored.
+		// Rust #65434: same readiness facts and selector description as the
+		// shell family, so an explicit environment_id resolves instead of being
+		// silently ignored.
 		viewImageOptions := *options.ViewImage
 		viewImageOptions.EnvironmentCheck = environmentPlan.Check
 		viewImageOptions.EnvironmentFileSystems = options.EnvironmentFileSystems
+		if description := environmentPlan.EnvironmentIDDescription; description != nil {
+			viewImageOptions.EnvironmentIDDescription = *description
+		}
 		if err := registry.Register(tool.NewViewImageHandler(viewImageOptions)); err != nil {
 			return nil, err
 		}
@@ -789,7 +850,10 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 	// removed. They are independent of tool search, so models can list or read
 	// resources even when the servers' other tools are deferred.
 	if options.MCPService.HasServers() || options.ToolMode == model.ToolModeCodeModeOnly {
-		if err := registerMCPResourceHandlers(registry, options.MCPService, options.MCPResourceMessages, options.ThreadID); err != nil {
+		// Rust #67955: an opted-in model gets the helpers grouped under mcp_utils so
+		// tool search and Code Mode discover them; every other model keeps the direct
+		// functions, including one whose MCP server already claims that namespace.
+		if err := registerMCPResourceHandlersWithNamespace(registry, options.MCPService, options.MCPResourceMessages, mcpResourceToolNamespaceFor(options), options.ThreadID); err != nil {
 			return nil, err
 		}
 	}
@@ -799,12 +863,28 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 		}
 	}
 	if options.EnableRequestPermissions && options.RequestPermissionsReviewer != nil && environmentPlan.Advertise {
-		if err := tool.RegisterRequestPermissionsToolWithFileSystems(registry, options.RequestPermissionsReviewer, environmentPlan.Check, options.EnvironmentFileSystems); err != nil {
+		if err := tool.RegisterRequestPermissionsToolWithPerEnvironmentContext(registry, &tool.RequestPermissionsToolOptions{
+			Reviewer:               options.RequestPermissionsReviewer,
+			EnvironmentCheck:       environmentPlan.Check,
+			EnvironmentFileSystems: options.EnvironmentFileSystems,
+			PerEnvironmentContext:  options.PerEnvironmentContext,
+		}); err != nil {
 			return nil, err
 		}
 	}
 	if options.ImageGeneration != nil {
-		if _, err := registry.RegisterExternal(NewImageGenerationHandler(options.ImageGeneration)); err != nil {
+		// Rust #65589: with per_environment_context each edit reference names the
+		// environment whose filesystem reads it, so the handler needs the same
+		// readiness facts and filesystem provider the other environment-backed
+		// handlers get.
+		imageGenerationOptions := *options.ImageGeneration
+		imageGenerationOptions.PerEnvironmentContext = options.PerEnvironmentContext
+		imageGenerationOptions.EnvironmentCheck = environmentPlan.Check
+		imageGenerationOptions.EnvironmentFileSystems = options.EnvironmentFileSystems
+		if options.Shell != nil {
+			imageGenerationOptions.LocalCWD = options.Shell.Validation.CWD
+		}
+		if _, err := registry.RegisterExternal(NewImageGenerationHandler(&imageGenerationOptions)); err != nil {
 			return nil, err
 		}
 	}
@@ -820,7 +900,7 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 	}
 	var indirectPrefixes *tool.IndirectNamespacePrefixes
 	if options.IndirectDescriptionPrefixes != nil {
-		resolved, resolveErr := tool.NewIndirectNamespacePrefixes(options.IndirectDescriptionPrefixes, registry.MCPServerNamespaces())
+		resolved, resolveErr := tool.NewIndirectNamespacePrefixes(options.IndirectDescriptionPrefixes, registry.MCPServerNamespaces(), registry.BuiltinToolNamespaces())
 		if resolveErr != nil {
 			return nil, resolveErr
 		}
@@ -830,6 +910,9 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 	if options.CodeModeOnlyStrictThirdPartyTools && options.ToolMode == model.ToolModeCodeModeOnly {
 		registry.EnforceStrictThirdPartyTools()
 	}
+	// Rust prepares function guidance before the search index and the Code
+	// Mode exec/wait wrappers capture their specifications (#62534).
+	registry.ApplyFunctionsNamespaceFunctionDescriptionPrefixes(options.FunctionDescriptionPrefixes)
 	if options.EnableToolSearch {
 		// Rust only adds tool_search when at least one deferred executor is
 		// searchable. Advertising an empty search tool causes models to emit a
@@ -860,6 +943,11 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 			// Rust #45409: a Code Mode cell retains the window it started in, so
 			// the nested MCP calls it issues keep reporting that window.
 			options.CodeModeRuntime.SetTurnWindowID(options.WindowID)
+			// Rust #64939: the structured ALL_TOOLS shape renders each nested
+			// tool's signature with the Code Mode description renderer.
+			options.CodeModeRuntime.SetCodeModeToolCatalogFormat(codeModeCatalogFormat(options.CodeModeAllToolsSchema))
+			options.CodeModeRuntime.SetCodeModeSignatureRenderer(codemode.RenderSignatureForSpec)
+			options.CodeModeRuntime.SetCodeModeDescriptionAugmenter(codemode.AugmentDescriptionForSpec)
 			execExecutor, waitExecutor = options.CodeModeRuntime.Executors(registry, codeModeCommandTool)
 		} else {
 			runtime := tool.NewCodeModeRuntime(options.CodeModeProvider, options.DisableCodeModeFallback)
@@ -868,6 +956,9 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 			runtime.SetShowCellOverhead(options.CodeModeShowCellOverhead)
 			runtime.SetExcludedToolNamespaces(options.ExcludedToolNamespaces)
 			runtime.SetIndirectDescriptionPrefixes(indirectPrefixes)
+			runtime.SetCodeModeToolCatalogFormat(codeModeCatalogFormat(options.CodeModeAllToolsSchema))
+			runtime.SetCodeModeSignatureRenderer(codemode.RenderSignatureForSpec)
+			runtime.SetCodeModeDescriptionAugmenter(codemode.AugmentDescriptionForSpec)
 			execExecutor, waitExecutor = runtime.Executors(registry, codeModeCommandTool)
 		}
 		if err := registry.Prepend(waitExecutor); err != nil {
@@ -876,9 +967,6 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 		if err := registry.Prepend(execExecutor); err != nil {
 			return nil, err
 		}
-	}
-	if err := registry.ApplyFunctionsNamespaceFunctionDescriptionPrefixes(options.FunctionDescriptionPrefixes); err != nil {
-		return nil, err
 	}
 	if options.AllowedTools != nil {
 		registry.RestrictToTools(*options.AllowedTools)
@@ -948,6 +1036,9 @@ func BuildToolRouter(options *ToolRegistryOptions) (*tool.Router, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := requireV3WorkerReportingTools(registry, options); err != nil {
+		return nil, err
+	}
 	router := tool.NewRouter(registry)
 	router.SetToolPlan(
 		options.ToolMode,
@@ -955,6 +1046,30 @@ func BuildToolRouter(options *ToolRegistryOptions) (*tool.Router, error) {
 		tool.CollectToolNamespacesInfo(registry, router.CodeModeToolNames(), router.ModelVisibleSpecs()),
 	)
 	return router, nil
+}
+
+// requireV3WorkerReportingTools mirrors Rust #65076's post-routing check: a V3
+// worker reports through send_message and releases its slot with stop_agent,
+// so neither may be filtered away by the model's tool policy, including on
+// resume. A worker cannot fall back to a final answer, and it does not need to
+// manage children. Native collaboration tools that are disabled by config are
+// not required because the V3 surface never reaches policy filtering.
+func requireV3WorkerReportingTools(registry *tool.Registry, options *ToolRegistryOptions) error {
+	if options == nil || !options.NonRootAgent || options.AgentVersion != agent.VersionV3 || options.AgentNativeToolsDisabled {
+		return nil
+	}
+	namespace := strings.TrimSpace(options.AgentNamespace)
+	if namespace == "" {
+		namespace = agent.MultiAgentV2Namespace
+	}
+	for _, name := range []string{"send_message", "stop_agent"} {
+		toolName := tool.NamespacedName(namespace, name)
+		spec, ok := registry.Spec(toolName)
+		if !ok || spec.ThirdParty {
+			return fmt.Errorf("V3 worker needs %s. Check the model and tool policy.", toolName.Key())
+		}
+	}
+	return nil
 }
 
 func registerMCPTools(registry *tool.Registry, options *ToolRegistryOptions) error {
@@ -977,6 +1092,11 @@ func registerMCPTools(registry *tool.Registry, options *ToolRegistryOptions) err
 		// Rust #46035: a Codex Apps connector's own omissions are combined with
 		// the server's so app settings never drop a server restriction.
 		omit := mcpOmitToolsFromForTool(options.MCPService, options.AppsConfigValues, info)
+		if jsonschema.HasEncryptedArguments(info.Tool.InputSchema) {
+			// Rust forces direct exposure for an eligible encrypted tool: Responses
+			// needs the native declaration to decrypt its arguments.
+			omit = append(omit, "code_mode", "deferred")
+		}
 		strictThirdParty := options.CodeModeOnlyStrictThirdPartyTools && options.ToolMode == model.ToolModeCodeModeOnly
 		exposure := mcpToolExposureForSurfaces(omit, options.EnableToolSearch, strictThirdParty)
 		if err := registerMCPToolSet(registry, options, []mcp.RuntimeToolInfo{info}, exposure); err != nil {
@@ -1138,6 +1258,35 @@ func mcpResultMetadataCaptureAllowed(options *ToolRegistryOptions, serverName st
 		mcp.IsCodexAppsMCPServerName(serverName)
 }
 
+// mcpResultBodyCaptureAllowed reports whether one server's calls may retain
+// their connector result body (Rust PreparedMcpCall::permits_result_body,
+// #62392): the passthrough feature must be on, the caller must have allowed the
+// result-metadata capture this call rides with, and the server's transport and
+// auth must present only the runtime ChatGPT credential.
+func mcpResultBodyCaptureAllowed(options *ToolRegistryOptions, serverName string) bool {
+	capture := options.MCPResultBodyCapture
+	if capture == nil || !capture.Enabled || options.MCPService == nil {
+		return false
+	}
+	config, ok := options.MCPService.ServerConfigForServer(serverName)
+	if !ok {
+		return false
+	}
+	return config.PermitsResultBody(
+		mcp.SessionAuthMode(capture.SessionAuthMode),
+		resultBodyRuntimeAuth(capture.RuntimeAuth),
+	)
+}
+
+// resultBodyRuntimeAuth maps the turn's runtime credential binding onto the MCP
+// layer's view. A turn without one cannot supply result bodies.
+func resultBodyRuntimeAuth(binding *RuntimeAuthBinding) *mcp.RuntimeAuth {
+	if binding == nil {
+		return nil
+	}
+	return &mcp.RuntimeAuth{UsesCodexBackend: binding.UsesCodexBackend}
+}
+
 func registerMCPToolSet(registry *tool.Registry, options *ToolRegistryOptions, tools []mcp.RuntimeToolInfo, exposure tool.Exposure) error {
 	tools = mcp.NormalizeRuntimeToolsForModel(tools)
 	// Rust's per-server opt-in marks every tool from the server as safe for
@@ -1146,9 +1295,18 @@ func registerMCPToolSet(registry *tool.Registry, options *ToolRegistryOptions, t
 	parallelByServer := mcpServerParallelToolCalls(options.MCPService, tools)
 	for i := range tools {
 		info := tools[i]
+		// Rust #66308 keeps an encrypted MCP tool only for an allowlisted
+		// host-owned Apps connector; every other encrypted tool leaves the
+		// model toolset instead of being declared with plaintext parameters.
+		if !mcpEncryptedToolAllowed(options, info) {
+			continue
+		}
 		// Rust #46010: the raw result metadata is captured only when analytics is
 		// enabled and the call belongs to the host-owned apps server.
 		captureResultMetadata := mcpResultMetadataCaptureAllowed(options, info.ServerName)
+		// Rust #62392: a direct Apps call also retains its raw result for the
+		// turn's connector result-body store when the passthrough feature is on.
+		captureResultBody := captureResultMetadata && mcpResultBodyCaptureAllowed(options, info.ServerName)
 		var resolvedServer *mcp.ResolvedServer
 		if options.MCPService != nil {
 			if registration, ok := options.MCPService.ResolvedServerForServer(info.ServerName); ok {
@@ -1156,15 +1314,22 @@ func registerMCPToolSet(registry *tool.Registry, options *ToolRegistryOptions, t
 			}
 		}
 		var admission func(serverName string, toolName string, callID string) error
-		if options.MCPToolAdmissionHook != nil {
-			infoForHook := info
+		if options.MCPWorkBudgetCheck != nil {
 			admission = func(serverName string, toolName string, callID string) error {
-				return options.MCPToolAdmissionHook(&infoForHook, callID)
+				if err := options.MCPWorkBudgetCheck(); err != nil {
+					return tool.RespondToModel("aborted before MCP handoff: rollout budget exhausted")
+				}
+				return nil
 			}
 		}
+		var directAppsToolStart func(callID string, resourceURI string)
+		if info.HostOwnedApps {
+			directAppsToolStart = options.MCPDirectAppsToolStartObserver
+		}
 		executor := mcp.NewToolExecutor(&mcp.ToolExecutorOptions{
-			Service:    options.MCPService,
-			ServerName: info.ServerName,
+			Service:      options.MCPService,
+			ServerName:   info.ServerName,
+			ServerOrigin: info.ServerOrigin,
 			ToolInfo: &mcp.MCPToolInfo{
 				Name:        info.Tool.Name,
 				Title:       info.Tool.Title,
@@ -1186,13 +1351,16 @@ func registerMCPToolSet(registry *tool.Registry, options *ToolRegistryOptions, t
 			ConnectorID:                       info.ConnectorID,
 			ConnectorName:                     info.ConnectorName,
 			PluginID:                          info.PluginID,
+			SafeImageDecoder:                  options.SafeImageDecoder,
 			Model:                             options.Model,
 			TurnMetadata:                      options.MCPTurnMetadata,
 			AppsMCPProductSKU:                 options.MCPAppsProductSKU,
 			TurnRootTurnID:                    options.MCPTurnRootTurnID,
 			AgentMetadataRecipient:            options.MCPAgentMetadataRecipient,
 			ToolRequestMetaHook:               options.MCPToolRequestMetaHook,
+			SearchMCP:                         options.MCPSearch,
 			ToolAdmission:                     admission,
+			DirectAppsToolStartObserver:       directAppsToolStart,
 			ResolvedServer:                    resolvedServer,
 			TurnCyberAccessProgram:            options.MCPCyberAccessProgram,
 			HostOwnedApps:                     info.HostOwnedApps,
@@ -1201,11 +1369,17 @@ func registerMCPToolSet(registry *tool.Registry, options *ToolRegistryOptions, t
 			ConfirmationPolicies:              mcpActorConfirmationPolicies(options.ModelConfirmationPolicies),
 			SuppressActorConfirmationPolicies: options.SuppressActorConfirmationPolicies,
 			CaptureResultMetadata:             captureResultMetadata,
+			CaptureResultBody:                 captureResultBody,
 			SessionID:                         options.SessionID,
 			WindowID:                          options.WindowID,
 			ConnectorAuthFailureObserver:      options.MCPConnectorAuthFailureObserver,
-			MCPSourceObserver:                 options.MCPSourceObserver,
 		})
+		// Rust drops a tool whose declaration cannot be built: an encrypted schema
+		// that would lose its markers or exceed its budget is refused rather than
+		// declared without them.
+		if err := executor.DefinitionError(); err != nil {
+			continue
+		}
 		spec := executor.Spec()
 		spec.ThirdParty = true
 		spec.NamespaceDescription = mcp.EffectiveMCPNamespaceDescription(info.NamespaceDescription, info.AgentPlugin)
@@ -1230,7 +1404,7 @@ func mcpRuntimeToolRequestMeta(info *mcp.RuntimeToolInfo) map[string]any {
 	if connectorID := strings.TrimSpace(info.ConnectorID); connectorID != "" {
 		apps["connector_id"] = connectorID
 	}
-	if invocationContext, ok := mcp.ModelSearchInvocationContext(info); ok {
+	if invocationContext, ok := mcp.AppsInvocationContext(info); ok {
 		apps["invocation_context"] = invocationContext
 	}
 	return map[string]any{"_codex_apps": apps}
@@ -1258,6 +1432,18 @@ type specOverrideExecutor struct {
 	spec tool.Spec
 }
 
+// EncryptedInputSchema forwards the wrapped MCP executor's schema so the router
+// still retains the native call for an encrypted tool (Rust #66308).
+func (e *specOverrideExecutor) EncryptedInputSchema() (map[string]any, bool) {
+	if e == nil {
+		return nil, false
+	}
+	provider, ok := e.Executor.(tool.EncryptedInputSchemaProvider)
+	if !ok {
+		return nil, false
+	}
+	return provider.EncryptedInputSchema()
+}
 func (e *specOverrideExecutor) Spec() tool.Spec {
 	if e == nil {
 		return tool.Spec{}
@@ -1315,4 +1501,22 @@ func EnsureRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 		return nil, fmt.Errorf("build tool registry: %w", err)
 	}
 	return registry, nil
+}
+
+// mcpEncryptedToolAllowed mirrors the encrypted-tool gate in Rust
+// apply_mcp_tool_exposure_policy: a schema asking for encryption is declared
+// only for the host-owned Apps server of an allowlisted connector, outside
+// Code Mode Only strict third-party tool deferral.
+func mcpEncryptedToolAllowed(options *ToolRegistryOptions, info mcp.RuntimeToolInfo) bool {
+	if !jsonschema.HasEncryptedArguments(info.Tool.InputSchema) {
+		return true
+	}
+	if options == nil || !info.HostOwnedApps {
+		return false
+	}
+	if options.CodeModeOnlyStrictThirdPartyTools && options.ToolMode == model.ToolModeCodeModeOnly {
+		return false
+	}
+	plugins := plugin.PluginsConfigTomlFromValues(options.PluginsConfigValues)
+	return plugins.ConnectorSupportsEncryptedArguments(info.ConnectorID)
 }

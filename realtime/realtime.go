@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/google/uuid"
 )
 
 const (
@@ -17,6 +19,7 @@ const (
 	MethodAppendText   Method = "thread/realtime/appendText"
 	MethodAppendSpeech Method = "thread/realtime/appendSpeech"
 	MethodStop         Method = "thread/realtime/stop"
+	MethodList         Method = "thread/realtime/list"
 	MethodListVoices   Method = "thread/realtime/listVoices"
 
 	NotificationStarted             NotificationMethod = "thread/realtime/started"
@@ -334,7 +337,13 @@ type StartParams struct {
 	VoiceSessionID *string         `json:"voiceSessionId,omitempty"`
 	Transport      *StartTransport `json:"transport,omitempty"`
 	Version        *Version        `json:"version,omitempty"`
-	Voice          *Voice          `json:"voice,omitempty"`
+	// Voice is retained as an internal compatibility field. The app-server wire
+	// protocol no longer accepts or emits it; ChatGPT account preferences own it.
+	Voice *Voice `json:"-"`
+	// AttestRealtimeOrigin is the host's opt-in for attributing tool calls to the
+	// media connection it attached (Rust #65370). Host-only: it never crosses the
+	// app-server wire.
+	AttestRealtimeOrigin bool `json:"-"`
 }
 
 // String implements fmt.Stringer with the same redaction contract as Rust's
@@ -379,7 +388,6 @@ func (p StartParams) MarshalJSON() ([]byte, error) {
 		VoiceSessionID                      *string                   `json:"voiceSessionId"`
 		Transport                           *StartTransport           `json:"transport"`
 		Version                             *Version                  `json:"version"`
-		Voice                               *Voice                    `json:"voice"`
 	}{
 		ThreadID:                            p.ThreadID,
 		ClientManagedHandoffs:               p.ClientManagedHandoffs,
@@ -399,7 +407,6 @@ func (p StartParams) MarshalJSON() ([]byte, error) {
 		VoiceSessionID:                      p.VoiceSessionID,
 		Transport:                           p.Transport,
 		Version:                             p.Version,
-		Voice:                               p.Voice,
 	})
 }
 
@@ -435,9 +442,6 @@ func (p *StartParams) UnmarshalJSON(data []byte) error {
 			return fmt.Errorf("unknown Codex response handoff mode %q", *decoded.CodexResponseHandoffMode)
 		}
 	}
-	if decoded.Voice != nil && !isKnownVoice(*decoded.Voice) {
-		return fmt.Errorf("unknown realtime voice %q", *decoded.Voice)
-	}
 	*p = StartParams(decoded)
 	return nil
 }
@@ -452,9 +456,11 @@ func requireJSONField(raw map[string]json.RawMessage, name string) error {
 
 func isKnownVoice(voice Voice) bool {
 	voices := BuiltinVoices()
-	for _, candidate := range append(append([]Voice(nil), voices.V1...), voices.V2...) {
-		if voice == candidate {
-			return true
+	for _, catalog := range [][]Voice{voices.V1, voices.V2, voices.V3} {
+		for _, candidate := range catalog {
+			if voice == candidate {
+				return true
+			}
 		}
 	}
 	return false
@@ -526,7 +532,7 @@ func (p *StartParams) validateVersion(version Version, transport *StartTransport
 		}
 		includeStartupContext := p.IncludeStartupContext == nil || *p.IncludeStartupContext
 		hasSessionConfiguration := includeStartupContext || p.Prompt.Set || len(p.InitialItems) > 0 ||
-			p.Model != nil || p.Voice != nil || p.DelegationAckFiller != nil
+			p.Model != nil || p.DelegationAckFiller != nil
 		if hasSessionConfiguration {
 			return fmt.Errorf("%w: existing realtime calls do not support session configuration options", ErrInvalidRealtimeRequest)
 		}
@@ -561,7 +567,7 @@ func (p *StartParams) Normalized(defaultModel string, defaultVersion Version, de
 	model := defaultModel
 	if model == "" {
 		if version == VersionV3 {
-			model = "gpt-live-1-codex"
+			model = "gpt-live-1.1-codex"
 		} else {
 			model = "gpt-realtime-1.5"
 		}
@@ -575,7 +581,7 @@ func (p *StartParams) Normalized(defaultModel string, defaultVersion Version, de
 		// default is ignored.
 		voice = ""
 	}
-	if voice == "" {
+	if voice == "" && version != VersionV3 {
 		voices := BuiltinVoices()
 		voice = voices.DefaultForVersion(version)
 	}
@@ -583,7 +589,7 @@ func (p *StartParams) Normalized(defaultModel string, defaultVersion Version, de
 		voice = *p.Voice
 	}
 	voices := BuiltinVoices()
-	if !voices.Supports(version, voice) {
+	if voice != "" && !voices.Supports(version, voice) {
 		return nil, fmt.Errorf("%w: realtime voice %q is not supported for %s", ErrInvalidRealtimeRequest, voice, version)
 	}
 	includeStartupContext := true
@@ -598,9 +604,22 @@ func (p *StartParams) Normalized(defaultModel string, defaultVersion Version, de
 	if p.CodexResponsesAsItems != nil {
 		codexResponsesAsItems = *p.CodexResponsesAsItems
 	}
+	sessionID := stringValue(p.RealtimeSessionID)
+	if sessionID == "" {
+		switch transport.Type {
+		case "existingCall":
+			sessionID = transport.CallID
+		default:
+			if id, err := uuid.NewV7(); err == nil {
+				sessionID = id.String()
+			} else {
+				sessionID = uuid.NewString()
+			}
+		}
+	}
 	return &SessionConfig{
 		ThreadID:                            p.ThreadID,
-		RealtimeSessionID:                   firstNonEmptyString(stringValue(p.RealtimeSessionID), p.ThreadID),
+		RealtimeSessionID:                   sessionID,
 		VoiceSessionID:                      stringValue(p.VoiceSessionID),
 		Model:                               model,
 		OutputModality:                      p.OutputModality,
@@ -878,6 +897,7 @@ func BuiltinVoices() VoicesList {
 			VoiceArbor,
 			VoiceSol,
 			VoiceCove,
+			VoiceMarin,
 			VoiceAube,
 			VoiceBubbie,
 			VoiceHaetsal,
@@ -1012,6 +1032,33 @@ type StartOptions struct {
 	Attachment *AttachmentOptions
 }
 
+// AttestedMediaCall identifies the exact media connection that emitted a
+// conversation's input (Rust #65370 `AttestedHandoffSource`). The logical session
+// id scopes history reads, while only the media call id names a transport, so a
+// caller-chosen logical id can never stand in for one.
+type AttestedMediaCall struct {
+	LogicalSessionID string
+	MediaCallID      string
+}
+
+// MediaCallIDFor reports the media call id this attestation may attribute to
+// input from logicalSessionID (Rust #65370 `live_media_call_id`): a persisted
+// frame cannot inherit the attestation of a reconnected transport, so restored
+// speech stays ambiguous.
+func (c AttestedMediaCall) MediaCallIDFor(logicalSessionID string, sourceEventIDs []string, recoveredFrameIDs []string) string {
+	if c.MediaCallID == "" || c.LogicalSessionID == "" || c.LogicalSessionID != strings.TrimSpace(logicalSessionID) {
+		return ""
+	}
+	for _, id := range sourceEventIDs {
+		for _, recovered := range recoveredFrameIDs {
+			if id != "" && id == recovered {
+				return ""
+			}
+		}
+	}
+	return c.MediaCallID
+}
+
 type SessionState struct {
 	Config       SessionConfig
 	StartedAt    time.Time
@@ -1021,6 +1068,10 @@ type SessionState struct {
 	AudioFrames  int
 	TextInputs   int
 	SpeechInputs int
+	// AttestedMediaCall names the media connection the host attested for this
+	// conversation (Rust #65370 `AttestedHandoffSource`). It stays in memory and
+	// never reaches model or connector requests.
+	AttestedMediaCall AttestedMediaCall `json:"-"`
 }
 
 type Manager struct {
@@ -1034,8 +1085,10 @@ type Manager struct {
 	transport          *TransportBackendConfig
 	notificationSink   func(Notification)
 	eventSink          func(string, Event)
-	historyItemSink    func(string, []RealtimeItem)
+	historyItemSink    func(string, []RealtimeItem, bool) error
 	historyEnabled     func(string) bool
+	historyFrames      func(string) bool
+	historyClockFloor  func(string) *int64
 	now                func() time.Time
 	shutdown           bool
 	backgroundTaskWait sync.WaitGroup
@@ -1610,6 +1663,34 @@ func (m *Manager) startWithOptions(params *StartParams, options *StartOptions, a
 	if m == nil {
 		return nil, nil, fmt.Errorf("%w: manager is nil", ErrInvalidRealtimeRequest)
 	}
+	existingCallAuth := ExistingCallAuthModelProvider
+	if options != nil && options.Attachment != nil {
+		existingCallAuth = options.Attachment.ExistingCallAuth
+	}
+	if existingCallAuth.requiresExternalHeaders() &&
+		(config.Transport.Type != "existingCall" || strings.TrimSpace(config.Transport.SidebandBaseURL) == "") {
+		// Rust #62114: external headers only suit a host-selected observer whose
+		// endpoint the host named itself.
+		return nil, nil, fmt.Errorf("%w: external header authentication requires an existing call with an explicit sideband URL", ErrInvalidRealtimeRequest)
+	}
+	// Rust #65370: attest the media connection the host attached, never a logical
+	// session id chosen by the caller. A caller-owned sideband, a non-existing-call
+	// transport, or a missing sideband URL leaves the attribution ambiguous.
+	attestedMediaCall := AttestedMediaCall{}
+	if options != nil && options.Attachment != nil && options.Attachment.AttestRealtimeOrigin &&
+		attach == nil &&
+		config.Transport.Type == "existingCall" &&
+		strings.TrimSpace(config.Transport.SidebandBaseURL) != "" {
+		// Rust zips the requested logical session id with the attached media call:
+		// without both, input from this conversation stays unattributed.
+		attestedMediaCall = AttestedMediaCall{
+			LogicalSessionID: strings.TrimSpace(config.RealtimeSessionID),
+			MediaCallID:      strings.TrimSpace(config.Transport.CallID),
+		}
+		if attestedMediaCall.LogicalSessionID == "" {
+			attestedMediaCall = AttestedMediaCall{}
+		}
+	}
 	// Rust #60443: a caller may cancel a pending attachment or bound how long
 	// it may take to publish its connection. Interrupting the attempt reuses
 	// the start context so the dial and the frameless session handshake stop
@@ -1705,7 +1786,18 @@ func (m *Manager) startWithOptions(params *StartParams, options *StartOptions, a
 	if config.Transport.Type == "existingCall" && backend != nil && backend.SidebandBaseURL != "" {
 		// The client already created and negotiated the call; Core only joins
 		// its sideband control socket.
-		sideband = newRealtimeSideband(config.ThreadID, config.Transport.CallID, backend, config)
+		sidebandBackend := backend
+		if existingCallAuth.requiresExternalHeaders() {
+			// Rust #62114: the host-selected observer authenticates with its own
+			// external headers, which the runtime hook resolves on every
+			// handshake. Without that hook there is no header credential to use,
+			// and the model provider's headers are exactly what must not travel.
+			if backend.RuntimeAuthHeaders == nil {
+				return nil, nil, fmt.Errorf("%w: external header authentication requires header-based authentication", ErrInvalidRealtimeRequest)
+			}
+			sidebandBackend = realtimeExternalHeaderBackend(backend)
+		}
+		sideband = newRealtimeSideband(config.ThreadID, config.Transport.CallID, sidebandBackend, config)
 		sideband.existingCall = true
 	}
 
@@ -1727,7 +1819,7 @@ func (m *Manager) startWithOptions(params *StartParams, options *StartOptions, a
 	var stateSnapshot *SessionState
 	published := control.commit(func() {
 		now := m.now().UTC()
-		state := &SessionState{Config: *config, StartedAt: now, LastActivity: now}
+		state := &SessionState{Config: *config, StartedAt: now, LastActivity: now, AttestedMediaCall: attestedMediaCall}
 		m.sessions[config.ThreadID] = state
 		if connection != nil {
 			m.connections[config.ThreadID] = connection
@@ -2106,6 +2198,11 @@ type Event struct {
 type TranscriptEntry struct {
 	Role string `json:"role"`
 	Text string `json:"text"`
+	// ID is the realtime frame this utterance came from, when the wire named
+	// one. A handoff attributes only the frames its rendered transcript carries
+	// (Rust #62288 RealtimeDelegation::from_events), so the id travels with the
+	// entry instead of being recovered from the whole event.
+	ID string `json:"id,omitempty"`
 }
 
 func NotificationFromEvent(threadID string, event Event) (Notification, bool) {

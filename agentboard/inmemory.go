@@ -25,7 +25,7 @@ import (
 
 const (
 	maxPostTextBytes        = 64 * 1024
-	maxChannelNameBytes     = 128
+	maxChannelNameBytes     = 512
 	maxRequestIDBytes       = 512
 	maxAgentsToNotify       = 256
 	maxReadPostChars        = 20_000
@@ -364,6 +364,19 @@ func (b *InMemoryBoard) Append(ctx context.Context, caller string, request Appen
 	}, postSilentAppend)
 }
 
+// AppendWithSubscribers rejects requests: only the local board records
+// subscriptions durably, so it is the only backend that can report the agents a
+// post was queued for (Rust #62135).
+func (b *InMemoryBoard) AppendWithSubscribers(_ context.Context, _ string, _ AppendRequest) (*PostMetadata, []string, error) {
+	return nil, nil, invalid("in-memory message boards do not support appending with subscribers")
+}
+
+// ReadPostTextsByID rejects requests: Rust's in-memory board keeps the trait
+// default, so only a durable board can batch a page of bodies (Rust #62136).
+func (b *InMemoryBoard) ReadPostTextsByID(_ context.Context, _ string, _ []string) ([]string, error) {
+	return nil, invalid("in-memory message boards do not support reading a page of post bodies")
+}
+
 func (b *InMemoryBoard) postInner(ctx context.Context, caller string, request PostRequest, behavior postBehavior) (*PostMetadata, error) {
 	if err := validatePostRequest(request); err != nil {
 		return nil, err
@@ -659,6 +672,22 @@ func (b *InMemoryBoard) ReadPost(ctx context.Context, caller string, request Rea
 		NChars:          post.nChars,
 		NextOffsetChars: offset + len([]rune(slice)),
 	}, nil
+}
+
+// ChannelDescription reads one exact channel's stored description (Rust
+// AgentMessageBoard::channel_description, #65335).
+func (b *InMemoryBoard) ChannelDescription(ctx context.Context, caller string, name string) (string, bool, error) {
+	if _, err := b.host.AgentPath(ctx, caller); err != nil {
+		return "", false, err
+	}
+	state := b.ref.state
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	channel, ok := state.channels[name]
+	if !ok || channel.summary.Description == nil {
+		return "", false, nil
+	}
+	return *channel.summary.Description, true, nil
 }
 
 // ListChannels lists or searches channels, most recently active first by

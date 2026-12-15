@@ -267,6 +267,20 @@ func realtimeSidebandBackendForTransport(backend *TransportBackendConfig, transp
 	return clone
 }
 
+// realtimeExternalHeaderBackend drops the model provider's headers from an
+// existing call's sideband, because they may carry inference authentication.
+// The runtime-auth hook stays, since it resolves the host's external headers on
+// each handshake, and the dial applies the realtime session headers itself.
+func realtimeExternalHeaderBackend(backend *TransportBackendConfig) *TransportBackendConfig {
+	if backend == nil {
+		return nil
+	}
+	clone := *backend
+	clone.Headers = make(http.Header)
+	clone.CallHeaders = make(http.Header)
+	return &clone
+}
+
 func createRealtimeWebRTCCall(ctx context.Context, backend *TransportBackendConfig, config *SessionConfig) (*realtimeWebRTCCall, error) {
 	endpoint, err := realtimeCallURL(backend.WebRTCCallBaseURL, config)
 	if err != nil {
@@ -313,7 +327,28 @@ func createRealtimeWebRTCCall(ctx context.Context, backend *TransportBackendConf
 	return &realtimeWebRTCCall{SDP: string(answer), CallID: callID}, nil
 }
 
+// CreateWebRTCCall negotiates a realtime WebRTC call and returns the provider's
+// SDP answer together with the call id an observer attaches to (Rust #61172:
+// the TUI owns the peer connection). The caller supplies the backend
+// credentials it already resolved; the app-server later joins the same call
+// through the existingCall transport.
+func CreateWebRTCCall(ctx context.Context, backend *TransportBackendConfig, config *SessionConfig) (string, string, error) {
+	if backend == nil || config == nil {
+		return "", "", fmt.Errorf("create realtime call: missing backend or session configuration")
+	}
+	call, err := createRealtimeWebRTCCall(ctx, backend, config)
+	if err != nil {
+		return "", "", err
+	}
+	return call.SDP, call.CallID, nil
+}
+
 func realtimeCallBody(baseURL string, config *SessionConfig) ([]byte, string, error) {
+	if config.Voice == "" && strings.Contains(baseURL, "/backend-api") {
+		clone := *config
+		clone.Voice = VoiceCove
+		config = &clone
+	}
 	update := realtimeSessionUpdate(config)
 	sessionValue, _ := update["session"].(map[string]any)
 	delete(sessionValue, "id")
@@ -720,20 +755,20 @@ func (s *realtimeTransportSession) updateTranscript(event Event) (Event, string,
 			s.updateOutputAudioState(event.Audio)
 		}
 	case "input_transcript.delta":
-		s.transcript.appendDelta("user", event.Delta, s.newInputEntry, s.config.Version == VersionV3)
+		s.transcript.appendDelta("user", event.Delta, s.newInputEntry, s.config.Version == VersionV3, event.ItemID)
 		if event.Delta != "" || s.config.Version != VersionV3 {
 			s.newInputEntry = false
 		}
 	case "output_transcript.delta":
-		s.transcript.appendDelta("assistant", event.Delta, s.newOutputEntry, s.config.Version == VersionV3)
+		s.transcript.appendDelta("assistant", event.Delta, s.newOutputEntry, s.config.Version == VersionV3, event.ItemID)
 		if event.Delta != "" || s.config.Version != VersionV3 {
 			s.newOutputEntry = false
 		}
 	case "input_transcript.done":
-		s.transcript.applyDone("user", event.Text, s.newInputEntry, s.config.Version == VersionV3)
+		s.transcript.applyDone("user", event.Text, s.newInputEntry, s.config.Version == VersionV3, event.ItemID)
 		s.newInputEntry = s.config.Version == VersionV3
 	case "output_transcript.done":
-		s.transcript.applyDone("assistant", event.Text, s.newOutputEntry, s.config.Version == VersionV3)
+		s.transcript.applyDone("assistant", event.Text, s.newOutputEntry, s.config.Version == VersionV3, event.ItemID)
 		s.newOutputEntry = s.config.Version == VersionV3
 	case "response.created":
 		s.newOutputEntry = true
@@ -849,18 +884,21 @@ func (t *activeRealtimeTranscript) findEntry(role string, frameless bool) *Trans
 	return &t.entries[len(t.entries)-1]
 }
 
-func (t *activeRealtimeTranscript) appendDelta(role string, delta string, forceNew bool, frameless bool) {
+func (t *activeRealtimeTranscript) appendDelta(role string, delta string, forceNew bool, frameless bool, id string) {
 	if delta == "" {
 		return
 	}
 	if entry := t.findEntry(role, frameless); !forceNew && entry != nil {
 		entry.Text += delta
+		if entry.ID == "" {
+			entry.ID = id
+		}
 		return
 	}
-	t.entries = append(t.entries, TranscriptEntry{Role: role, Text: delta})
+	t.entries = append(t.entries, TranscriptEntry{Role: role, Text: delta, ID: id})
 }
 
-func (t *activeRealtimeTranscript) applyDone(role string, text string, forceNew bool, frameless bool) {
+func (t *activeRealtimeTranscript) applyDone(role string, text string, forceNew bool, frameless bool, id string) {
 	if text == "" {
 		return
 	}
@@ -870,9 +908,12 @@ func (t *activeRealtimeTranscript) applyDone(role string, text string, forceNew 
 		if !frameless || strings.HasPrefix(text, entry.Text) {
 			entry.Text = text
 		}
+		if entry.ID == "" {
+			entry.ID = id
+		}
 		return
 	}
-	t.entries = append(t.entries, TranscriptEntry{Role: role, Text: text})
+	t.entries = append(t.entries, TranscriptEntry{Role: role, Text: text, ID: id})
 }
 
 func (t *activeRealtimeTranscript) appendHandoffInput(input string) {

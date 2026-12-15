@@ -36,6 +36,49 @@ func TestBuildNever(t *testing.T) {
 	}
 }
 
+// TestBuildNeverFullAccessShortensOnlyWhenNetworkIsEnabledLikeRust covers Rust
+// #66456 and #66514: full disk write uses the abbreviated `never` message only
+// when network access is also unrestricted.
+func TestBuildNeverFullAccessShortensOnlyWhenNetworkIsEnabledLikeRust(t *testing.T) {
+	full := BuildPermissionPrompt(&PermissionPromptConfig{
+		SandboxMode:    PermissionPromptDangerFullAccess,
+		NetworkAccess:  PermissionPromptNetworkEnabled,
+		ApprovalPolicy: PermissionPromptApprovalNever,
+	})
+	if !strings.Contains(full, "Approval policy is currently never.\n") {
+		t.Fatalf("full-access prompt = %q, want abbreviated approval text", full)
+	}
+	if strings.Contains(full, "Do not provide the `sandbox_permissions`") {
+		t.Fatalf("full-access prompt = %q, must omit sandbox escalation guidance", full)
+	}
+
+	restricted := BuildPermissionPrompt(&PermissionPromptConfig{
+		SandboxMode:    PermissionPromptDangerFullAccess,
+		NetworkAccess:  PermissionPromptNetworkRestricted,
+		ApprovalPolicy: PermissionPromptApprovalNever,
+	})
+	if !strings.Contains(restricted, "Do not provide the `sandbox_permissions`") {
+		t.Fatalf("restricted-network prompt = %q, want sandbox escalation warning", restricted)
+	}
+}
+
+// TestBuildNeverFullAccessKeepsCustomMessageLikeRust verifies catalog approval
+// messages still take precedence over the bundled full-access shortening.
+func TestBuildNeverFullAccessKeepsCustomMessageLikeRust(t *testing.T) {
+	custom := "custom never guidance\n"
+	text := BuildPermissionPrompt(&PermissionPromptConfig{
+		SandboxMode:    PermissionPromptDangerFullAccess,
+		NetworkAccess:  PermissionPromptNetworkEnabled,
+		ApprovalPolicy: PermissionPromptApprovalNever,
+		ApprovalMessages: &PermissionPromptApprovalMessages{
+			Never: &custom,
+		},
+	})
+	if !strings.Contains(text, custom) {
+		t.Fatalf("prompt = %q, want custom approval message", text)
+	}
+}
+
 // TestSandboxPromptTextMatchesRustTemplates mirrors Rust's
 // renders_sandbox_mode_text vectors.
 func TestSandboxPromptTextMatchesRustTemplates(t *testing.T) {
@@ -346,7 +389,6 @@ func TestPermissionPromptCatalogWritableRootsLikeRust(t *testing.T) {
 	}
 
 	for _, invalid := range []string{
-		"",
 		"   ",
 		"Catalog root without a placeholder.",
 		"Catalog {{ roots }} {{ roots }}.",
@@ -459,5 +501,83 @@ func TestPermissionPromptCatalogOmittedPathsLikeRust(t *testing.T) {
 	}
 	if got := omittedPathsText(&PermissionPromptPermissionMessages{OmittedPaths: &presentation}); !strings.HasSuffix(got, permissionPromptOmittedPathsText) {
 		t.Fatalf("omitted_paths lost the mandatory warning: %q", got)
+	}
+}
+
+// TestPermissionPromptEmptyWritableRootsOverrideLikeRust mirrors Rust #64837: an
+// explicit empty catalog sentence suppresses the writable-root section, while a
+// missing, whitespace-only, or unusable sentence keeps the bundled wording.
+func TestPermissionPromptEmptyWritableRootsOverrideLikeRust(t *testing.T) {
+	empty := ""
+	messages := &PermissionPromptPermissionMessages{WritableRoot: &empty, WritableRoots: &empty}
+
+	if got := writableRootsText([]string{"/a"}, messages); got != "" {
+		t.Fatalf("empty singular override rendered %q, want no sentence", got)
+	}
+	if got := writableRootsText([]string{"/a", "/b"}, messages); got != "" {
+		t.Fatalf("empty plural override rendered %q, want no sentence", got)
+	}
+	if got := writableRootsText([]string{"/a"}, &PermissionPromptPermissionMessages{}); got != " The writable root is `/a`." {
+		t.Fatalf("missing override rendered %q, want the bundled sentence", got)
+	}
+	whitespace := "   "
+	if got := writableRootsText([]string{"/a"}, &PermissionPromptPermissionMessages{WritableRoot: &whitespace}); got != " The writable root is `/a`." {
+		t.Fatalf("whitespace override rendered %q, want the bundled sentence", got)
+	}
+
+	text := BuildPermissionPrompt(&PermissionPromptConfig{
+		SandboxMode:        PermissionPromptWorkspaceWrite,
+		NetworkAccess:      PermissionPromptNetworkRestricted,
+		ApprovalPolicy:     PermissionPromptApprovalNever,
+		PermissionMessages: messages,
+		WritableRoots:      []string{"/repo"},
+	})
+	if strings.Contains(text, "writable root") {
+		t.Fatalf("suppressed writable roots still rendered a sentence: %q", text)
+	}
+	if strings.Contains(text, permissionPromptOmittedPathsText) {
+		t.Fatalf("suppressed writable roots reported omitted paths: %q", text)
+	}
+}
+
+// TestPermissionPromptSuppressedRootsFreeDeniedReadBudgetLikeRust keeps Rust
+// #64837's budget rule: paths of a suppressed root sentence do not consume the
+// space shared with the denied-read entries, and no omission warning appears.
+func TestPermissionPromptSuppressedRootsFreeDeniedReadBudgetLikeRust(t *testing.T) {
+	empty := ""
+	messages := &PermissionPromptPermissionMessages{WritableRoots: &empty}
+	roots := []string{strings.Repeat("r", 16000), strings.Repeat("s", 16000)}
+	denied := "/private/" + strings.Repeat("d", 1000)
+	text := BuildPermissionPrompt(&PermissionPromptConfig{
+		SandboxMode:        PermissionPromptWorkspaceWrite,
+		NetworkAccess:      PermissionPromptNetworkRestricted,
+		ApprovalPolicy:     PermissionPromptApprovalNever,
+		PermissionMessages: messages,
+		WritableRoots:      roots,
+		DeniedReadPaths:    []string{denied},
+		DeniedReadGlobs:    []string{"/secret/**"},
+	})
+	if !strings.Contains(text, denied) || !strings.Contains(text, "/secret/**") {
+		t.Fatalf("suppressed roots crowded out the denied-read entries: %q", text)
+	}
+	if strings.Contains(text, "writable root") {
+		t.Fatalf("suppressed writable roots still rendered a sentence: %q", text)
+	}
+	if strings.Contains(text, permissionPromptOmittedPathsText) {
+		t.Fatalf("suppressed writable roots reported omitted paths: %q", text)
+	}
+
+	// The same list without the override keeps the roots and reports the paths
+	// the budget dropped, so the assertion above is not vacuous.
+	bundled := BuildPermissionPrompt(&PermissionPromptConfig{
+		SandboxMode:     PermissionPromptWorkspaceWrite,
+		NetworkAccess:   PermissionPromptNetworkRestricted,
+		ApprovalPolicy:  PermissionPromptApprovalNever,
+		WritableRoots:   roots,
+		DeniedReadPaths: []string{denied},
+		DeniedReadGlobs: []string{"/secret/**"},
+	})
+	if !strings.Contains(bundled, permissionPromptOmittedPathsText) {
+		t.Fatalf("bundled writable roots did not exercise the path budget: %q", bundled)
 	}
 }

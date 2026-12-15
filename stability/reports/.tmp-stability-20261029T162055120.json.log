@@ -1,0 +1,16 @@
+{"Time":"2026-10-29T16:20:57.3469942+08:00","Action":"start","Package":"codex_go/stability/scenarios"}
+{"Time":"2026-10-29T16:20:57.3753434+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestMockModelSmoke"}
+{"Time":"2026-10-29T16:20:57.3753434+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestMockModelSmoke","Output":"=== RUN   TestMockModelSmoke\n"}
+{"Time":"2026-10-29T16:20:57.3789867+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestMockModelSmoke","Output":"--- PASS: TestMockModelSmoke (0.00s)\n"}
+{"Time":"2026-10-29T16:20:57.3789867+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestMockModelSmoke","Elapsed":0}
+{"Time":"2026-10-29T16:20:57.3789867+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestMockModelGateBlocksThenReleases"}
+{"Time":"2026-10-29T16:20:57.3789867+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestMockModelGateBlocksThenReleases","Output":"=== RUN   TestMockModelGateBlocksThenReleases\n"}
+{"Time":"2026-10-29T16:20:57.5298855+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestMockModelGateBlocksThenReleases","Output":"--- PASS: TestMockModelGateBlocksThenReleases (0.15s)\n"}
+{"Time":"2026-10-29T16:20:57.5298855+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestMockModelGateBlocksThenReleases","Elapsed":0.15}
+{"Time":"2026-10-29T16:20:57.5298855+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestMetricsDiskAndReportSmoke"}
+{"Time":"2026-10-29T16:20:57.5298855+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestMetricsDiskAndReportSmoke","Output":"=== RUN   TestMetricsDiskAndReportSmoke\n"}
+{"Time":"2026-10-29T16:20:57.543645+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestMetricsDiskAndReportSmoke","Output":"--- PASS: TestMetricsDiskAndReportSmoke (0.01s)\n"}
+{"Time":"2026-10-29T16:20:57.5441773+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestMetricsDiskAndReportSmoke","Elapsed":0.01}
+{"Time":"2026-10-29T16:20:57.5441773+08:00","Action":"output","Package":"codex_go/stability/scenarios","Output":"PASS\n"}
+{"Time":"2026-10-29T16:20:57.5470398+08:00","Action":"output","Package":"codex_go/stability/scenarios","Output":"ok  \tcodex_go/stability/scenarios\t0.200s\n"}
+{"Time":"2026-10-29T16:20:57.5475552+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Elapsed":0.201}

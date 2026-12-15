@@ -1,6 +1,7 @@
 package turn
 
 import (
+	"reflect"
 	"testing"
 	"time"
 
@@ -17,7 +18,7 @@ func TestCriticalPathCapturePreservesPhasesAndFreezesMissingDependencies(t *test
 		t.Fatalf("SnapshotPath() before enable = %v, want nil", got)
 	}
 	timing.EnableCriticalPath()
-	sampling := timing.BeginSampling(at(10))
+	sampling := timing.BeginSampling(at(10), nil)
 	sampling.CloseAt(at(20))
 	toolBlocking := timing.BeginToolBlocking(at(20), nil)
 	toolBlocking.CloseAt(at(50))
@@ -38,7 +39,7 @@ func TestCriticalPathCapturePreservesPhasesAndFreezesMissingDependencies(t *test
 	}
 	stale := timing.BeginToolBlocking(at(70), nil)
 	stale.CloseAt(at(70))
-	if second := timing.CompleteProfile(at(80)); second != profile {
+	if second := timing.CompleteProfile(at(80)); !reflect.DeepEqual(second, profile) {
 		t.Fatalf("frozen profile changed: %+v != %+v", second, profile)
 	}
 }
@@ -143,7 +144,7 @@ func TestCriticalPathSplitsSamplingAndCompactionDurations(t *testing.T) {
 	timing := NewTimingState()
 	timing.EnableCriticalPath()
 	timing.MarkTurnStarted(start)
-	sampling := timing.BeginSampling(start)
+	sampling := timing.BeginSampling(start, nil)
 	sampling.CloseAt(start.Add(10 * time.Millisecond))
 	compaction := timing.BeginCompaction(start.Add(10 * time.Millisecond))
 	compaction.CloseAt(start.Add(40 * time.Millisecond))

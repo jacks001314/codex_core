@@ -28,8 +28,9 @@ var configAnalyticsFields = map[string]configFieldKind{
 }
 
 var configAppToolFields = map[string]configFieldKind{
-	"enabled":       {kind: configKindBool},
-	"approval_mode": {kind: configKindEnum, variants: []string{"auto", "prompt", "writes", "approve"}},
+	"enabled":            {kind: configKindBool},
+	"approval_mode":      {kind: configKindEnum, variants: []string{"auto", "prompt", "writes", "approve"}},
+	"approvals_reviewer": {kind: configKindEnum, variants: []string{"user", "auto_review", "guardian_subagent"}},
 }
 
 var configAppLinkFields = map[string]configFieldKind{
@@ -111,6 +112,18 @@ var configFeatureToggleFields = map[string]configFieldKind{
 
 var configCloudFields = map[string]configFieldKind{
 	"skills": {kind: configKindStruct, expected: "FeatureToggleToml", fields: configFeatureToggleFields},
+}
+
+var configCodeModeFields = map[string]configFieldKind{
+	"heartbeat_interval_s": {kind: configKindU32},
+}
+
+// configRolloutTraceFields mirrors Rust's RolloutTraceToml: capture limits for
+// local rollout traces. Defaults live in the recorder (64 MiB per payload,
+// 256 MiB per bundle), so absent values stay absent here.
+var configRolloutTraceFields = map[string]configFieldKind{
+	"max_payload_bytes": {kind: configKindUsize},
+	"max_bytes":         {kind: configKindU64},
 }
 
 var configOrchestratorFields = map[string]configFieldKind{
@@ -284,6 +297,7 @@ var configPermissionsNetworkFields = map[string]configFieldKind{
 	"enabled":                              {kind: configKindBool},
 	"proxy_url":                            {kind: configKindString},
 	"enable_socks5":                        {kind: configKindBool},
+	"transparent_tcp":                      {kind: configKindBool},
 	"socks_url":                            {kind: configKindString},
 	"enable_socks5_udp":                    {kind: configKindBool},
 	"allow_upstream_proxy":                 {kind: configKindBool},
@@ -311,7 +325,8 @@ var configPermissionsProfileFields = map[string]configFieldKind{
 		flattenEntries: true,
 		entry:          &configFieldKind{kind: configKindUntaggedEnum, expected: "FilesystemPermissionToml", allowBool: true, allowString: true},
 	},
-	"network": {kind: configKindStruct, expected: "NetworkToml", fields: configPermissionsNetworkFields},
+	"network":     {kind: configKindStruct, expected: "NetworkToml", fields: configPermissionsNetworkFields},
+	"credentials": {kind: configKindStruct, expected: "CredentialPermissionsToml"},
 }
 
 var configPermissionsFields = map[string]configFieldKind{}
@@ -359,6 +374,10 @@ var configRealtimeFields = map[string]configFieldKind{
 			"vale", "verse", "viola",
 		},
 	},
+}
+
+var configResponsesFields = map[string]configFieldKind{
+	"process_mode": {kind: configKindEnum, variants: []string{"streaming", "after_complete_response"}},
 }
 
 var configSandboxWorkspaceWriteFields = map[string]configFieldKind{
@@ -417,8 +436,17 @@ var configRequestUserInputFields = map[string]configFieldKind{
 }
 
 var configToolsFields = map[string]configFieldKind{
-	"client_search_provider":          {kind: configKindEnum, variants: []string{"standalone", "search_mcp"}},
 	"web_search":                      {kind: configKindUntaggedStruct, expected: "WebSearchToolConfigInput", allowBool: true, fields: configWebSearchFields},
 	"experimental_request_user_input": {kind: configKindStruct, expected: "ExperimentalRequestUserInput", fields: configRequestUserInputFields},
 	"update_plan":                     {kind: configKindStruct, expected: "UpdatePlanToolConfig", fields: configUpdatePlanFields},
+}
+
+var configMarketplaceFields = map[string]configFieldKind{
+	"auto_update":   {kind: configKindBool},
+	"last_updated":  {kind: configKindString},
+	"last_revision": {kind: configKindString},
+	"source_type":   {kind: configKindEnum, variants: []string{"git", "local"}},
+	"source":        {kind: configKindString},
+	"ref":           {kind: configKindString},
+	"sparse_paths":  {kind: configKindStringSequence},
 }

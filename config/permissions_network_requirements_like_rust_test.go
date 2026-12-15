@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -56,7 +57,7 @@ func TestPermissionsNetworkReservedProfileSpellingsRejectedLikeRust(t *testing.T
 }
 
 // TestPermissionsNetworkConflictsWithTopLevelNetworkLikeRust mirrors Rust
-// #58182: managed network requirements must come from exactly one surface.
+// #61391: both spellings may coexist only when they describe the same policy.
 func TestPermissionsNetworkConflictsWithTopLevelNetworkLikeRust(t *testing.T) {
 	_, err := ParseRequirementsTOML([]byte(`
 [network_proxy]
@@ -67,7 +68,110 @@ managed_allowed_domains_only = true
 	if err == nil {
 		t.Fatal("permissions.network plus top-level network_proxy was accepted")
 	}
-	if !strings.Contains(err.Error(), "exactly one surface") {
-		t.Fatalf("conflict error = %v, want the single-surface guidance", err)
+	if !strings.Contains(err.Error(), "same network policy") {
+		t.Fatalf("conflict error = %v, want the shared-policy guidance", err)
+	}
+}
+
+// TestDualNetworkSpellingsShareOnePolicyLikeRust mirrors Rust #61391: a source
+// that publishes both spellings is accepted when the proxy selectors match,
+// including equivalent IPv6 spellings.
+func TestDualNetworkSpellingsShareOnePolicyLikeRust(t *testing.T) {
+	for _, alias := range []string{"network_proxy", "experimental_network"} {
+		requirements, err := ParseRequirementsTOML([]byte(fmt.Sprintf(`
+[%s]
+enabled = false
+[%s.domains]
+"2001:db8::1" = "deny"
+[permissions.network]
+enabled = false
+[permissions.network.domains]
+"2001:0db8:0:0:0:0:0:1" = "deny"
+`, alias, alias)))
+		if err != nil {
+			t.Fatalf("%s dual spelling rejected: %v", alias, err)
+		}
+		if requirements.Network == nil || requirements.Network.Enabled == nil || *requirements.Network.Enabled {
+			t.Fatalf("%s network = %#v", alias, requirements.Network)
+		}
+		if got := requirements.Network.Domains["2001:db8::1"]; got != NetworkDeny {
+			t.Fatalf("%s domains = %#v", alias, requirements.Network.Domains)
+		}
+		if _, namedProfile := requirements.Permissions["network"]; namedProfile {
+			t.Fatalf("%s kept a profile named network: %#v", alias, requirements.Permissions)
+		}
+	}
+}
+
+// TestDualNetworkSpellingsUsePermissionSpecificSelectorIdentitiesLikeRust
+// mirrors Rust #61351: grant and restriction comparison keys differ, so an
+// allow selector with a wildcard port is not the same grant as the bare literal.
+func TestDualNetworkSpellingsUsePermissionSpecificSelectorIdentitiesLikeRust(t *testing.T) {
+	accepted := map[string]string{
+		"subdomain glob spelling": `
+[network_proxy]
+enabled = false
+[network_proxy.domains]
+"?*.EXAMPLE.com." = "allow"
+[permissions.network]
+enabled = false
+[permissions.network.domains]
+"*.example.com" = "allow"
+`,
+		"deny IPv6 spelling": `
+[network_proxy]
+enabled = false
+[network_proxy.domains]
+"2001:0db8:0:0:0:0:0:1" = "deny"
+[permissions.network]
+enabled = false
+[permissions.network.domains]
+"2001:db8::1" = "deny"
+`,
+		"review subdomain glob": `
+[network_proxy]
+enabled = false
+review_domains = ["?*.Example.com."]
+[permissions.network]
+enabled = false
+review_domains = ["*.example.com"]
+`,
+	}
+	for name, document := range accepted {
+		if _, err := ParseRequirementsTOML([]byte(document)); err != nil {
+			t.Fatalf("%s rejected: %v", name, err)
+		}
+	}
+
+	rejected := map[string]string{
+		"allow wildcard port": `
+[network_proxy]
+enabled = false
+[network_proxy.domains]
+"[::1]:*" = "allow"
+[permissions.network]
+enabled = false
+[permissions.network.domains]
+"::1" = "allow"
+`,
+		"deny IPv4 spelling": `
+[network_proxy]
+enabled = false
+[network_proxy.domains]
+"127.000.000.001" = "deny"
+[permissions.network]
+enabled = false
+[permissions.network.domains]
+"127.0.0.1" = "deny"
+`,
+	}
+	for name, document := range rejected {
+		_, err := ParseRequirementsTOML([]byte(document))
+		if err == nil {
+			t.Fatalf("%s accepted, want a network policy mismatch", name)
+		}
+		if !strings.Contains(err.Error(), "same network policy") {
+			t.Fatalf("%s error = %v, want the shared-policy guidance", name, err)
+		}
 	}
 }

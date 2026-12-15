@@ -1,0 +1,186 @@
+{"Time":"2026-10-29T16:41:40.8815106+08:00","Action":"start","Package":"codex_go/stability/scenarios"}
+{"Time":"2026-10-29T16:41:40.8815106+08:00","Action":"start","Package":"codex_go/memories"}
+{"Time":"2026-10-29T16:41:40.9322138+08:00","Action":"run","Package":"codex_go/memories","Test":"TestMemoryVersionTagValueFollowsTheSelectedRoot"}
+{"Time":"2026-10-29T16:41:40.9322138+08:00","Action":"output","Package":"codex_go/memories","Test":"TestMemoryVersionTagValueFollowsTheSelectedRoot","Output":"=== RUN   TestMemoryVersionTagValueFollowsTheSelectedRoot\n"}
+{"Time":"2026-10-29T16:41:40.932777+08:00","Action":"output","Package":"codex_go/memories","Test":"TestMemoryVersionTagValueFollowsTheSelectedRoot","Output":"--- PASS: TestMemoryVersionTagValueFollowsTheSelectedRoot (0.00s)\n"}
+{"Time":"2026-10-29T16:41:40.932777+08:00","Action":"pass","Package":"codex_go/memories","Test":"TestMemoryVersionTagValueFollowsTheSelectedRoot","Elapsed":0}
+{"Time":"2026-10-29T16:41:40.932777+08:00","Action":"run","Package":"codex_go/memories","Test":"TestLargeRolloutRead"}
+{"Time":"2026-10-29T16:41:40.932777+08:00","Action":"output","Package":"codex_go/memories","Test":"TestLargeRolloutRead","Output":"=== RUN   TestLargeRolloutRead\n"}
+{"Time":"2026-10-29T16:41:40.9738939+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestDiskTempCleanup"}
+{"Time":"2026-10-29T16:41:40.9738939+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestDiskTempCleanup","Output":"=== RUN   TestDiskTempCleanup\n"}
+{"Time":"2026-10-29T16:41:41.0011578+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestDiskTempCleanup","Output":"2026/10/29 16:41:40 INFO rollout compression worker finished trigger=rpc scanned=1 compressed=1 skipped=0 failed=0 metadata_read_failures=0\n"}
+{"Time":"2026-10-29T16:41:41.0042371+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestDiskTempCleanup","Output":"2026/10/29 16:41:41 INFO rollout compression worker finished trigger=rpc scanned=0 compressed=0 skipped=0 failed=0 metadata_read_failures=0\n"}
+{"Time":"2026-10-29T16:41:41.0081546+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestDiskTempCleanup","Output":"--- PASS: TestDiskTempCleanup (0.03s)\n"}
+{"Time":"2026-10-29T16:41:41.0081546+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestDiskTempCleanup","Elapsed":0.03}
+{"Time":"2026-10-29T16:41:41.0081546+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestDiskGrowth1KTurns"}
+{"Time":"2026-10-29T16:41:41.0081546+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestDiskGrowth1KTurns","Output":"=== RUN   TestDiskGrowth1KTurns\n"}
+{"Time":"2026-10-29T16:41:41.1072291+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestDiskGrowth1KTurns","Output":"--- PASS: TestDiskGrowth1KTurns (0.10s)\n"}
+{"Time":"2026-10-29T16:41:41.1072291+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestDiskGrowth1KTurns","Elapsed":0.1}
+{"Time":"2026-10-29T16:41:41.1072291+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors"}
+{"Time":"2026-10-29T16:41:41.1072291+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors","Output":"=== RUN   TestFaultStreamStatusErrors\n"}
+{"Time":"2026-10-29T16:41:41.1072291+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors/rate_limit"}
+{"Time":"2026-10-29T16:41:41.1072291+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors/rate_limit","Output":"=== RUN   TestFaultStreamStatusErrors/rate_limit\n"}
+{"Time":"2026-10-29T16:41:41.1173276+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors/server_error"}
+{"Time":"2026-10-29T16:41:41.1173276+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors/server_error","Output":"=== RUN   TestFaultStreamStatusErrors/server_error\n"}
+{"Time":"2026-10-29T16:41:41.1173276+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors/slow_header"}
+{"Time":"2026-10-29T16:41:41.1173276+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors/slow_header","Output":"=== RUN   TestFaultStreamStatusErrors/slow_header\n"}
+{"Time":"2026-10-29T16:41:44.1283754+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors","Output":"--- PASS: TestFaultStreamStatusErrors (3.02s)\n"}
+{"Time":"2026-10-29T16:41:44.1283754+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors/rate_limit","Output":"    --- PASS: TestFaultStreamStatusErrors/rate_limit (0.01s)\n"}
+{"Time":"2026-10-29T16:41:44.1283754+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors/rate_limit","Elapsed":0.01}
+{"Time":"2026-10-29T16:41:44.1283754+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors/server_error","Output":"    --- PASS: TestFaultStreamStatusErrors/server_error (0.00s)\n"}
+{"Time":"2026-10-29T16:41:44.1283754+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors/server_error","Elapsed":0}
+{"Time":"2026-10-29T16:41:44.1283754+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors/slow_header","Output":"    --- PASS: TestFaultStreamStatusErrors/slow_header (3.00s)\n"}
+{"Time":"2026-10-29T16:41:44.1283754+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors/slow_header","Elapsed":3}
+{"Time":"2026-10-29T16:41:44.1283754+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamStatusErrors","Elapsed":3.02}
+{"Time":"2026-10-29T16:41:44.1283754+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures"}
+{"Time":"2026-10-29T16:41:44.1283754+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures","Output":"=== RUN   TestFaultStreamBodyFailures\n"}
+{"Time":"2026-10-29T16:41:44.1283754+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/abort_mid_stream"}
+{"Time":"2026-10-29T16:41:44.1283754+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/abort_mid_stream","Output":"=== RUN   TestFaultStreamBodyFailures/abort_mid_stream\n"}
+{"Time":"2026-10-29T16:41:44.2084362+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/partial_frame"}
+{"Time":"2026-10-29T16:41:44.2084362+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/partial_frame","Output":"=== RUN   TestFaultStreamBodyFailures/partial_frame\n"}
+{"Time":"2026-10-29T16:41:44.2320375+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/invalid_sse"}
+{"Time":"2026-10-29T16:41:44.2320375+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/invalid_sse","Output":"=== RUN   TestFaultStreamBodyFailures/invalid_sse\n"}
+{"Time":"2026-10-29T16:41:44.2419158+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/proxy_drop"}
+{"Time":"2026-10-29T16:41:44.2419158+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/proxy_drop","Output":"=== RUN   TestFaultStreamBodyFailures/proxy_drop\n"}
+{"Time":"2026-10-29T16:41:44.3204084+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures","Output":"--- PASS: TestFaultStreamBodyFailures (0.19s)\n"}
+{"Time":"2026-10-29T16:41:44.3204084+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/abort_mid_stream","Output":"    --- PASS: TestFaultStreamBodyFailures/abort_mid_stream (0.08s)\n"}
+{"Time":"2026-10-29T16:41:44.3204084+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/abort_mid_stream","Elapsed":0.08}
+{"Time":"2026-10-29T16:41:44.3204084+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/partial_frame","Output":"    --- PASS: TestFaultStreamBodyFailures/partial_frame (0.03s)\n"}
+{"Time":"2026-10-29T16:41:44.3204084+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/partial_frame","Elapsed":0.03}
+{"Time":"2026-10-29T16:41:44.3204084+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/invalid_sse","Output":"    --- PASS: TestFaultStreamBodyFailures/invalid_sse (0.01s)\n"}
+{"Time":"2026-10-29T16:41:44.3204084+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/invalid_sse","Elapsed":0.01}
+{"Time":"2026-10-29T16:41:44.3204084+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/proxy_drop","Output":"    --- PASS: TestFaultStreamBodyFailures/proxy_drop (0.07s)\n"}
+{"Time":"2026-10-29T16:41:44.3204084+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures/proxy_drop","Elapsed":0.07}
+{"Time":"2026-10-29T16:41:44.3204084+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestFaultStreamBodyFailures","Elapsed":0.19}
+{"Time":"2026-10-29T16:41:44.3204084+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestFaultCancelMidStream"}
+{"Time":"2026-10-29T16:41:44.3204084+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultCancelMidStream","Output":"=== RUN   TestFaultCancelMidStream\n"}
+{"Time":"2026-10-29T16:41:44.4888916+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultCancelMidStream","Output":"--- PASS: TestFaultCancelMidStream (0.17s)\n"}
+{"Time":"2026-10-29T16:41:44.4888916+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestFaultCancelMidStream","Elapsed":0.17}
+{"Time":"2026-10-29T16:41:44.4888916+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestFaultOversizedResponse"}
+{"Time":"2026-10-29T16:41:44.4888916+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultOversizedResponse","Output":"=== RUN   TestFaultOversizedResponse\n"}
+{"Time":"2026-10-29T16:41:48.8503879+08:00","Action":"output","Package":"codex_go/memories","Test":"TestLargeRolloutRead","Output":"    rollout_stability_test.go:61: small file=16797135 bytes peak=15221848 total_alloc=39583584 elapsed=392.3446ms\n"}
+{"Time":"2026-10-29T16:41:48.8503879+08:00","Action":"output","Package":"codex_go/memories","Test":"TestLargeRolloutRead","Output":"    rollout_stability_test.go:62: large file=1073772915 bytes peak=15904880 total_alloc=40125296 elapsed=284.6175ms retained=8381388 items=528\n"}
+{"Time":"2026-10-29T16:41:49.1505191+08:00","Action":"output","Package":"codex_go/memories","Test":"TestLargeRolloutRead","Output":"--- PASS: TestLargeRolloutRead (8.22s)\n"}
+{"Time":"2026-10-29T16:41:49.1516312+08:00","Action":"pass","Package":"codex_go/memories","Test":"TestLargeRolloutRead","Elapsed":8.22}
+{"Time":"2026-10-29T16:41:49.1516312+08:00","Action":"run","Package":"codex_go/memories","Test":"TestMemoryV2TemplateMatchesRust"}
+{"Time":"2026-10-29T16:41:49.1516312+08:00","Action":"output","Package":"codex_go/memories","Test":"TestMemoryV2TemplateMatchesRust","Output":"=== RUN   TestMemoryV2TemplateMatchesRust\n"}
+{"Time":"2026-10-29T16:41:49.1548105+08:00","Action":"output","Package":"codex_go/memories","Test":"TestMemoryV2TemplateMatchesRust","Output":"--- PASS: TestMemoryV2TemplateMatchesRust (0.00s)\n"}
+{"Time":"2026-10-29T16:41:49.1548105+08:00","Action":"pass","Package":"codex_go/memories","Test":"TestMemoryV2TemplateMatchesRust","Elapsed":0}
+{"Time":"2026-10-29T16:41:49.1548105+08:00","Action":"run","Package":"codex_go/memories","Test":"TestMemoryStorageBytesCountsRegularFilesOnly"}
+{"Time":"2026-10-29T16:41:49.1548105+08:00","Action":"output","Package":"codex_go/memories","Test":"TestMemoryStorageBytesCountsRegularFilesOnly","Output":"=== RUN   TestMemoryStorageBytesCountsRegularFilesOnly\n"}
+{"Time":"2026-10-29T16:41:49.1854605+08:00","Action":"output","Package":"codex_go/memories","Test":"TestMemoryStorageBytesCountsRegularFilesOnly","Output":"--- PASS: TestMemoryStorageBytesCountsRegularFilesOnly (0.03s)\n"}
+{"Time":"2026-10-29T16:41:49.186029+08:00","Action":"pass","Package":"codex_go/memories","Test":"TestMemoryStorageBytesCountsRegularFilesOnly","Elapsed":0.03}
+{"Time":"2026-10-29T16:41:49.186029+08:00","Action":"output","Package":"codex_go/memories","Output":"PASS\n"}
+{"Time":"2026-10-29T16:41:49.1929966+08:00","Action":"output","Package":"codex_go/memories","Output":"ok  \tcodex_go/memories\t8.311s\n"}
+{"Time":"2026-10-29T16:41:49.1929966+08:00","Action":"pass","Package":"codex_go/memories","Elapsed":8.311}
+{"Time":"2026-10-29T16:41:51.3032281+08:00","Action":"start","Package":"codex_go/tui/tea"}
+{"Time":"2026-10-29T16:41:51.3032281+08:00","Action":"start","Package":"codex_go/state"}
+{"Time":"2026-10-29T16:41:51.4458212+08:00","Action":"run","Package":"codex_go/tui/tea","Test":"TestUIKeyLatency"}
+{"Time":"2026-10-29T16:41:51.4458212+08:00","Action":"output","Package":"codex_go/tui/tea","Test":"TestUIKeyLatency","Output":"=== RUN   TestUIKeyLatency\n"}
+{"Time":"2026-10-29T16:41:51.4510814+08:00","Action":"run","Package":"codex_go/state","Test":"TestDiskWALCheckpoint"}
+{"Time":"2026-10-29T16:41:51.4510814+08:00","Action":"output","Package":"codex_go/state","Test":"TestDiskWALCheckpoint","Output":"=== RUN   TestDiskWALCheckpoint\n"}
+{"Time":"2026-10-29T16:41:51.6912521+08:00","Action":"output","Package":"codex_go/state","Test":"TestDiskWALCheckpoint","Output":"--- PASS: TestDiskWALCheckpoint (0.24s)\n"}
+{"Time":"2026-10-29T16:41:51.6912521+08:00","Action":"pass","Package":"codex_go/state","Test":"TestDiskWALCheckpoint","Elapsed":0.24}
+{"Time":"2026-10-29T16:41:51.6912521+08:00","Action":"run","Package":"codex_go/state","Test":"TestMemoryStage1JobLifecycle"}
+{"Time":"2026-10-29T16:41:51.6912521+08:00","Action":"output","Package":"codex_go/state","Test":"TestMemoryStage1JobLifecycle","Output":"=== RUN   TestMemoryStage1JobLifecycle\n"}
+{"Time":"2026-10-29T16:41:51.852978+08:00","Action":"output","Package":"codex_go/state","Test":"TestMemoryStage1JobLifecycle","Output":"--- PASS: TestMemoryStage1JobLifecycle (0.16s)\n"}
+{"Time":"2026-10-29T16:41:51.8534573+08:00","Action":"pass","Package":"codex_go/state","Test":"TestMemoryStage1JobLifecycle","Elapsed":0.16}
+{"Time":"2026-10-29T16:41:51.8534573+08:00","Action":"run","Package":"codex_go/state","Test":"TestMemoryStage1RetryExhaustionAndNewWatermarkReset"}
+{"Time":"2026-10-29T16:41:51.8534573+08:00","Action":"output","Package":"codex_go/state","Test":"TestMemoryStage1RetryExhaustionAndNewWatermarkReset","Output":"=== RUN   TestMemoryStage1RetryExhaustionAndNewWatermarkReset\n"}
+{"Time":"2026-10-29T16:41:51.9918043+08:00","Action":"output","Package":"codex_go/state","Test":"TestMemoryStage1RetryExhaustionAndNewWatermarkReset","Output":"--- PASS: TestMemoryStage1RetryExhaustionAndNewWatermarkReset (0.14s)\n"}
+{"Time":"2026-10-29T16:41:51.9918043+08:00","Action":"pass","Package":"codex_go/state","Test":"TestMemoryStage1RetryExhaustionAndNewWatermarkReset","Elapsed":0.14}
+{"Time":"2026-10-29T16:41:51.9918043+08:00","Action":"run","Package":"codex_go/state","Test":"TestMemoryStage1LeaseTakeoverAndGlobalRunningLimit"}
+{"Time":"2026-10-29T16:41:51.9918043+08:00","Action":"output","Package":"codex_go/state","Test":"TestMemoryStage1LeaseTakeoverAndGlobalRunningLimit","Output":"=== RUN   TestMemoryStage1LeaseTakeoverAndGlobalRunningLimit\n"}
+{"Time":"2026-10-29T16:41:52.1055585+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestFaultOversizedResponse","Output":"--- PASS: TestFaultOversizedResponse (7.62s)\n"}
+{"Time":"2026-10-29T16:41:52.1055585+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestFaultOversizedResponse","Elapsed":7.62}
+{"Time":"2026-10-29T16:41:52.1055585+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestLargeToolOutput"}
+{"Time":"2026-10-29T16:41:52.1055585+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestLargeToolOutput","Output":"=== RUN   TestLargeToolOutput\n"}
+{"Time":"2026-10-29T16:41:52.116581+08:00","Action":"output","Package":"codex_go/state","Test":"TestMemoryStage1LeaseTakeoverAndGlobalRunningLimit","Output":"--- PASS: TestMemoryStage1LeaseTakeoverAndGlobalRunningLimit (0.12s)\n"}
+{"Time":"2026-10-29T16:41:52.116581+08:00","Action":"pass","Package":"codex_go/state","Test":"TestMemoryStage1LeaseTakeoverAndGlobalRunningLimit","Elapsed":0.12}
+{"Time":"2026-10-29T16:41:52.116581+08:00","Action":"run","Package":"codex_go/state","Test":"TestMemoryGlobalPhase2Lifecycle"}
+{"Time":"2026-10-29T16:41:52.116581+08:00","Action":"output","Package":"codex_go/state","Test":"TestMemoryGlobalPhase2Lifecycle","Output":"=== RUN   TestMemoryGlobalPhase2Lifecycle\n"}
+{"Time":"2026-10-29T16:41:52.2389437+08:00","Action":"output","Package":"codex_go/state","Test":"TestMemoryGlobalPhase2Lifecycle","Output":"--- PASS: TestMemoryGlobalPhase2Lifecycle (0.12s)\n"}
+{"Time":"2026-10-29T16:41:52.2389437+08:00","Action":"pass","Package":"codex_go/state","Test":"TestMemoryGlobalPhase2Lifecycle","Elapsed":0.12}
+{"Time":"2026-10-29T16:41:52.2389437+08:00","Action":"run","Package":"codex_go/state","Test":"TestMemoryStartupClaimsApplyRustFilters"}
+{"Time":"2026-10-29T16:41:52.2389437+08:00","Action":"output","Package":"codex_go/state","Test":"TestMemoryStartupClaimsApplyRustFilters","Output":"=== RUN   TestMemoryStartupClaimsApplyRustFilters\n"}
+{"Time":"2026-10-29T16:41:52.3771238+08:00","Action":"output","Package":"codex_go/state","Test":"TestMemoryStartupClaimsApplyRustFilters","Output":"--- PASS: TestMemoryStartupClaimsApplyRustFilters (0.14s)\n"}
+{"Time":"2026-10-29T16:41:52.3771238+08:00","Action":"pass","Package":"codex_go/state","Test":"TestMemoryStartupClaimsApplyRustFilters","Elapsed":0.14}
+{"Time":"2026-10-29T16:41:52.3771238+08:00","Action":"run","Package":"codex_go/state","Test":"TestMemorySelectionUsageRetentionAndHydration"}
+{"Time":"2026-10-29T16:41:52.3771238+08:00","Action":"output","Package":"codex_go/state","Test":"TestMemorySelectionUsageRetentionAndHydration","Output":"=== RUN   TestMemorySelectionUsageRetentionAndHydration\n"}
+{"Time":"2026-10-29T16:41:52.507308+08:00","Action":"output","Package":"codex_go/tui/tea","Test":"TestUIKeyLatency","Output":"--- PASS: TestUIKeyLatency (1.06s)\n"}
+{"Time":"2026-10-29T16:41:52.507308+08:00","Action":"pass","Package":"codex_go/tui/tea","Test":"TestUIKeyLatency","Elapsed":1.06}
+{"Time":"2026-10-29T16:41:52.507308+08:00","Action":"run","Package":"codex_go/tui/tea","Test":"TestUIFrameRenderLargeTranscript"}
+{"Time":"2026-10-29T16:41:52.507308+08:00","Action":"output","Package":"codex_go/tui/tea","Test":"TestUIFrameRenderLargeTranscript","Output":"=== RUN   TestUIFrameRenderLargeTranscript\n"}
+{"Time":"2026-10-29T16:41:52.5638721+08:00","Action":"output","Package":"codex_go/state","Test":"TestMemorySelectionUsageRetentionAndHydration","Output":"--- PASS: TestMemorySelectionUsageRetentionAndHydration (0.19s)\n"}
+{"Time":"2026-10-29T16:41:52.5638721+08:00","Action":"pass","Package":"codex_go/state","Test":"TestMemorySelectionUsageRetentionAndHydration","Elapsed":0.19}
+{"Time":"2026-10-29T16:41:52.5638721+08:00","Action":"run","Package":"codex_go/state","Test":"TestMemoryPollutedModeAndClearData"}
+{"Time":"2026-10-29T16:41:52.5638721+08:00","Action":"output","Package":"codex_go/state","Test":"TestMemoryPollutedModeAndClearData","Output":"=== RUN   TestMemoryPollutedModeAndClearData\n"}
+{"Time":"2026-10-29T16:41:52.7569652+08:00","Action":"output","Package":"codex_go/state","Test":"TestMemoryPollutedModeAndClearData","Output":"--- PASS: TestMemoryPollutedModeAndClearData (0.19s)\n"}
+{"Time":"2026-10-29T16:41:52.7569652+08:00","Action":"pass","Package":"codex_go/state","Test":"TestMemoryPollutedModeAndClearData","Elapsed":0.19}
+{"Time":"2026-10-29T16:41:52.7569652+08:00","Action":"run","Package":"codex_go/state","Test":"TestMemoryStoreForVersionIsolatesStateAndSharesThreadCatalog"}
+{"Time":"2026-10-29T16:41:52.7569652+08:00","Action":"output","Package":"codex_go/state","Test":"TestMemoryStoreForVersionIsolatesStateAndSharesThreadCatalog","Output":"=== RUN   TestMemoryStoreForVersionIsolatesStateAndSharesThreadCatalog\n"}
+{"Time":"2026-10-29T16:41:52.9414383+08:00","Action":"output","Package":"codex_go/state","Test":"TestMemoryStoreForVersionIsolatesStateAndSharesThreadCatalog","Output":"--- PASS: TestMemoryStoreForVersionIsolatesStateAndSharesThreadCatalog (0.18s)\n"}
+{"Time":"2026-10-29T16:41:52.9414383+08:00","Action":"pass","Package":"codex_go/state","Test":"TestMemoryStoreForVersionIsolatesStateAndSharesThreadCatalog","Elapsed":0.18}
+{"Time":"2026-10-29T16:41:52.9414383+08:00","Action":"output","Package":"codex_go/state","Output":"PASS\n"}
+{"Time":"2026-10-29T16:41:52.9489768+08:00","Action":"output","Package":"codex_go/state","Output":"ok  \tcodex_go/state\t1.646s\n"}
+{"Time":"2026-10-29T16:41:52.9489768+08:00","Action":"pass","Package":"codex_go/state","Elapsed":1.646}
+{"Time":"2026-10-29T16:41:55.9274191+08:00","Action":"output","Package":"codex_go/tui/tea","Test":"TestUIFrameRenderLargeTranscript","Output":"--- PASS: TestUIFrameRenderLargeTranscript (3.43s)\n"}
+{"Time":"2026-10-29T16:41:55.9274191+08:00","Action":"pass","Package":"codex_go/tui/tea","Test":"TestUIFrameRenderLargeTranscript","Elapsed":3.43}
+{"Time":"2026-10-29T16:41:55.9274191+08:00","Action":"run","Package":"codex_go/tui/tea","Test":"TestUIEventStorm"}
+{"Time":"2026-10-29T16:41:55.9274191+08:00","Action":"output","Package":"codex_go/tui/tea","Test":"TestUIEventStorm","Output":"=== RUN   TestUIEventStorm\n"}
+{"Time":"2026-10-29T16:41:59.4658566+08:00","Action":"output","Package":"codex_go/tui/tea","Test":"TestUIEventStorm","Output":"    stability_ui_test.go:139: ui scenario failed: [{Name:ui.event_storm.throughput Passed:false Skipped:false Detail:achieved=283/s budget=500/s events=1000} {Name:ui.event_storm.worst_update Passed:true Skipped:false Detail:worst=47.110ms events=1000}] (report D:\\qax\\reagent\\dev\\codex_go\\stability\\reports\\20261029T164155-927-ui-event-storm.json)\n"}
+{"Time":"2026-10-29T16:41:59.4658566+08:00","Action":"output","Package":"codex_go/tui/tea","Test":"TestUIEventStorm","Output":"--- FAIL: TestUIEventStorm (3.53s)\n"}
+{"Time":"2026-10-29T16:41:59.4658566+08:00","Action":"fail","Package":"codex_go/tui/tea","Test":"TestUIEventStorm","Elapsed":3.53}
+{"Time":"2026-10-29T16:41:59.4658566+08:00","Action":"run","Package":"codex_go/tui/tea","Test":"TestUIComposerLongDraft"}
+{"Time":"2026-10-29T16:41:59.4658566+08:00","Action":"output","Package":"codex_go/tui/tea","Test":"TestUIComposerLongDraft","Output":"=== RUN   TestUIComposerLongDraft\n"}
+{"Time":"2026-10-29T16:42:00.7587097+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestLargeToolOutput","Output":"--- PASS: TestLargeToolOutput (8.65s)\n"}
+{"Time":"2026-10-29T16:42:00.759149+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestLargeToolOutput","Elapsed":8.65}
+{"Time":"2026-10-29T16:42:00.759149+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestLargeThreadItems"}
+{"Time":"2026-10-29T16:42:00.759149+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestLargeThreadItems","Output":"=== RUN   TestLargeThreadItems\n"}
+{"Time":"2026-10-29T16:42:00.9195031+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestLargeThreadItems","Output":"--- PASS: TestLargeThreadItems (0.16s)\n"}
+{"Time":"2026-10-29T16:42:00.9195031+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestLargeThreadItems","Elapsed":0.16}
+{"Time":"2026-10-29T16:42:00.9195031+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestMemoryGCSteady"}
+{"Time":"2026-10-29T16:42:00.9195031+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestMemoryGCSteady","Output":"=== RUN   TestMemoryGCSteady\n"}
+{"Time":"2026-10-29T16:42:09.6472578+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestMemoryGCSteady","Output":"    memory_gc_test.go:46: retained post-GC series: [4296336 6653488 9231712 9464528 9355256 9430312 9442808 9227872 9432440 9421432 9402112 9506608 9242032] requests=1250 captured_bytes=5673728\n"}
+{"Time":"2026-10-29T16:42:09.6493474+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestMemoryGCSteady","Output":"--- PASS: TestMemoryGCSteady (8.73s)\n"}
+{"Time":"2026-10-29T16:42:09.6493474+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestMemoryGCSteady","Elapsed":8.73}
+{"Time":"2026-10-29T16:42:09.6493474+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestMemoryLongSession"}
+{"Time":"2026-10-29T16:42:09.6493474+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestMemoryLongSession","Output":"=== RUN   TestMemoryLongSession\n"}
+{"Time":"2026-10-29T16:42:18.3647958+08:00","Action":"output","Package":"codex_go/tui/tea","Test":"TestUIComposerLongDraft","Output":"--- PASS: TestUIComposerLongDraft (18.90s)\n"}
+{"Time":"2026-10-29T16:42:18.3653146+08:00","Action":"pass","Package":"codex_go/tui/tea","Test":"TestUIComposerLongDraft","Elapsed":18.9}
+{"Time":"2026-10-29T16:42:18.3653146+08:00","Action":"run","Package":"codex_go/tui/tea","Test":"TestUIResizeStorm"}
+{"Time":"2026-10-29T16:42:18.3653146+08:00","Action":"output","Package":"codex_go/tui/tea","Test":"TestUIResizeStorm","Output":"=== RUN   TestUIResizeStorm\n"}
+{"Time":"2026-10-29T16:42:18.4508202+08:00","Action":"output","Package":"codex_go/tui/tea","Test":"TestUIResizeStorm","Output":"--- PASS: TestUIResizeStorm (0.09s)\n"}
+{"Time":"2026-10-29T16:42:18.4513367+08:00","Action":"pass","Package":"codex_go/tui/tea","Test":"TestUIResizeStorm","Elapsed":0.09}
+{"Time":"2026-10-29T16:42:18.4513367+08:00","Action":"output","Package":"codex_go/tui/tea","Output":"FAIL\n"}
+{"Time":"2026-10-29T16:42:18.4588189+08:00","Action":"output","Package":"codex_go/tui/tea","Output":"FAIL\tcodex_go/tui/tea\t27.156s\n"}
+{"Time":"2026-10-29T16:42:18.4588189+08:00","Action":"fail","Package":"codex_go/tui/tea","Elapsed":27.156}
+{"Time":"2026-10-29T16:42:30.4322159+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestMemoryLongSession","Output":"--- PASS: TestMemoryLongSession (20.78s)\n"}
+{"Time":"2026-10-29T16:42:30.4334507+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestMemoryLongSession","Elapsed":20.78}
+{"Time":"2026-10-29T16:42:30.4334507+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestMockModelSmoke"}
+{"Time":"2026-10-29T16:42:30.4334507+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestMockModelSmoke","Output":"=== RUN   TestMockModelSmoke\n"}
+{"Time":"2026-10-29T16:42:30.4400467+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestMockModelSmoke","Output":"--- PASS: TestMockModelSmoke (0.01s)\n"}
+{"Time":"2026-10-29T16:42:30.4400467+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestMockModelSmoke","Elapsed":0.01}
+{"Time":"2026-10-29T16:42:30.4400467+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestMockModelGateBlocksThenReleases"}
+{"Time":"2026-10-29T16:42:30.4400467+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestMockModelGateBlocksThenReleases","Output":"=== RUN   TestMockModelGateBlocksThenReleases\n"}
+{"Time":"2026-10-29T16:42:30.591691+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestMockModelGateBlocksThenReleases","Output":"--- PASS: TestMockModelGateBlocksThenReleases (0.15s)\n"}
+{"Time":"2026-10-29T16:42:30.5922956+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestMockModelGateBlocksThenReleases","Elapsed":0.15}
+{"Time":"2026-10-29T16:42:30.5922956+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestMetricsDiskAndReportSmoke"}
+{"Time":"2026-10-29T16:42:30.5922956+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestMetricsDiskAndReportSmoke","Output":"=== RUN   TestMetricsDiskAndReportSmoke\n"}
+{"Time":"2026-10-29T16:42:30.5984039+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestMetricsDiskAndReportSmoke","Output":"--- PASS: TestMetricsDiskAndReportSmoke (0.01s)\n"}
+{"Time":"2026-10-29T16:42:30.5984039+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestMetricsDiskAndReportSmoke","Elapsed":0.01}
+{"Time":"2026-10-29T16:42:30.5984039+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestSoakIdle"}
+{"Time":"2026-10-29T16:42:30.5984039+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestSoakIdle","Output":"=== RUN   TestSoakIdle\n"}
+{"Time":"2026-10-29T16:42:44.6193982+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestSoakIdle","Output":"--- PASS: TestSoakIdle (14.02s)\n"}
+{"Time":"2026-10-29T16:42:44.6199449+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestSoakIdle","Elapsed":14.02}
+{"Time":"2026-10-29T16:42:44.6199449+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestSoakReconnect"}
+{"Time":"2026-10-29T16:42:44.6199449+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestSoakReconnect","Output":"=== RUN   TestSoakReconnect\n"}
+{"Time":"2026-10-29T16:42:49.3216679+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestSoakReconnect","Output":"--- PASS: TestSoakReconnect (4.70s)\n"}
+{"Time":"2026-10-29T16:42:49.3222191+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestSoakReconnect","Elapsed":4.7}
+{"Time":"2026-10-29T16:42:49.3222191+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestSoakTurns"}
+{"Time":"2026-10-29T16:42:49.3222191+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestSoakTurns","Output":"=== RUN   TestSoakTurns\n"}
+{"Time":"2026-10-29T16:43:05.8281331+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestSoakTurns","Output":"--- PASS: TestSoakTurns (16.51s)\n"}
+{"Time":"2026-10-29T16:43:05.8281331+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestSoakTurns","Elapsed":16.51}
+{"Time":"2026-10-29T16:43:05.8281331+08:00","Action":"output","Package":"codex_go/stability/scenarios","Output":"PASS\n"}
+{"Time":"2026-10-29T16:43:05.8343934+08:00","Action":"output","Package":"codex_go/stability/scenarios","Output":"ok  \tcodex_go/stability/scenarios\t84.953s\n"}
+{"Time":"2026-10-29T16:43:05.8343934+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Elapsed":84.953}

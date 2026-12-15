@@ -1,0 +1,74 @@
+{
+  "name": "disk-wal-checkpoint",
+  "commit": "8904446e",
+  "started_at": "2026-10-29T17:17:42.6311456+08:00",
+  "ended_at": "2026-10-29T17:17:42.6311456+08:00",
+  "env": {
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows",
+    "rows": "5000",
+    "wal_after_truncate": "0",
+    "wal_before": "7036992",
+    "wal_passive": "7036992"
+  },
+  "metrics": {
+    "disk.wal_bytes": 0,
+    "disk.wal_rows": 5000
+  },
+  "disk": [
+    {
+      "at": "2026-10-29T17:17:42.6131825+08:00",
+      "root": "C:\\Users\\huoga\\AppData\\Local\\Temp\\TestDiskWALCheckpoint2651640924\\001",
+      "total_bytes": 13967424,
+      "files": 3,
+      "wal_bytes": 7036992,
+      "shm_bytes": 32768,
+      "temp_files": 0,
+      "temp_bytes": 0
+    },
+    {
+      "at": "2026-10-29T17:17:42.6131825+08:00",
+      "root": "C:\\Users\\huoga\\AppData\\Local\\Temp\\TestDiskWALCheckpoint2651640924\\001",
+      "total_bytes": 13967424,
+      "files": 3,
+      "wal_bytes": 7036992,
+      "shm_bytes": 32768,
+      "temp_files": 0,
+      "temp_bytes": 0
+    },
+    {
+      "at": "2026-10-29T17:17:42.6143082+08:00",
+      "root": "C:\\Users\\huoga\\AppData\\Local\\Temp\\TestDiskWALCheckpoint2651640924\\001",
+      "total_bytes": 6930432,
+      "files": 3,
+      "wal_bytes": 0,
+      "shm_bytes": 32768,
+      "temp_files": 0,
+      "temp_bytes": 0
+    }
+  ],
+  "checks": [
+    {
+      "name": "disk.wal_bytes",
+      "passed": true,
+      "detail": "wal=0 budget=67108864"
+    },
+    {
+      "name": "disk.wal_truncated",
+      "passed": true,
+      "detail": "wal=0 after TRUNCATE checkpoint"
+    },
+    {
+      "name": "disk.wal_rows_survive_reopen",
+      "passed": true,
+      "detail": "rows=5000 want 5000"
+    },
+    {
+      "name": "disk.orphan_temp_files",
+      "passed": true,
+      "detail": "temp_files=0 budget=0"
+    }
+  ],
+  "passed": true
+}

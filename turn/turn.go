@@ -3,12 +3,15 @@ package turn
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"codex_core/codexapi"
 	"codex_core/criticalpath"
+	"codex_core/metrics"
 	"codex_core/tooltiming"
 )
 
@@ -59,11 +62,26 @@ type CriticalPathDurations struct {
 	UnknownMS            uint64
 }
 
+// CriticalPathIncompleteReason explains why a turn's critical path could not
+// be measured (Rust #62357 IncompleteReason). Reasons are deduplicated per turn
+// and reported in the order they were observed.
+const (
+	CriticalPathReasonCodeModeUnsupported  = "code_mode_unsupported"
+	CriticalPathReasonUnsupportedOperation = "unsupported_operation"
+	CriticalPathReasonMissingTurnStart     = "missing_turn_start"
+	CriticalPathReasonUnattributedReview   = "unattributed_review"
+	CriticalPathReasonUnattributedUserWait = "unattributed_user_wait"
+	CriticalPathReasonForcedTeardown       = "forced_teardown"
+	CriticalPathReasonUnclassified         = "unclassified"
+)
+
 // CriticalPathReport is one finalized turn's capture coverage. Missing capture
 // never becomes a zero-duration measurement.
 type CriticalPathReport struct {
 	Status    CriticalPathStatus
 	Durations *CriticalPathDurations
+	// IncompleteReasons is populated only for an incomplete capture.
+	IncompleteReasons []string
 }
 
 type profilePhase string
@@ -82,11 +100,19 @@ type TimingState struct {
 	firstMessageAt time.Time
 	profile        profileState
 	directTools    *tooltiming.Timings
+	// milestones is the host registration this turn took at task start
+	// (Rust TurnTimingState::milestone_watches).
+	milestones atomic.Pointer[boundMilestoneWatches]
+	// milestoneNow overrides the wall clock a milestone capture reads.
+	milestoneNow func() time.Time
 }
 
 type profileState struct {
-	captureEnabled           bool
-	path                     *criticalpath.Path
+	captureEnabled bool
+	path           *criticalpath.Path
+	// incompleteReasons deduplicates capture failures and keeps their first
+	// observation order (Rust #62357 TurnProfileState::incomplete_reasons).
+	incompleteReasons        []string
 	toolDependency           *criticalpath.Path
 	startedAt                time.Time
 	lastTransitionAt         time.Time
@@ -102,6 +128,9 @@ type profileState struct {
 	samplingRetryCount       uint32
 	toolsChangeCount         uint32
 	completed                *Profile
+	// lastMilestoneAt is the cutoff of the last delivered milestone, so a
+	// snapshot never runs ahead of a phase transition (Rust #65560).
+	lastMilestoneAt time.Time
 }
 
 type TimingGuard struct {
@@ -156,8 +185,8 @@ func (t *TimingState) CriticalPathCaptureEnabled() bool {
 
 // InvalidateCriticalPath drops the captured path without disabling the capture
 // policy, so the completed turn reports incomplete coverage instead of measured
-// zeroes.
-func (t *TimingState) InvalidateCriticalPath() {
+// zeroes. An unclassified invalidation reports `unclassified` (Rust #62357).
+func (t *TimingState) InvalidateCriticalPath(reasons ...string) {
 	if t == nil {
 		return
 	}
@@ -165,7 +194,45 @@ func (t *TimingState) InvalidateCriticalPath() {
 	defer t.mu.Unlock()
 	if t.profile.completed == nil {
 		t.profile.path = nil
+		if len(reasons) == 0 {
+			reasons = []string{CriticalPathReasonUnclassified}
+		}
+		for _, reason := range reasons {
+			t.profile.addIncompleteReason(reason)
+		}
 	}
+}
+
+func (p *profileState) addIncompleteReason(reason string) {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = CriticalPathReasonUnclassified
+	}
+	for _, existing := range p.incompleteReasons {
+		if existing == reason {
+			return
+		}
+	}
+	p.incompleteReasons = append(p.incompleteReasons, reason)
+}
+
+func (p *profileState) incompleteReasonsReport(started bool, available bool) []string {
+	reasons := append([]string(nil), p.incompleteReasons...)
+	contains := func(reason string) bool {
+		for _, existing := range reasons {
+			if existing == reason {
+				return true
+			}
+		}
+		return false
+	}
+	if !started && !contains(CriticalPathReasonMissingTurnStart) {
+		reasons = append(reasons, CriticalPathReasonMissingTurnStart)
+	}
+	if !available && len(reasons) == 0 {
+		reasons = append(reasons, CriticalPathReasonUnclassified)
+	}
+	return reasons
 }
 
 // CriticalPathReportSnapshot reports capture coverage without freezing an
@@ -184,7 +251,10 @@ func (t *TimingState) CriticalPathReportSnapshot() CriticalPathReport {
 	if !t.profile.captureEnabled {
 		return CriticalPathReport{Status: CriticalPathStatusDisabled}
 	}
-	return CriticalPathReport{Status: CriticalPathStatusIncomplete}
+	return CriticalPathReport{
+		Status:            CriticalPathStatusIncomplete,
+		IncompleteReasons: t.profile.incompleteReasonsReport(!t.profile.startedAt.IsZero(), t.profile.path != nil),
+	}
 }
 
 // SnapshotPath reports the path observed through now. It returns nil when the
@@ -223,10 +293,11 @@ func (t *TimingState) MarkTurnStarted(now time.Time) int64 {
 	t.firstTokenAt = time.Time{}
 	t.firstMessageAt = time.Time{}
 	t.profile = profileState{
-		captureEnabled:   t.profile.captureEnabled,
-		path:             t.profile.path,
-		startedAt:        now,
-		lastTransitionAt: now,
+		captureEnabled:    t.profile.captureEnabled,
+		path:              t.profile.path,
+		incompleteReasons: append([]string(nil), t.profile.incompleteReasons...),
+		startedAt:         now,
+		lastTransitionAt:  now,
 	}
 	return t.startedUnixMS
 }
@@ -287,8 +358,38 @@ func (t *TimingState) TimeToFirstToken() (time.Duration, bool) {
 	return t.firstTokenAt.Sub(t.startedAt), true
 }
 
-func (t *TimingState) BeginSampling(now time.Time) *TimingGuard {
-	return t.beginPhase(phaseSampling, now)
+// SamplingStart reports the wait that preceded one sampling request
+// (Rust #64799 `TurnProfileState::begin_sampling`). The first request reports
+// the turn's pre-first-sampling time; later requests report the idle overhead
+// accumulated since the previous request.
+type SamplingStart struct {
+	IsFirst     bool
+	PreSampling time.Duration
+}
+
+// SamplingDurationMetricSink records the pre-sampling duration histogram
+// (Rust #64799 records it through `SessionTelemetry::record_duration`).
+// telemetry.TurnMetricSink satisfies it.
+type SamplingDurationMetricSink interface {
+	RecordDuration(name string, duration time.Duration, tags map[string]string)
+}
+
+// BeginSampling starts the sampling phase and records the pre-sampling wait
+// when the turn profile is active. sink may be nil, in which case the profile
+// still advances but no metric is exported.
+func (t *TimingState) BeginSampling(now time.Time, sink SamplingDurationMetricSink) *TimingGuard {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	t.mu.Lock()
+	active, report := t.profile.beginSampling(now)
+	t.mu.Unlock()
+	if report != nil && sink != nil {
+		sink.RecordDuration(metrics.TurnPreSamplingDurationMetric, report.PreSampling, map[string]string{
+			"is_first_sampling_request": strconv.FormatBool(report.IsFirst),
+		})
+	}
+	return &TimingGuard{timing: t, phase: phaseSampling, active: active}
 }
 
 // BeginCompaction captures local and remote compaction bookkeeping separately
@@ -372,16 +473,29 @@ func (p *profileState) beginPhase(phase profilePhase, now time.Time) bool {
 		return false
 	}
 	p.advance(now)
-	if phase == phaseSampling {
-		if p.seenSampling {
-			p.betweenSamplingOverhead += p.pendingIdleAfterSampling
-			p.pendingIdleAfterSampling = 0
-		}
-		p.seenSampling = true
-		p.samplingRequestCount++
-	}
 	p.activePhase = phase
 	return true
+}
+
+// beginSampling enters the sampling phase and reports the wait that preceded
+// the request (Rust #64799 `TurnProfileState::begin_sampling`).
+func (p *profileState) beginSampling(now time.Time) (bool, *SamplingStart) {
+	if p.completed != nil || p.startedAt.IsZero() || p.activePhase != "" {
+		return false, nil
+	}
+	p.advance(now)
+	report := &SamplingStart{IsFirst: !p.seenSampling}
+	if report.IsFirst {
+		report.PreSampling = p.beforeFirstSampling
+	} else {
+		report.PreSampling = p.pendingIdleAfterSampling
+		p.betweenSamplingOverhead += p.pendingIdleAfterSampling
+		p.pendingIdleAfterSampling = 0
+	}
+	p.seenSampling = true
+	p.samplingRequestCount++
+	p.activePhase = phaseSampling
+	return true, report
 }
 
 func (p *profileState) endPhase(now time.Time, phase profilePhase) {
@@ -478,13 +592,22 @@ func (p *profileState) extendPath(path criticalpath.Path, previous time.Time, no
 }
 
 func (p *profileState) criticalPathReport(end time.Time) CriticalPathReport {
+	return p.criticalPathReportAt(p.path, end)
+}
+
+// criticalPathReportAt projects the supplied path through end. A milestone
+// freezes its own snapshot instead of the live path (Rust report::critical_path).
+func (p *profileState) criticalPathReportAt(path *criticalpath.Path, end time.Time) CriticalPathReport {
 	if !p.captureEnabled {
 		return CriticalPathReport{Status: CriticalPathStatusDisabled}
 	}
-	if p.path == nil || p.startedAt.IsZero() {
-		return CriticalPathReport{Status: CriticalPathStatusIncomplete}
+	if path == nil || p.startedAt.IsZero() {
+		return CriticalPathReport{
+			Status:            CriticalPathStatusIncomplete,
+			IncompleteReasons: p.incompleteReasonsReport(!p.startedAt.IsZero(), path != nil),
+		}
 	}
-	totals := p.path.Durations(p.startedAt, end)
+	totals := path.Durations(p.startedAt, end)
 	var autoReviewOverhead *uint64
 	if !totals.AutoReviewOverheadUnknown {
 		value := criticalpath.DurationMS(totals.AutoReviewOverhead)
@@ -711,7 +834,10 @@ type ResponsesClientMetadataOptions struct {
 	Extra                      map[string]string
 	ResponsesAPIMetadata       map[string]string
 	StartedAtMS                int64
-	UseResponsesLite           bool
+	// Workspaces carries the turn's Git workspace observation (HEAD, remote
+	// URLs, worktree status). A nil map omits the field.
+	Workspaces       map[string]codexapi.ClientWorkspaceMetadata
+	UseResponsesLite bool
 }
 
 // ConversationWindowID builds Rust's conversation window identity
@@ -726,6 +852,26 @@ func ConversationWindowID(threadID string, windowNumber uint64) string {
 	return fmt.Sprintf("%s:%d", threadID, windowNumber)
 }
 
+// cloneClientWorkspaces copies a workspace observation so a request never
+// shares mutable remote maps with the collector.
+func cloneClientWorkspaces(workspaces map[string]codexapi.ClientWorkspaceMetadata) map[string]codexapi.ClientWorkspaceMetadata {
+	out := make(map[string]codexapi.ClientWorkspaceMetadata, len(workspaces))
+	for path, workspace := range workspaces {
+		if len(workspace.AssociatedRemoteURLs) > 0 {
+			remotes := make(map[string]string, len(workspace.AssociatedRemoteURLs))
+			for name, url := range workspace.AssociatedRemoteURLs {
+				remotes[name] = url
+			}
+			workspace.AssociatedRemoteURLs = remotes
+		}
+		if workspace.HasChanges != nil {
+			observed := *workspace.HasChanges
+			workspace.HasChanges = &observed
+		}
+		out[path] = workspace
+	}
+	return out
+}
 func BuildResponsesClientMetadata(options *ResponsesClientMetadataOptions) map[string]string {
 	if options == nil {
 		return nil
@@ -788,6 +934,9 @@ func BuildResponsesClientMetadata(options *ResponsesClientMetadataOptions) map[s
 	metadata.TurnStartedAtUnixMS = options.StartedAtMS
 	metadata.Extra = FilterClientMetadata(options.Extra)
 	metadata.ResponsesAPIMetadata = cloneStringMap(options.ResponsesAPIMetadata)
+	if len(options.Workspaces) > 0 {
+		metadata.Workspaces = cloneClientWorkspaces(options.Workspaces)
+	}
 	clientMetadata := metadata.ClientMetadata()
 	if options.UseResponsesLite {
 		clientMetadata["ws_request_header_x_openai_internal_codex_responses_lite"] = "true"
@@ -875,6 +1024,14 @@ func (u ResponsesAPIClientMetadataUpdate) Empty() bool {
 	return !u.HasReplacement && len(u.Patch) == 0
 }
 
+// ApplyStartResponsesAPIClientMetadataUpdate mirrors Rust's dedicated
+// turn-start helper (#61941, core/src/turn_metadata.rs): both turn-start paths
+// apply the request's client-metadata update through this single seam, which
+// delegates to ApplyResponsesAPIClientMetadataUpdate.
+func ApplyStartResponsesAPIClientMetadataUpdate(current map[string]string, update ResponsesAPIClientMetadataUpdate) map[string]string {
+	return ApplyResponsesAPIClientMetadataUpdate(current, update)
+}
+
 // ApplyResponsesAPIClientMetadataUpdate applies an update the way Rust's
 // `TurnMetadataState::update_responsesapi_client_metadata` does (#54053): the
 // replacement replaces the current map, then the patch overwrites and adds
@@ -898,6 +1055,30 @@ func ApplyResponsesAPIClientMetadataUpdate(current map[string]string, update Res
 	}
 	for key, value := range patch {
 		out[key] = value
+	}
+	return out
+}
+
+// ClientMetadataForChild captures the client attribution a child spawn inherits
+// (Rust TurnMetadataState::client_metadata_for_child, #62072). The parent's
+// review and routing intent stays behind: `misalignment_override`,
+// `parent_response_id` and `mcp_request_meta` describe the parent request, not
+// the delegated work. The result is a snapshot, so later parent updates never
+// reach a child that already started.
+func ClientMetadataForChild(metadata map[string]string) map[string]string {
+	if len(metadata) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(metadata))
+	for key, value := range metadata {
+		switch key {
+		case "misalignment_override", "parent_response_id", "mcp_request_meta":
+			continue
+		}
+		out[key] = value
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }

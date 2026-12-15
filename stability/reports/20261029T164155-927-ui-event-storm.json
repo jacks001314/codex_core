@@ -1,0 +1,29 @@
+{
+  "name": "ui-event-storm",
+  "commit": "34fcc28d",
+  "started_at": "2026-10-29T16:41:55.9274191+08:00",
+  "ended_at": "2026-10-29T16:41:59.465312+08:00",
+  "env": {
+    "events": "1000",
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows",
+    "rate": "500"
+  },
+  "metrics": {
+    "ui.events_per_second": 282.6541187835279
+  },
+  "checks": [
+    {
+      "name": "ui.event_storm.throughput",
+      "passed": false,
+      "detail": "achieved=283/s budget=500/s events=1000"
+    },
+    {
+      "name": "ui.event_storm.worst_update",
+      "passed": true,
+      "detail": "worst=47.110ms events=1000"
+    }
+  ],
+  "passed": false
+}

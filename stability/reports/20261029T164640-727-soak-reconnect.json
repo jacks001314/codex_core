@@ -1,0 +1,43 @@
+{
+  "name": "soak-reconnect",
+  "commit": "fb6a01cf",
+  "started_at": "2026-10-29T16:46:40.727335+08:00",
+  "ended_at": "2026-10-29T16:46:45.4157104+08:00",
+  "env": {
+    "abandoned": "120",
+    "baseline_goroutines": "3",
+    "connections_active": "0",
+    "connections_closed": "120",
+    "connections_opened": "120",
+    "cycles": "120",
+    "fd_delta_series": "10:1,20:1,30:1,40:1,50:0,60:1,70:1,80:1,90:0,100:1,110:1,120:1",
+    "final_goroutines": "3",
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows"
+  },
+  "metrics": {
+    "soak.reconnect.connections_opened": 120,
+    "soak.reconnect.connections_reclaimed": 120,
+    "soak.reconnect.goroutines_delta": 0,
+    "soak.reconnect.open_fds_delta": 0
+  },
+  "checks": [
+    {
+      "name": "soak.reconnect.all_abandoned",
+      "passed": true,
+      "detail": "abandoned=120 cycles=120"
+    },
+    {
+      "name": "soak.reconnect.goroutines",
+      "passed": true,
+      "detail": "+0 (budget +5)"
+    },
+    {
+      "name": "soak.reconnect.connections_reclaimed",
+      "passed": true,
+      "detail": "opened=120 closed=120 active=0"
+    }
+  ],
+  "passed": true
+}

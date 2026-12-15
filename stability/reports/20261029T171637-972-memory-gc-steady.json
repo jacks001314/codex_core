@@ -1,0 +1,33 @@
+{
+  "name": "memory-gc-steady",
+  "commit": "8904446e",
+  "started_at": "2026-10-29T17:16:37.9724351+08:00",
+  "ended_at": "2026-10-29T17:16:37.9724351+08:00",
+  "env": {
+    "captured_request_bytes": "5673728",
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows",
+    "requests": "1250",
+    "sample_every": "100",
+    "samples": "13",
+    "turns": "1200"
+  },
+  "metrics": {
+    "memory.gc_retained_first_bytes": 9105688,
+    "memory.gc_retained_last_bytes": 9503368
+  },
+  "checks": [
+    {
+      "name": "memory.gc_steady",
+      "passed": true,
+      "detail": "first=9105688 last=9503368 limit=19770718 samples=13"
+    },
+    {
+      "name": "memory.gc_peak",
+      "passed": true,
+      "detail": "last=9503368 budget=536870912"
+    }
+  ],
+  "passed": true
+}

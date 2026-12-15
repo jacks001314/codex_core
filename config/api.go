@@ -16,6 +16,7 @@ import (
 
 	"codex_core/apps"
 	"codex_core/execpolicy"
+	featureflags "codex_core/features"
 	"codex_core/network"
 	"codex_core/plugin"
 	"codex_core/sandbox"
@@ -24,6 +25,21 @@ import (
 var ErrInvalidConfigRequest = errors.New("invalid config request")
 
 const appServerManagedConfigPathEnv = "CODEX_APP_SERVER_MANAGED_CONFIG_PATH"
+
+// AppServerManagedConfigPath returns the managed-configuration override the
+// embedded app server applies (CODEX_APP_SERVER_MANAGED_CONFIG_PATH), or an
+// empty string when no override is set. Client-side readers of the
+// configuration layers reuse it so preferences they resolve locally see the
+// same managed layer as the session they launch (Rust #64641 builds the TUI's
+// client preferences from the final `ConfigLayerStack`, not from a bootstrap
+// parse that never saw the managed layer).
+func AppServerManagedConfigPath() string {
+	override, ok := os.LookupEnv(appServerManagedConfigPathEnv)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(override)
+}
 
 type ConfigWriteErrorCode string
 
@@ -54,6 +70,12 @@ func (e *ConfigWriteError) Unwrap() error {
 		return nil
 	}
 	return e.Err
+}
+
+// Is keeps write validation errors in the invalid-request family even when the
+// payload carries Rust's unprefixed ConfigManagerError message.
+func (e *ConfigWriteError) Is(target error) bool {
+	return e != nil && target == ErrInvalidConfigRequest
 }
 
 func (e *ConfigWriteError) JSONRPCErrorData() map[string]any {
@@ -269,7 +291,6 @@ var configRequiredNullableKeys = []string{
 	"forced_chatgpt_workspace_id",
 	"forced_login_method",
 	"web_search",
-	"client_search_provider",
 	"tools",
 	"instructions",
 	"developer_instructions",
@@ -294,13 +315,6 @@ func configValuesForJSON(values map[string]any) map[string]any {
 	}
 	normalizeSandboxWorkspaceWriteConfig(out)
 	normalizeToolsConfig(out)
-	// Rust #59033: the effective tools.client_search_provider hint is exposed
-	// at the top level; a model-selected provider takes precedence over it.
-	if tools, ok := out["tools"].(map[string]any); ok {
-		out["client_search_provider"] = tools["client_search_provider"]
-	} else {
-		out["client_search_provider"] = nil
-	}
 	normalizeAnalyticsConfig(out)
 	normalizeAppsConfig(out)
 	return out
@@ -400,6 +414,9 @@ func normalizeAppsConfig(values map[string]any) {
 				tool = cloneMap(tool)
 				setDefaultJSONField(tool, "enabled", nil)
 				setDefaultJSONField(tool, "approval_mode", nil)
+				// Rust #62360: AppToolConfig carries a per-tool approvals_reviewer
+				// that serializes as null when unset.
+				setDefaultJSONField(tool, "approvals_reviewer", nil)
 				tools[toolName] = tool
 			}
 			app["tools"] = tools
@@ -600,30 +617,39 @@ type ConfigRequirements struct {
 	// Permissions carries the managed [permissions] profile catalog from
 	// requirements (Rust ConfigRequirementsToml.permissions, #39752). It is
 	// internal and not part of the app-server wire ConfigRequirements schema.
-	Permissions                map[string]any            `json:"-"`
-	AllowedWebSearchModes      []WebSearchMode           `json:"allowedWebSearchModes,omitempty"`
-	AllowManagedHooksOnly      *bool                     `json:"allowManagedHooksOnly,omitempty"`
-	AllowBrowserAndComputerUse *bool                     `json:"allowBrowserAndComputerUse,omitempty"`
-	AllowAppshots              *bool                     `json:"allowAppshots,omitempty"`
-	AllowRemoteControl         *bool                     `json:"allowRemoteControl,omitempty"`
-	ComputerUse                *ComputerUseRequirements  `json:"computerUse,omitempty"`
-	BrowserUse                 *BrowserUseRequirements   `json:"browserUse,omitempty"`
-	InAppBrowser               *InAppBrowserRequirements `json:"inAppBrowser,omitempty"`
-	AutoReview                 *AutoReviewRequirements   `json:"autoReview,omitempty"`
-	FeatureRequirements        map[string]bool           `json:"featureRequirements,omitempty"`
+	Permissions                map[string]any  `json:"-"`
+	AllowedWebSearchModes      []WebSearchMode `json:"allowedWebSearchModes,omitempty"`
+	AllowManagedHooksOnly      *bool           `json:"allowManagedHooksOnly,omitempty"`
+	AllowBrowserAndComputerUse *bool           `json:"allowBrowserAndComputerUse,omitempty"`
+	AllowAppshots              *bool           `json:"allowAppshots,omitempty"`
+	AllowRemoteControl         *bool           `json:"allowRemoteControl,omitempty"`
+	// AllowLocal is the managed `allow_local` requirement (Rust #65609
+	// ConfigRequirementsToml.allow_local): when false, Core refuses to
+	// initialize a session on this device even with a remote executor. An
+	// omitted requirement leaves local sessions available.
+	AllowLocal          *bool                     `json:"-"`
+	ComputerUse         *ComputerUseRequirements  `json:"computerUse,omitempty"`
+	BrowserUse          *BrowserUseRequirements   `json:"browserUse,omitempty"`
+	InAppBrowser        *InAppBrowserRequirements `json:"inAppBrowser,omitempty"`
+	AutoReview          *AutoReviewRequirements   `json:"autoReview,omitempty"`
+	FeatureRequirements map[string]bool           `json:"featureRequirements,omitempty"`
 	// RuntimeAuthMode pins `features.runtime_agent_instances.mode` (Rust
 	// FeatureRequirementsToml.runtime_auth_mode, #60014). It is internal and
 	// stays off the app-server wire schema.
-	RuntimeAuthMode          *RuntimeAuthModeRequirement `json:"-"`
-	Hooks                    *ManagedHooksRequirements   `json:"hooks,omitempty"`
-	EnforceResidency         *ResidencyRequirement       `json:"enforceResidency,omitempty"`
-	Application              *ApplicationRequirements    `json:"application,omitempty"`
-	Network                  *NetworkRequirements        `json:"network,omitempty"`
-	Models                   *ModelsRequirements         `json:"models,omitempty"`
-	AllowedLoginMethods      []ForcedLoginMethod         `json:"allowedLoginMethods,omitempty"`
-	AllowedChatGPTWorkspaces []string                    `json:"allowedChatGPTWorkspaces,omitempty"`
-	CliAuthCredentialsStore  *AuthCredentialsStoreMode   `json:"cliAuthCredentialsStore,omitempty"`
-	ChatgptBaseURL           *string                     `json:"chatgptBaseUrl,omitempty"`
+	RuntimeAuthMode  *RuntimeAuthModeRequirement `json:"-"`
+	Hooks            *ManagedHooksRequirements   `json:"hooks,omitempty"`
+	EnforceResidency *ResidencyRequirement       `json:"enforceResidency,omitempty"`
+	Application      *ApplicationRequirements    `json:"application,omitempty"`
+	Network          *NetworkRequirements        `json:"network,omitempty"`
+	// networkRequirementLayerValues keeps the raw network declarations this
+	// requirements document supplied so a later managed layer can compose domain
+	// rules with it (Rust #62882). It is internal and stays off the wire schema.
+	networkRequirementLayerValues map[string]any            `json:"-"`
+	Models                        *ModelsRequirements       `json:"models,omitempty"`
+	AllowedLoginMethods           []ForcedLoginMethod       `json:"allowedLoginMethods,omitempty"`
+	AllowedChatGPTWorkspaces      []string                  `json:"allowedChatGPTWorkspaces,omitempty"`
+	CliAuthCredentialsStore       *AuthCredentialsStoreMode `json:"cliAuthCredentialsStore,omitempty"`
+	ChatgptBaseURL                *string                   `json:"chatgptBaseUrl,omitempty"`
 	// ConfigServer is the local managed requirement selecting a customer-hosted
 	// configuration server (Rust ConfigRequirementsToml.config_server). Only
 	// local managed requirements may configure it, so it stays off the
@@ -649,6 +675,12 @@ type ConfigRequirements struct {
 	// ModelProvider is the exact provider selection required by managed
 	// policy (Rust #44650).
 	ModelProvider *string `json:"modelProvider,omitempty"`
+	// AllowedModelProviders is the managed inference route allowlist. Nil means
+	// unrestricted compatibility; an explicit empty list permits no inference.
+	AllowedModelProviders           []string `json:"allowedModelProviders,omitempty"`
+	gatewayEnrollment               bool     `json:"-"`
+	gatewayExplicitAllowedProviders bool     `json:"-"`
+	gatewayImplicitProviderPin      bool     `json:"-"`
 	// ModelProviders are complete required provider definitions, using
 	// config.toml field names and values.
 	ModelProviders map[string]any `json:"modelProviders,omitempty"`
@@ -681,6 +713,37 @@ type ConfigRequirements struct {
 	Apps apps.AppsRequirements `json:"-"`
 }
 
+// LocalAllowed reports whether managed requirements allow Codex sessions to
+// start on this device; an omitted requirement leaves it available (Rust
+// ConfigRequirements::local_allowed).
+func (r *ConfigRequirements) LocalAllowed() bool {
+	return r == nil || r.AllowLocal == nil || *r.AllowLocal
+}
+
+// UnmarshalJSON decodes the app-server wire requirements. AllowLocal keeps its
+// managed-requirement pointer (Rust #65353 relies on an omitted allowLocal
+// leaving local sessions available), so the projected boolean is read
+// separately from the struct tags that hide the internal policy fields.
+func (r *ConfigRequirements) UnmarshalJSON(data []byte) error {
+	if r == nil {
+		return nil
+	}
+	type wireRequirements ConfigRequirements
+	var decoded wireRequirements
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	var projected struct {
+		AllowLocal *bool `json:"allowLocal"`
+	}
+	if err := json.Unmarshal(data, &projected); err != nil {
+		return err
+	}
+	*r = ConfigRequirements(decoded)
+	r.AllowLocal = projected.AllowLocal
+	return nil
+}
+
 func (r *ConfigRequirements) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		AllowedApprovalPolicies              []sandbox.AskForApproval       `json:"allowedApprovalPolicies"`
@@ -694,6 +757,7 @@ func (r *ConfigRequirements) MarshalJSON() ([]byte, error) {
 		AllowBrowserAndComputerUse           *bool                          `json:"allowBrowserAndComputerUse"`
 		AllowAppshots                        *bool                          `json:"allowAppshots"`
 		AllowRemoteControl                   *bool                          `json:"allowRemoteControl"`
+		AllowLocal                           bool                           `json:"allowLocal"`
 		ComputerUse                          *ComputerUseRequirements       `json:"computerUse"`
 		BrowserUse                           *BrowserUseRequirements        `json:"browserUse"`
 		InAppBrowser                         *InAppBrowserRequirements      `json:"inAppBrowser"`
@@ -710,6 +774,7 @@ func (r *ConfigRequirements) MarshalJSON() ([]byte, error) {
 		ChatgptBaseURL                       *string                        `json:"chatgptBaseUrl"`
 		AdditionalDeveloperInstructions      *string                        `json:"additionalDeveloperInstructions"`
 		ModelProvider                        *string                        `json:"modelProvider"`
+		AllowedModelProviders                []string                       `json:"allowedModelProviders"`
 		ModelProviders                       map[string]any                 `json:"modelProviders"`
 		SQLiteHome                           *string                        `json:"sqliteHome"`
 		UnsafeEnforceSQLiteJournalMode       *bool                          `json:"unsafeEnforceSqliteJournalMode"`
@@ -731,6 +796,7 @@ func (r *ConfigRequirements) MarshalJSON() ([]byte, error) {
 		AllowBrowserAndComputerUse:           cloneBoolPtr(r.AllowBrowserAndComputerUse),
 		AllowAppshots:                        cloneBoolPtr(r.AllowAppshots),
 		AllowRemoteControl:                   cloneBoolPtr(r.AllowRemoteControl),
+		AllowLocal:                           r.LocalAllowed(),
 		ComputerUse:                          cloneComputerUse(r.ComputerUse),
 		BrowserUse:                           cloneBrowserUse(r.BrowserUse),
 		InAppBrowser:                         cloneInAppBrowser(r.InAppBrowser),
@@ -747,6 +813,7 @@ func (r *ConfigRequirements) MarshalJSON() ([]byte, error) {
 		ChatgptBaseURL:                       cloneStringPtr(r.ChatgptBaseURL),
 		AdditionalDeveloperInstructions:      cloneStringPtr(r.AdditionalDeveloperInstructions),
 		ModelProvider:                        cloneStringPtr(r.ModelProvider),
+		AllowedModelProviders:                stringSliceOrNil(r.AllowedModelProviders),
 		ModelProviders:                       cloneAnyMapOrNil(r.ModelProviders),
 		SQLiteHome:                           cloneStringPtr(r.SQLiteHome),
 		UnsafeEnforceSQLiteJournalMode:       cloneBoolPtr(r.UnsafeEnforceSQLiteJournalMode),
@@ -1130,6 +1197,7 @@ type NetworkRequirements struct {
 	Enabled                          *bool                        `json:"enabled,omitempty"`
 	HTTPPort                         *uint16                      `json:"httpPort,omitempty"`
 	SOCKSPort                        *uint16                      `json:"socksPort,omitempty"`
+	TransparentTCP                   *bool                        `json:"transparentTcp,omitempty"`
 	AllowUpstreamProxy               *bool                        `json:"allowUpstreamProxy,omitempty"`
 	DangerouslyAllowNonLoopbackProxy *bool                        `json:"dangerouslyAllowNonLoopbackProxy,omitempty"`
 	DangerouslyAllowAllUnixSockets   *bool                        `json:"dangerouslyAllowAllUnixSockets,omitempty"`
@@ -1149,6 +1217,7 @@ func (r *NetworkRequirements) MarshalJSON() ([]byte, error) {
 		Enabled                          *bool                        `json:"enabled"`
 		HTTPPort                         *uint16                      `json:"httpPort"`
 		SOCKSPort                        *uint16                      `json:"socksPort"`
+		TransparentTCP                   *bool                        `json:"transparentTcp"`
 		AllowUpstreamProxy               *bool                        `json:"allowUpstreamProxy"`
 		DangerouslyAllowNonLoopbackProxy *bool                        `json:"dangerouslyAllowNonLoopbackProxy"`
 		DangerouslyAllowAllUnixSockets   *bool                        `json:"dangerouslyAllowAllUnixSockets"`
@@ -1165,6 +1234,7 @@ func (r *NetworkRequirements) MarshalJSON() ([]byte, error) {
 		Enabled:                          cloneBoolPtr(r.Enabled),
 		HTTPPort:                         cloneUint16Ptr(r.HTTPPort),
 		SOCKSPort:                        cloneUint16Ptr(r.SOCKSPort),
+		TransparentTCP:                   cloneBoolPtr(r.TransparentTCP),
 		AllowUpstreamProxy:               cloneBoolPtr(r.AllowUpstreamProxy),
 		DangerouslyAllowNonLoopbackProxy: cloneBoolPtr(r.DangerouslyAllowNonLoopbackProxy),
 		DangerouslyAllowAllUnixSockets:   cloneBoolPtr(r.DangerouslyAllowAllUnixSockets),
@@ -1299,25 +1369,36 @@ type ConfiguredHookHandler struct {
 	TimeoutSec     *uint64        `json:"timeoutSec,omitempty"`
 	Async          bool           `json:"async,omitempty"`
 	StatusMessage  *string        `json:"statusMessage,omitempty"`
+	// AdditionalContextLimit is the approximate token threshold for spilling
+	// plaintext hook additionalContext to disk. MCP hooks clamp unsupported
+	// values to 10,000 during discovery (Rust #63922).
+	AdditionalContextLimit *uint64 `json:"additionalContextLimit,omitempty"`
+	// OnFailure is the per-handler failure policy (Rust #62831), serialized as
+	// a nullable `onFailure` on command and MCP tool handlers.
+	OnFailure *string `json:"onFailure"`
 }
 
 func (h *ConfiguredHookHandler) MarshalJSON() ([]byte, error) {
 	switch h.Type {
 	case "command":
 		return json.Marshal(struct {
-			Type           string  `json:"type"`
-			Command        string  `json:"command"`
-			CommandWindows *string `json:"commandWindows"`
-			TimeoutSec     *uint64 `json:"timeoutSec"`
-			Async          bool    `json:"async"`
-			StatusMessage  *string `json:"statusMessage"`
+			Type                   string  `json:"type"`
+			Command                string  `json:"command"`
+			CommandWindows         *string `json:"commandWindows"`
+			TimeoutSec             *uint64 `json:"timeoutSec"`
+			Async                  bool    `json:"async"`
+			StatusMessage          *string `json:"statusMessage"`
+			AdditionalContextLimit *uint64 `json:"additionalContextLimit,omitempty"`
+			OnFailure              *string `json:"onFailure"`
 		}{
-			Type:           h.Type,
-			Command:        h.Command,
-			CommandWindows: cloneStringPtr(h.CommandWindows),
-			TimeoutSec:     cloneUint64Ptr(h.TimeoutSec),
-			Async:          h.Async,
-			StatusMessage:  cloneStringPtr(h.StatusMessage),
+			Type:                   h.Type,
+			Command:                h.Command,
+			CommandWindows:         cloneStringPtr(h.CommandWindows),
+			TimeoutSec:             cloneUint64Ptr(h.TimeoutSec),
+			Async:                  h.Async,
+			StatusMessage:          cloneStringPtr(h.StatusMessage),
+			AdditionalContextLimit: cloneUint64Ptr(h.AdditionalContextLimit),
+			OnFailure:              cloneStringPtr(h.OnFailure),
 		})
 	case "prompt", "agent":
 		return json.Marshal(struct {
@@ -1325,15 +1406,19 @@ func (h *ConfiguredHookHandler) MarshalJSON() ([]byte, error) {
 		}{Type: h.Type})
 	case "mcp_tool":
 		return json.Marshal(struct {
-			Type          string         `json:"type"`
-			Server        string         `json:"server"`
-			Tool          string         `json:"tool"`
-			Input         map[string]any `json:"input"`
-			TimeoutSec    *uint64        `json:"timeoutSec"`
-			StatusMessage *string        `json:"statusMessage"`
+			Type                   string         `json:"type"`
+			Server                 string         `json:"server"`
+			Tool                   string         `json:"tool"`
+			Input                  map[string]any `json:"input"`
+			TimeoutSec             *uint64        `json:"timeoutSec"`
+			StatusMessage          *string        `json:"statusMessage"`
+			AdditionalContextLimit *uint64        `json:"additionalContextLimit,omitempty"`
+			OnFailure              *string        `json:"onFailure"`
 		}{
 			Type: h.Type, Server: h.Server, Tool: h.Tool, Input: cloneMap(h.Input),
 			TimeoutSec: cloneUint64Ptr(h.TimeoutSec), StatusMessage: cloneStringPtr(h.StatusMessage),
+			AdditionalContextLimit: cloneUint64Ptr(h.AdditionalContextLimit),
+			OnFailure:              cloneStringPtr(h.OnFailure),
 		})
 	default:
 		type configuredHookHandlerAlias ConfiguredHookHandler
@@ -1924,6 +2009,12 @@ type ConfigService struct {
 	// and login traffic under the local policy while the effective one - which
 	// may depend on a cloud fetch - is still unknown.
 	localRequirements *ConfigRequirements
+	// guardianRequirements is the Guardian-owned subset published by the last
+	// policy refresh, remembered so an MCP-scoped reload of requirements.toml
+	// keeps that policy (Rust #62276 retain_guardian_policy_from). Guardian
+	// requirements only participate once a publication happened.
+	guardianRequirements          *ConfigRequirements
+	guardianRequirementsPublished bool
 	// loginPolicyRequirements is the requirements snapshot the running login
 	// policy was built from. Rust's AuthManager keeps that policy for the life of
 	// the process, so configRequirements/read reports it even after requirement
@@ -1942,11 +2033,19 @@ type ConfigService struct {
 	// cloudConfigLoader supplies the latest config-server bundle on each read
 	// (Rust ConfigManager::current_managed_config_loader).
 	cloudConfigLoader *CloudConfigLoader
-	featureDefaults   map[string]bool
-	importHistory     []ExternalAgentConfigImportHistory
-	nextImportID      int
-	externalAgentHome string
-	now               func() time.Time
+	// managedBundleApplied, when set, runs after a read applies a managed
+	// bundle that differs from the previously applied one (Rust #66513
+	// pending_gateway: the first successful Gateway bundle can supply both OAuth
+	// discovery and the exporter settings).
+	managedBundleApplied func()
+	// appliedManagedBundle is the last bundle a read merged, so repeated reads
+	// of an unchanged bundle do not re-announce the policy.
+	appliedManagedBundle *CloudConfigBundle
+	featureDefaults      map[string]bool
+	importHistory        []ExternalAgentConfigImportHistory
+	nextImportID         int
+	externalAgentHome    string
+	now                  func() time.Time
 	// memoryImportMu guards the host-supplied external-memory pipeline settings
 	// (Rust #56414/#56462); they are read while the import mutex is held.
 	memoryImportMu sync.RWMutex
@@ -2067,7 +2166,13 @@ func (s *ConfigService) ReloadRequirementsFromHome() error {
 	}
 	s.mu.Lock()
 	s.localRequirements = cloneRequirements(requirements)
-	s.requirements = cloneRequirements(requirements)
+	if s.guardianRequirementsPublished {
+		// Rust #62276: an MCP-scoped refresh reloads the managed files without
+		// discarding a Guardian policy published while it was loading.
+		s.requirements = MergeGuardianRequirements(requirements, s.guardianRequirements)
+	} else {
+		s.requirements = cloneRequirements(requirements)
+	}
 	s.mu.Unlock()
 	return nil
 }
@@ -2217,6 +2322,47 @@ func (s *ConfigService) SetCloudConfigLoader(loader *CloudConfigLoader) {
 	s.cloudConfigLoader = loader
 }
 
+// CloudConfigLoader reports the managed-configuration loader installed by the
+// host, so a runtime refresh can load Guardian policy from the same source the
+// configuration reads use (Rust ConfigManager::current_managed_config_loader).
+func (s *ConfigService) CloudConfigLoader() *CloudConfigLoader {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cloudConfigLoader
+}
+
+// SetManagedBundleAppliedHook installs a callback that runs after a read
+// applies a managed bundle that changed since the previous application
+// (Rust #66513 pending_gateway). The app server uses it to rebuild telemetry
+// exporters once managed discovery supplies the gateway enrollment, because the
+// first successful Gateway bundle can arrive after the exporters were built.
+func (s *ConfigService) SetManagedBundleAppliedHook(hook func()) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.managedBundleApplied = hook
+}
+
+// PublishGuardianPolicyRequirements replaces the Guardian-owned requirements
+// with a published snapshot's and keeps every other managed constraint, so the
+// next config read and configRequirements/read report the refreshed policy
+// (Rust #62496 publishes policy onto the live configuration).
+func (s *ConfigService) PublishGuardianPolicyRequirements(requirements *ConfigRequirements) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.requirements = MergeGuardianRequirements(s.requirements, requirements)
+	s.guardianRequirements = cloneRequirements(requirements)
+	s.guardianRequirementsPublished = true
+}
+
 // refreshManagedConfigFromFiles re-reads requirements.toml and the app-server
 // managed configuration path before a read (Rust
 // ConfigManager::load_latest_config). Host-installed overrides win.
@@ -2292,7 +2438,17 @@ func (s *ConfigService) applyCloudConfigBundle(values map[string]any) error {
 	}
 	s.mu.Lock()
 	s.requirements = cloneRequirements(merged)
+	announce := !cloudConfigBundlesEqual(s.appliedManagedBundle, bundle)
+	if announce {
+		s.appliedManagedBundle = cloneCloudConfigBundle(bundle)
+	}
+	hook := s.managedBundleApplied
 	s.mu.Unlock()
+	// Announce outside s.mu: the hook wakes the telemetry reloader, and a hook
+	// that re-entered the service would deadlock on this lock.
+	if announce && hook != nil {
+		hook()
+	}
 	return nil
 }
 
@@ -2311,6 +2467,8 @@ func (s *ConfigService) SetPackagedDefaultsLayer(path string) error {
 	if !exists {
 		return fmt.Errorf("packaged defaults config file %s not found", path)
 	}
+	// Rust #61211 keeps the packaged layer's choice for diagnostics and ignores
+	// it in effective values; --strict-config rejects it (#61915).
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.packagedDefaultsLayer = &Layer{
@@ -2395,12 +2553,18 @@ func (s *ConfigService) readResponseForLayers(layers []Layer, params *ConfigRead
 	if err := s.applyCloudConfigBundle(values); err != nil {
 		return nil, err
 	}
+	// ConfigManager projects provider requirements into config/read even when
+	// there is no config-server bundle. This also prevents local endpoint and
+	// provider tables from redirecting an allowlisted managed route (#65776).
+	requirements := s.requirementsSnapshot()
+	applyManagedModelProviderOverride(values, requirements)
+	pruneManagedModelProviderOrigins(origins, requirements)
 	s.applyFeatureEnablementDefaults(values, origins)
 	applySupportedFeatureEnablement(values)
 	if err := s.validateMCPEMAAuthConfig(layers, values); err != nil {
 		return nil, err
 	}
-	s.recordStartupWarnings(values)
+	s.recordStartupWarnings(layers, values)
 	response := &ConfigReadResponse{
 		Config:        values,
 		Origins:       origins,
@@ -2412,18 +2576,37 @@ func (s *ConfigService) readResponseForLayers(layers []Layer, params *ConfigRead
 	return response, nil
 }
 
+func pruneManagedModelProviderOrigins(origins map[string]LayerMetadata, requirements *ConfigRequirements) {
+	if len(origins) == 0 || requirements == nil {
+		return
+	}
+	for path := range origins {
+		switch {
+		case requirements.ModelProvider != nil && path == "model_provider":
+			delete(origins, path)
+		case requirements.AllowedModelProviders != nil && (path == "model_provider" || path == "openai_base_url" || path == "model_providers" || strings.HasPrefix(path, "model_providers.")):
+			delete(origins, path)
+		case requirements.ManagesChatGPTRoute() && path == "chatgpt_base_url":
+			delete(origins, path)
+		}
+	}
+}
+
 // recordStartupWarnings merges the requirement-driven startup warnings for the
 // effective configuration into the service's config warnings, mirroring Rust's
 // app-server, which pushes `config.startup_warnings` into its
 // ConfigWarningNotification list. Duplicates are ignored, matching Rust's
 // initial-warning dedup.
-func (s *ConfigService) recordStartupWarnings(values map[string]any) {
+func (s *ConfigService) recordStartupWarnings(layers []Layer, values map[string]any) {
 	if s == nil || values == nil {
 		return
 	}
 	s.mu.Lock()
 	requirements := cloneRequirements(s.requirements)
 	s.mu.Unlock()
+	if warning, err := statusLineProviderWarning(layers, false); err == nil && warning != "" {
+		s.appendConfigWarningOnce(ConfigWarningNotification{Summary: warning})
+	}
 	for _, warning := range StartupWarnings(values, requirements) {
 		s.appendConfigWarningOnce(ConfigWarningNotification{Summary: warning})
 	}
@@ -2558,6 +2741,11 @@ func (s *ConfigService) PrepareProviderConfigForCWD(cwd string, providerID strin
 	if requirements != nil && requirements.ModelProvider != nil {
 		requiredProvider = strings.TrimSpace(*requirements.ModelProvider)
 	}
+	if requirements != nil {
+		if err := requirements.CheckModelProvider(providerID); err != nil {
+			return nil, nil, configWriteErrorf(ConfigWriteRequirementReadonly, "%s", err)
+		}
+	}
 	var edits []ConfigEdit
 	if requiredProvider == "" {
 		edits = append(edits, ConfigEdit{KeyPath: "model_provider", Value: providerID, MergeStrategy: MergeReplace})
@@ -2641,6 +2829,9 @@ func rejectRequirementForPath(requirements *ConfigRequirements, keyPath string) 
 			return configWriteErrorf(ConfigWriteRequirementReadonly, "`model_provider` is managed by requirements and cannot be changed")
 		}
 	case "model_providers":
+		if requirements.AllowedModelProviders != nil {
+			return configWriteErrorf(ConfigWriteRequirementReadonly, "`model_providers` is managed by allowed_model_providers and cannot be changed")
+		}
 		if len(parts) > 1 {
 			if _, ok := requirements.ModelProviders[parts[1]]; ok {
 				return configWriteErrorf(ConfigWriteRequirementReadonly, "`model_providers.%s` is managed by requirements and cannot be changed", parts[1])
@@ -2772,19 +2963,30 @@ func (s *ConfigService) BatchWrite(params *ConfigBatchWriteParams) (*ConfigWrite
 		return nil, configWriteErrorf(ConfigWriteVersionConflict, "Configuration was modified since last read. Fetch latest version and retry.")
 	}
 	credentialBatch := newCredentialProviderBatch(values)
+	writtenFeatures := make(map[string]struct{})
+	writtenSegments := make([][]string, 0, len(params.Edits))
 	for i := range params.Edits {
-		if err := s.rejectManagedAuthWrite(params.Edits[i].KeyPath); err != nil {
+		if err := s.rejectManagedAuthWrite(params.Edits[i].KeyPath, params.Edits[i].Value); err != nil {
 			return nil, err
 		}
 		if err := validateWritableKeyPath(params.Edits[i].KeyPath, params.Edits[i].Value); err != nil {
 			return nil, err
 		}
+		segments := splitKeyPath(params.Edits[i].KeyPath)
+		recordWrittenManagedFeature(writtenFeatures, segments, params.Edits[i].Value)
+		writtenSegments = append(writtenSegments, append([]string(nil), segments...))
 		credentialBatch.prepareEdit(values, &params.Edits[i])
 		applyEdit(values, &params.Edits[i])
 		if err := validateCredentialProviderWriteResult(values, params.Edits[i].KeyPath); err != nil {
 			return nil, err
 		}
 		credentialBatch.reconcileAfterEdit(values, &params.Edits[i])
+	}
+	if err := validateManagedFeatureSettingsForWrite(values, writtenFeatures, writtenSegments, s.requirementsSnapshot()); err != nil {
+		return nil, &ConfigWriteError{
+			Code: ConfigWriteValidation,
+			Err:  fmt.Errorf("Invalid configuration: %v", err),
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
@@ -2857,7 +3059,7 @@ func editsReplaceOnlyMCPTables(edits []ConfigEdit) bool {
 // exact managed requirements (#39043): cli_auth_credentials_store and
 // chatgpt_base_url become read-only through config write APIs when a managed
 // requirement pins them.
-func (s *ConfigService) rejectManagedAuthWrite(keyPath string) error {
+func (s *ConfigService) rejectManagedAuthWrite(keyPath string, value any) error {
 	requirements := s.requirementsSnapshot()
 	if requirements == nil {
 		return nil
@@ -2875,11 +3077,14 @@ func (s *ConfigService) rejectManagedAuthWrite(keyPath string) error {
 	if len(parts) != 1 {
 		// Provider IDs may contain dots, so compare the remaining path against
 		// the managed provider IDs (Rust #44650).
+		if len(parts) > 1 && parts[0] == "model_providers" && requirements.AllowedModelProviders != nil {
+			return configWriteErrorf(ConfigWriteRequirementReadonly, "model_providers is managed by allowed_model_providers and cannot be written")
+		}
 		if len(parts) > 1 && parts[0] == "model_providers" && len(requirements.ModelProviders) > 0 {
 			rest := strings.Join(parts[1:], ".")
 			for id := range requirements.ModelProviders {
 				if rest == id || strings.HasPrefix(rest, id+".") {
-					return configWriteErrorf(ConfigWriteValidation, "model_providers.%s is managed by requirements and cannot be written", id)
+					return configWriteErrorf(ConfigWriteRequirementReadonly, "model_providers.%s is managed by requirements and cannot be written", id)
 				}
 			}
 		}
@@ -2891,16 +3096,30 @@ func (s *ConfigService) rejectManagedAuthWrite(keyPath string) error {
 			return configWriteErrorf(ConfigWriteValidation, "cli_auth_credentials_store is managed by requirements and cannot be written")
 		}
 	case "chatgpt_base_url":
-		if requirements.ChatgptBaseURL != nil {
-			return configWriteErrorf(ConfigWriteValidation, "chatgpt_base_url is managed by requirements and cannot be written")
+		if requirements.ChatgptBaseURL != nil || requirements.ManagesChatGPTRoute() {
+			return configWriteErrorf(ConfigWriteRequirementReadonly, "chatgpt_base_url is managed by requirements and cannot be written")
 		}
 	case "model_provider":
 		if requirements.ModelProvider != nil {
-			return configWriteErrorf(ConfigWriteValidation, "model_provider is managed by requirements and cannot be written")
+			return configWriteErrorf(ConfigWriteRequirementReadonly, "model_provider is managed by requirements and cannot be written")
+		}
+		if requirements.AllowedModelProviders != nil {
+			// Rust checks policy only for a string selection. A null value removes
+			// the saved choice and falls back to the first allowed provider; other
+			// value types are left to ordinary config validation.
+			if id, ok := value.(string); ok {
+				if err := requirements.CheckModelProvider(id); err != nil {
+					return configWriteErrorf(ConfigWriteRequirementReadonly, "%s", err)
+				}
+			}
 		}
 	case "model_providers":
-		if len(requirements.ModelProviders) > 0 {
-			return configWriteErrorf(ConfigWriteValidation, "model_providers is managed by requirements and cannot be written")
+		if requirements.AllowedModelProviders != nil || len(requirements.ModelProviders) > 0 {
+			return configWriteErrorf(ConfigWriteRequirementReadonly, "model_providers is managed by requirements and cannot be written")
+		}
+	case "openai_base_url":
+		if requirements.AllowedModelProviders != nil {
+			return configWriteErrorf(ConfigWriteRequirementReadonly, "openai_base_url is managed by allowed_model_providers and cannot be written")
 		}
 	}
 	return nil
@@ -3262,6 +3481,11 @@ func mergeConfigLayers(layers []Layer) (map[string]any, map[string]LayerMetadata
 			continue
 		}
 		layerValues = cloneMap(layerValues)
+		// Rust #61211/#61915: project settings and packaged defaults never
+		// contribute a statusline provider, and an invalid selection from a
+		// provider-capable layer becomes "default" in effective values while the
+		// stored layer keeps the configured choice.
+		layerValues = effectiveStatusLineLayerValues(layers[i].Name, layerValues)
 		// Mirrors Rust merge_toml_values (config/src/merge.rs): the RPC-visible
 		// effective config uses the same normalization/structured-feature merge
 		// as the loader, including credential-provider source displacement
@@ -3610,13 +3834,23 @@ func applyEdit(root map[string]any, edit *ConfigEdit) {
 	}
 	value := edit.Value
 	// Mirrors Rust ConfigDocument::apply (core/config/edit.rs): writing a
-	// boolean toggle to an existing structured feature table stores it as
-	// `<feature>.enabled` instead of replacing the table, preserving nested
-	// configuration such as `features.sleep_tool.mode` (#41243).
-	if _, ok := value.(bool); ok {
-		if _, structured := structuredFeatureName(parts); structured {
+	// boolean toggle to an existing structured feature table stores it in the
+	// feature's toggle field instead of replacing the table, preserving nested
+	// configuration such as `features.sleep_tool.mode` (#41243) or
+	// `features.send_message_to_user_async.subagents` (#63069).
+	if feature, structured := structuredFeatureName(parts); structured {
+		toggleField := featureflags.ToggleField(feature)
+		switch typed := value.(type) {
+		case bool:
 			if _, isTable := getAtPath(root, parts).(map[string]any); isTable {
-				parts = append(parts, "enabled")
+				parts = append(parts, toggleField)
+			}
+		case map[string]any:
+			if len(typed) == 1 {
+				if toggleValue, ok := typed[toggleField]; ok {
+					parts = append(parts, toggleField)
+					value = toggleValue
+				}
 			}
 		}
 	}
@@ -4578,6 +4812,7 @@ func cloneRequirements(requirements *ConfigRequirements) *ConfigRequirements {
 	clone.RequireMXC = cloneBoolPtr(requirements.RequireMXC)
 	clone.AllowedPermissionProfiles = cloneBoolMap(requirements.AllowedPermissionProfiles)
 	clone.Permissions = cloneMap(requirements.Permissions)
+	clone.networkRequirementLayerValues = cloneMap(requirements.networkRequirementLayerValues)
 	clone.AllowedWebSearchModes = cloneSlice(requirements.AllowedWebSearchModes)
 	clone.FeatureRequirements = cloneBoolMap(requirements.FeatureRequirements)
 	clone.DefaultPermissions = cloneStringPtr(requirements.DefaultPermissions)
@@ -4589,6 +4824,7 @@ func cloneRequirements(requirements *ConfigRequirements) *ConfigRequirements {
 	clone.AllowBrowserAndComputerUse = cloneBoolPtr(requirements.AllowBrowserAndComputerUse)
 	clone.AllowAppshots = cloneBoolPtr(requirements.AllowAppshots)
 	clone.AllowRemoteControl = cloneBoolPtr(requirements.AllowRemoteControl)
+	clone.AllowLocal = cloneBoolPtr(requirements.AllowLocal)
 	clone.ComputerUse = cloneComputerUse(requirements.ComputerUse)
 	clone.BrowserUse = cloneBrowserUse(requirements.BrowserUse)
 	clone.AutoReview = cloneAutoReview(requirements.AutoReview)
@@ -4605,6 +4841,10 @@ func cloneRequirements(requirements *ConfigRequirements) *ConfigRequirements {
 	clone.ChatgptBaseURL = cloneStringPtr(requirements.ChatgptBaseURL)
 	clone.ConfigServer = cloneConfigServer(requirements.ConfigServer)
 	clone.ModelProvider = cloneStringPtr(requirements.ModelProvider)
+	clone.AllowedModelProviders = stringSliceOrNil(requirements.AllowedModelProviders)
+	clone.gatewayEnrollment = requirements.gatewayEnrollment
+	clone.gatewayExplicitAllowedProviders = requirements.gatewayExplicitAllowedProviders
+	clone.gatewayImplicitProviderPin = requirements.gatewayImplicitProviderPin
 	clone.ModelProviders = cloneAnyMapOrNil(requirements.ModelProviders)
 	clone.SQLiteHome = cloneStringPtr(requirements.SQLiteHome)
 	clone.UnsafeEnforceSQLiteJournalMode = cloneBoolPtr(requirements.UnsafeEnforceSQLiteJournalMode)
@@ -4865,6 +5105,7 @@ func cloneNetwork(value *NetworkRequirements) *NetworkRequirements {
 	clone.Enabled = cloneBoolPtr(value.Enabled)
 	clone.HTTPPort = cloneUint16Ptr(value.HTTPPort)
 	clone.SOCKSPort = cloneUint16Ptr(value.SOCKSPort)
+	clone.TransparentTCP = cloneBoolPtr(value.TransparentTCP)
 	clone.AllowUpstreamProxy = cloneBoolPtr(value.AllowUpstreamProxy)
 	clone.DangerouslyAllowNonLoopbackProxy = cloneBoolPtr(value.DangerouslyAllowNonLoopbackProxy)
 	clone.DangerouslyAllowAllUnixSockets = cloneBoolPtr(value.DangerouslyAllowAllUnixSockets)

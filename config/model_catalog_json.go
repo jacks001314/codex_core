@@ -863,15 +863,14 @@ func catalogSimpleStruct(name string) *catalogStructSpec {
 }
 
 var (
-	catalogTruncationModeVariants    = []string{"bytes", "tokens"}
-	catalogVisibilityVariants        = []string{"list", "hide", "none"}
-	catalogShellTypeVariants         = []string{"default", "local", "shell_command", "unified_exec", "disabled"}
-	catalogSummaryVariants           = []string{"auto", "concise", "detailed", "none"}
-	catalogVerbosityVariants         = []string{"low", "medium", "high"}
-	catalogModalityVariants          = []string{"text", "image", "audio"}
-	catalogWebSearchVariants         = []string{"text", "text_and_image"}
-	catalogWebSearchProviderVariants = []string{"standalone", "search_mcp"}
-	catalogApplyPatchVariants        = []string{"freeform"}
+	catalogTruncationModeVariants = []string{"bytes", "tokens"}
+	catalogVisibilityVariants     = []string{"list", "hide", "none"}
+	catalogShellTypeVariants      = []string{"default", "local", "shell_command", "unified_exec", "disabled"}
+	catalogSummaryVariants        = []string{"auto", "concise", "detailed", "none"}
+	catalogVerbosityVariants      = []string{"low", "medium", "high"}
+	catalogModalityVariants       = []string{"text", "image", "audio"}
+	catalogWebSearchVariants      = []string{"text", "text_and_image"}
+	catalogApplyPatchVariants     = []string{"freeform"}
 
 	catalogTruncationPolicySpec = &catalogStructSpec{
 		name: "TruncationPolicyConfig",
@@ -916,6 +915,9 @@ var (
 		name: "ModelAccessPrograms",
 		fields: []catalogFieldSpec{
 			{name: "cyber", kind: catalogTypeSeq, elem: &catalogFieldSpec{kind: catalogTypeString}},
+			// Rust decodes the status into an enum whose `#[serde(other)]` arm
+			// accepts unknown strings as Default, so only the type is pinned.
+			{name: "daybreak_availability", kind: catalogTypeString, hasDefault: true},
 		},
 	}
 	catalogServiceTierSpec = &catalogStructSpec{
@@ -934,6 +936,14 @@ var (
 			{name: "retirement_at", kind: catalogTypeAny, optional: true},
 		},
 	}
+	catalogCollaborationModeMessagesSpec = &catalogStructSpec{
+		name: "CollaborationModeMessages",
+		fields: []catalogFieldSpec{
+			{name: "initial", kind: catalogTypeString, optional: true},
+			{name: "default", kind: catalogTypeString, optional: true},
+			{name: "plan", kind: catalogTypeString, optional: true},
+		},
+	}
 	catalogModelMessagesSpec = &catalogStructSpec{
 		name: "ModelMessages",
 		fields: []catalogFieldSpec{
@@ -942,7 +952,7 @@ var (
 			{name: "tools", kind: catalogTypeStruct, optional: true, structTy: catalogSimpleStruct("ToolMessages")},
 			{name: "instructions_template", kind: catalogTypeString, optional: true},
 			{name: "approvals", kind: catalogTypeStruct, optional: true, structTy: catalogSimpleStruct("ApprovalMessages")},
-			{name: "collaboration_modes", kind: catalogTypeStruct, optional: true, structTy: catalogSimpleStruct("CollaborationModeMessages")},
+			{name: "collaboration_modes", kind: catalogTypeStruct, optional: true, structTy: catalogCollaborationModeMessagesSpec},
 			{name: "auto_review", kind: catalogTypeStruct, optional: true, structTy: catalogSimpleStruct("AutoReviewMessages")},
 			{name: "permissions", kind: catalogTypeStruct, optional: true, structTy: catalogSimpleStruct("PermissionMessages")},
 			{name: "multi_agent", kind: catalogTypeStruct, optional: true, structTy: catalogSimpleStruct("MultiAgentMessages")},
@@ -980,7 +990,6 @@ var (
 			{name: "default_verbosity", kind: catalogTypeEnum, optional: true, variants: catalogVerbosityVariants},
 			{name: "apply_patch_tool_type", kind: catalogTypeEnum, optional: true, variants: catalogApplyPatchVariants},
 			{name: "web_search_tool_type", kind: catalogTypeEnum, hasDefault: true, variants: catalogWebSearchVariants},
-			{name: "web_search_provider", kind: catalogTypeEnum, optional: true, variants: catalogWebSearchProviderVariants},
 			{name: "truncation_policy", kind: catalogTypeStruct, structTy: catalogTruncationPolicySpec},
 			{name: "supports_image_detail_original", kind: catalogTypeBool, hasDefault: true},
 			{name: "context_window", kind: catalogTypeI64, optional: true},

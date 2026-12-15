@@ -250,7 +250,76 @@ func NewRequestUserInputHandlerWithModes(responder UserInputResponder, modes []s
 }
 
 func (h *RequestUserInputHandler) Spec() Spec {
-	return Spec{Name: PlainName("request_user_input"), Description: requestUserInputToolDescription(h.availableModes), Exposure: ExposureDirectModelOnly}
+	return Spec{
+		Name:        PlainName("request_user_input"),
+		Description: requestUserInputToolDescription(h.availableModes),
+		InputSchema: requestUserInputInputSchema(),
+		Exposure:    ExposureDirectModelOnly,
+	}
+}
+
+// requestUserInputInputSchema mirrors Rust's create_request_user_input_tool
+// (core/src/tools/handlers/request_user_input_spec.rs). Without it the tool was
+// advertised with an empty parameter object, so a model following the tool list
+// called it with no questions and the handler rejected the call.
+//
+// autoResolutionMs stays part of the Go contract because the Go description
+// advertises it; Rust #36410 deprecated the field but keeps accepting it on the
+// wire.
+func requestUserInputInputSchema() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"questions": map[string]any{
+				"type":        "array",
+				"description": "Questions to show the user. Prefer 1 and do not exceed 3",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"id": map[string]any{
+							"type":        "string",
+							"description": "Stable identifier for mapping answers (snake_case).",
+						},
+						"header": map[string]any{
+							"type":        "string",
+							"description": "Short header label shown in the UI (12 or fewer chars).",
+						},
+						"question": map[string]any{
+							"type":        "string",
+							"description": "Single-sentence prompt shown to the user.",
+						},
+						"options": map[string]any{
+							"type":        "array",
+							"description": "Provide 2-3 mutually exclusive choices. Put the recommended option first and suffix its label with \"(Recommended)\". Do not include an \"Other\" option in this list; the client will add a free-form \"Other\" option automatically.",
+							"items": map[string]any{
+								"type": "object",
+								"properties": map[string]any{
+									"label": map[string]any{
+										"type":        "string",
+										"description": "User-facing label (1-5 words).",
+									},
+									"description": map[string]any{
+										"type":        "string",
+										"description": "One short sentence explaining impact/tradeoff if selected.",
+									},
+								},
+								"required":             []string{"label", "description"},
+								"additionalProperties": false,
+							},
+						},
+					},
+					"required":             []string{"id", "header", "question", "options"},
+					"additionalProperties": false,
+				},
+			},
+			"autoResolutionMs": map[string]any{
+				"type":        "integer",
+				"description": "Optional non-blocking timeout in milliseconds; must be between 60000 and 240000. Omit when explicit user input is required.",
+			},
+		},
+		"required":             []string{"questions"},
+		"additionalProperties": false,
+	}
 }
 
 func normalizeRequestUserInputAvailableModes(modes []string) []string {
@@ -291,10 +360,15 @@ func requestUserInputAllowedModesText(modes []string) string {
 func (h *RequestUserInputHandler) Execute(ctx context.Context, invocation *Invocation) (*Output, error) {
 	var args RequestUserInputArgs
 	if err := invocation.DecodeArguments(&args); err != nil {
-		return nil, err
+		// Rust's parse_arguments reports malformed tool arguments to the model
+		// (FunctionCallError::RespondToModel) so the turn can continue; a raw
+		// error here would be escalated to a fatal turn error instead.
+		return nil, RespondToModel("failed to parse function arguments: " + err.Error())
 	}
 	if err := args.Normalize(); err != nil {
-		return nil, err
+		// Rust's normalize_request_user_input_tool_args maps validation failures
+		// to RespondToModel for the same reason.
+		return nil, RespondToModel(err.Error())
 	}
 	response := &UserInputResponse{Answers: map[string]string{}}
 	var err error
@@ -430,17 +504,17 @@ func (h *GetContextRemainingHandler) Execute(ctx context.Context, invocation *In
 // request a fresh context window without summarizing the conversation history.
 // The request callback performs the window reset through the turn runtime.
 type ContextWindowHandler struct {
-	request func()
+	request func() error
 	catalog *CatalogToolOverride
 }
 
-func NewContextWindowHandler(request func()) *ContextWindowHandler {
+func NewContextWindowHandler(request func() error) *ContextWindowHandler {
 	return &ContextWindowHandler{request: request}
 }
 
 // NewContextWindowHandlerWithCatalog mirrors Rust new_context_window catalog
 // overrides (#56313).
-func NewContextWindowHandlerWithCatalog(request func(), catalog *CatalogToolOverride) *ContextWindowHandler {
+func NewContextWindowHandlerWithCatalog(request func() error, catalog *CatalogToolOverride) *ContextWindowHandler {
 	return &ContextWindowHandler{request: request, catalog: catalog}
 }
 
@@ -455,7 +529,12 @@ func (h *ContextWindowHandler) Execute(ctx context.Context, invocation *Invocati
 	_ = ctx
 	_ = invocation
 	if h.request != nil {
-		h.request()
+		if err := h.request(); err != nil {
+			// Rust new_context_window.rs answers the model with
+			// `FunctionCallError::RespondToModel` when the thread disables
+			// automatic compaction (#65473).
+			return nil, RespondToModel(err.Error())
+		}
 	}
 	return &Output{Success: true, Body: "A new context window will start without summarizing conversation history."}, nil
 }
@@ -530,6 +609,11 @@ type CurrentTimeHandler struct {
 	provider                ClockProvider
 	threadID                string
 	nonfatalClockReadErrors bool
+	// CurrentTimeExposure overrides the clock tool's exposure for this registry
+	// (Rust #66580's `add_with_exposure`): a deferred clock stays callable from
+	// Code Mode and is discoverable through `ALL_TOOLS`, but it is not part of
+	// the model's initial tool list. Empty keeps the handler's own exposure.
+	CurrentTimeExposure Exposure
 }
 
 func NewCurrentTimeHandler(provider ClockProvider, threadID string) *CurrentTimeHandler {
@@ -588,6 +672,11 @@ type ClockSleepHandler struct {
 	provider                ClockProvider
 	threadID                string
 	nonfatalClockReadErrors bool
+	// CurrentTimeExposure overrides the clock tool's exposure for this registry
+	// (Rust #66580's `add_with_exposure`): a deferred clock stays callable from
+	// Code Mode and is discoverable through `ALL_TOOLS`, but it is not part of
+	// the model's initial tool list. Empty keeps the handler's own exposure.
+	CurrentTimeExposure Exposure
 }
 
 func NewClockSleepHandler(provider ClockProvider, threadID string) *ClockSleepHandler {
@@ -713,7 +802,12 @@ type CoreHandlerOptions struct {
 	// clock and sleep failures become model-visible notices instead of fatal
 	// tool errors.
 	NonfatalClockReadErrors bool
-	NewContextWindow        func()
+	// CurrentTimeExposure overrides the clock tool's exposure for this registry
+	// (Rust #66580's `add_with_exposure`): a deferred clock stays callable from
+	// Code Mode and is discoverable through `ALL_TOOLS`, but it is not part of
+	// the model's initial tool list. Empty keeps the handler's own exposure.
+	CurrentTimeExposure Exposure
+	NewContextWindow    func() error
 	// NewContextCatalog and GetContextRemainingCatalog carry the acting model
 	// catalog entries for the context-management tools (Rust #56313).
 	NewContextCatalog          *CatalogToolOverride
@@ -734,6 +828,7 @@ func RegisterCoreHandlersWithOptions(registry *Registry, options *CoreHandlerOpt
 		options = &CoreHandlerOptions{}
 	}
 	handlers := []Executor{}
+	exposures := map[string]Exposure{}
 	if !options.DisableRequestUserInput {
 		handler := NewRequestUserInputHandlerWithModes(options.UserInputResponder, options.RequestUserInputAvailableModes)
 		handler.callIDResponder = options.UserInputCallIDResponder
@@ -750,7 +845,12 @@ func RegisterCoreHandlersWithOptions(registry *Registry, options *CoreHandlerOpt
 		handlers = append(handlers, &SleepHandler{})
 	}
 	if options.EnableCurrentTime {
-		handlers = append(handlers, NewCurrentTimeHandlerWithOptions(options.ClockProvider, options.ThreadID, options.NonfatalClockReadErrors))
+		handler := NewCurrentTimeHandlerWithOptions(options.ClockProvider, options.ThreadID, options.NonfatalClockReadErrors)
+		if len(options.CurrentTimeExposure) != 0 {
+			name := handler.Spec().Name
+			exposures[name.Key()] = options.CurrentTimeExposure
+		}
+		handlers = append(handlers, handler)
 	}
 	if options.EnableClockSleep {
 		handlers = append(handlers, NewClockSleepHandlerWithOptions(options.ClockProvider, options.ThreadID, options.NonfatalClockReadErrors))
@@ -759,7 +859,8 @@ func RegisterCoreHandlersWithOptions(registry *Registry, options *CoreHandlerOpt
 		handlers = append(handlers, NewContextWindowHandlerWithCatalog(options.NewContextWindow, options.NewContextCatalog))
 	}
 	for _, handler := range handlers {
-		if err := registry.Register(handler); err != nil {
+		name := handler.Spec().Name
+		if err := registry.RegisterWithExposure(handler, exposures[name.Key()]); err != nil {
 			return err
 		}
 	}

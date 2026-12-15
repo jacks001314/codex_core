@@ -85,8 +85,10 @@ type OTLPSpan struct {
 	StartTimeUnixNano string
 	EndTimeUnixNano   string
 	Attributes        []MetricTagValue
-	StatusCode        int
-	StatusMessage     string
+	// Links are the other-trace spans this span points at (Rust #65315).
+	Links         []SpanLink
+	StatusCode    int
+	StatusMessage string
 	// TraceState is the W3C tracestate carried with the span, exported the way
 	// the OTLP span schema reports it.
 	TraceState string
@@ -123,7 +125,14 @@ type otlpSpan struct {
 	EndTimeUnixNano   string          `json:"endTimeUnixNano"`
 	Attributes        []otlpAttribute `json:"attributes,omitempty"`
 	Events            []otlpSpanEvent `json:"events,omitempty"`
+	Links             []otlpSpanLink  `json:"links,omitempty"`
 	Status            *otlpStatus     `json:"status,omitempty"`
+}
+
+type otlpSpanLink struct {
+	TraceID    string `json:"traceId"`
+	SpanID     string `json:"spanId"`
+	TraceState string `json:"traceState,omitempty"`
 }
 
 type otlpSpanEvent struct {
@@ -159,6 +168,12 @@ func (r OTLPExportTracesRequest) MarshalJSON() ([]byte, error) {
 				}
 				if span.StatusCode != SpanStatusUnset || span.StatusMessage != "" {
 					encoded.Status = &otlpStatus{Code: span.StatusCode, Message: span.StatusMessage}
+				}
+				if len(span.Links) > 0 {
+					encoded.Links = make([]otlpSpanLink, 0, len(span.Links))
+					for _, link := range span.Links {
+						encoded.Links = append(encoded.Links, otlpSpanLink{TraceID: link.TraceID, SpanID: link.SpanID, TraceState: link.TraceState})
+					}
 				}
 				if len(span.Events) > 0 {
 					encoded.Events = make([]otlpSpanEvent, 0, len(span.Events))
@@ -230,6 +245,21 @@ func (r OTLPExportTracesRequest) protoRequest() (*collectortracepb.ExportTraceSe
 					}
 					encoded.ParentSpanId = parentSpanID
 				}
+				for _, link := range span.Links {
+					linkTraceID, err := hex.DecodeString(link.TraceID)
+					if err != nil || len(linkTraceID) != 16 {
+						return nil, fmt.Errorf("OTLP link trace id %q must be 16 bytes of hex", link.TraceID)
+					}
+					linkSpanID, err := hex.DecodeString(link.SpanID)
+					if err != nil || len(linkSpanID) != 8 {
+						return nil, fmt.Errorf("OTLP link span id %q must be 8 bytes of hex", link.SpanID)
+					}
+					encoded.Links = append(encoded.Links, &tracepb.Span_Link{
+						TraceId:    linkTraceID,
+						SpanId:     linkSpanID,
+						TraceState: link.TraceState,
+					})
+				}
 				for _, event := range span.Events {
 					eventTime, err := parseUnixNano(event.TimeUnixNano)
 					if err != nil {
@@ -274,6 +304,10 @@ type OTLPTracesExporterOptions struct {
 	// headers override the static ones, and a failed refresh suspends exports
 	// (Rust #61028).
 	HeaderHelper *otelHeadersHelper
+	// Gateway binds the HTTP transport to one managed gateway signal endpoint. It
+	// replaces collector credentials and cannot be combined with HeaderHelper
+	// (Rust #66513).
+	Gateway *GatewayAuth
 }
 
 // OTLPTracesExporter posts encoded span batches to one OTLP/HTTP endpoint.
@@ -298,10 +332,18 @@ func NewOTLPTracesExporter(options OTLPTracesExporterOptions) *OTLPTracesExporte
 		timeout = resolveTracesExportTimeout()
 	}
 	client := options.HTTPClient
+	if options.Gateway != nil && options.HeaderHelper != nil {
+		logTracesExportFailure(fmt.Errorf("gateway OAuth cannot be combined with an OTLP headers helper"))
+		return nil
+	}
 	var requireHTTPS bool
 	if client == nil {
 		var err error
-		client, requireHTTPS, err = buildOTLPHTTPClientWithRedirects(options.TLS, timeout, options.HeaderHelper == nil)
+		if options.Gateway != nil {
+			client, requireHTTPS, err = buildGatewayOTLPHTTPClient(options.TLS, timeout, options.Gateway)
+		} else {
+			client, requireHTTPS, err = buildOTLPHTTPClientWithRedirects(options.TLS, timeout, options.HeaderHelper == nil)
+		}
 		if err != nil {
 			logTracesExportFailure(err)
 			return nil

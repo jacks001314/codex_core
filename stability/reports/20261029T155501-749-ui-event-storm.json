@@ -1,0 +1,22 @@
+{
+  "name": "ui-event-storm",
+  "started_at": "2026-10-29T15:55:01.7493696+08:00",
+  "ended_at": "2026-10-29T15:55:01.7493696+08:00",
+  "env": {
+    "events": "1000",
+    "rate": "500"
+  },
+  "checks": [
+    {
+      "name": "ui.event_storm.throughput",
+      "passed": false,
+      "detail": "achieved=276/s budget=500/s events=1000"
+    },
+    {
+      "name": "ui.event_storm.worst_update",
+      "passed": true,
+      "detail": "worst=14.182ms events=1000"
+    }
+  ],
+  "passed": false
+}

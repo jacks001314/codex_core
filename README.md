@@ -67,6 +67,7 @@ Set `Persist: true` in `ConfigOptions` or inject a `session.Store` through `core
 - `examples/guardian_context` (offline; composes scoped Guardian context sections)
 - `examples/memory_citations` (offline; parses memory citations and validates thread ids)
 - `examples/agentboard_inmemory` (offline; runs the in-memory agent board without a service)
+- `examples/model_facing_ids` (offline; issues compact model-facing IDs and resumes the generator from a snapshot)
 
 ## Validation
 

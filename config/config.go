@@ -16,8 +16,10 @@ import (
 	"time"
 
 	"codex_core/auth"
+	"codex_core/codexapi"
 	"codex_core/keymapschema"
 	"codex_core/network"
+	"codex_core/utils"
 
 	"github.com/pelletier/go-toml/v2"
 )
@@ -66,11 +68,31 @@ type Config struct {
 	// the latest config-server bundle (Rust #57175
 	// ConfigManager::current_managed_config_loader). It is never serialized.
 	cloudConfigLoader *CloudConfigLoader
+	// guardianConfig holds the managed `auto_review` fallbacks a published
+	// Guardian policy snapshot brought, merged with the local layers that stay
+	// on this configuration (Rust #62274 ConfigLayerStack::guardian_config). It
+	// is nil until the first publication, when the merged config values answer
+	// instead. Never serialized.
+	guardianConfig []GuardianFallbackLayer
+	// guardianBinding is the policy revision that published those fallbacks
+	// (Rust ConfigLayerStack::guardian_binding). Never serialized.
+	guardianBinding *CloudConfigBundleBinding
+	// guardianPolicyRevision is the revision this configuration carries, zero
+	// before the first publication. Never serialized.
+	guardianPolicyRevision int64
 	// resolvedMemoryVersion is the memory pipeline selected during config load.
 	// Fresh profiles with memories enabled select V2 when no V1 workspace exists
 	// (Rust #56211); an explicit `memories.version` still wins. It is never
 	// serialized.
 	resolvedMemoryVersion MemoryVersion
+	// webSearchModeWasExplicit records that the raw configuration selected the
+	// web-search mode the managed constraint kept (Rust #62894
+	// Config::web_search_mode_was_explicit). A value managed requirements
+	// replaced counts as implicit. Never serialized.
+	webSearchModeWasExplicit bool
+	// webSearchModeExplicitKnown marks webSearchModeWasExplicit as resolved by the
+	// loader; configurations built elsewhere fall back to value presence.
+	webSearchModeExplicitKnown bool
 	// chatgptBaseURLExplicit records that a configuration layer above packaged
 	// defaults selected chatgpt_base_url (Rust #57178
 	// Config::chatgpt_base_url_is_explicit). An explicit commercial default must
@@ -80,6 +102,74 @@ type Config struct {
 	// managed [permissions.filesystem] policy (Rust RequirementSource). Doctor
 	// reports it without exposing the denied paths.
 	filesystemRequirementsSource string
+	// startupWarnings records the load-time diagnostics Rust exposes as
+	// Config::startup_warnings: layer diagnostics first, then requirement
+	// overrides and fallbacks, then the `otel.*` warnings. It is never
+	// serialized.
+	startupWarnings []string
+}
+
+// ConfigLayers returns the precedence-bearing configuration sources used to
+// resolve this Config, ordered from lowest to highest precedence.
+func (c *Config) ConfigLayers() []Layer {
+	if c == nil {
+		return nil
+	}
+	return cloneLayers(c.featureLayers)
+}
+
+// StartupWarnings returns the startup diagnostics collected while loading this
+// configuration (Rust Config::startup_warnings). The order matches Rust: layer
+// diagnostics, then requirement-driven overrides and fallbacks, then the
+// `otel.*` warnings.
+func (c *Config) StartupWarnings() []string {
+	if c == nil {
+		return nil
+	}
+	return append([]string(nil), c.startupWarnings...)
+}
+
+// refreshStartupWarnings records the startup diagnostics for the effective
+// configuration. The statusline-provider warning is computed from the raw layer
+// stack (Rust #61915) and precedes the requirement and otel warnings.
+func (c *Config) refreshStartupWarnings() {
+	if c == nil {
+		return
+	}
+	warnings := StartupWarnings(c.Values, c.Requirements)
+	if warning, err := statusLineProviderWarning(c.featureLayers, false); err == nil && warning != "" {
+		warnings = append([]string{warning}, warnings...)
+	}
+	c.startupWarnings = warnings
+}
+
+// ActiveProfileMCPLayer returns the selected profile's user layer when that
+// layer defines serverName. Rust's `codex mcp get` uses the active user layer
+// to decide whether `codex mcp remove` can edit the definition or only the
+// global config.
+func (c *Config) ActiveProfileMCPLayer(serverName string) (*Layer, bool) {
+	if c == nil {
+		return nil, false
+	}
+	for index := len(c.featureLayers) - 1; index >= 0; index-- {
+		layer := &c.featureLayers[index]
+		if layer.Name.Type != LayerSourceUser || layer.Name.Profile == nil || layer.DisabledReason != nil {
+			continue
+		}
+		values, ok := layer.Config.(map[string]any)
+		if !ok {
+			continue
+		}
+		servers, ok := values["mcp_servers"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if _, exists := servers[serverName]; exists {
+			cloned := cloneLayer(layer)
+			return &cloned, true
+		}
+	}
+	return nil, false
 }
 
 type ForcedLoginMethod string
@@ -384,6 +474,7 @@ func LoadWithOptions(codexHome string, opts *LoadOptions) (*Config, error) {
 	if opts != nil {
 		packagedDefaultsPath = strings.TrimSpace(opts.PackagedDefaultsPath)
 	}
+	var packagedLayer Layer
 	if packagedDefaultsPath != "" {
 		packagedDefaults, exists, err := loadConfigFileIfExists(packagedDefaultsPath)
 		if err != nil {
@@ -392,7 +483,13 @@ func LoadWithOptions(codexHome string, opts *LoadOptions) (*Config, error) {
 		if !exists {
 			return nil, fmt.Errorf("packaged defaults config file %s not found", packagedDefaultsPath)
 		}
-		values = packagedDefaults
+		// Rust #61211 keeps the packaged layer's choice for diagnostics and
+		// ignores it in effective values; --strict-config rejects it (#61915).
+		packagedLayer = Layer{
+			Name:   LayerSource{Type: LayerSourcePackagedDefaults, File: packagedDefaultsPath},
+			Config: cloneMap(packagedDefaults),
+		}
+		values = effectiveStatusLineLayerValues(packagedLayer.Name, packagedDefaults)
 	} else {
 		// Rust #38179: when no packaged-defaults path is supplied, always
 		// install the embedded defaults as the lowest-precedence layer.
@@ -400,12 +497,13 @@ func LoadWithOptions(codexHome string, opts *LoadOptions) (*Config, error) {
 		if err != nil {
 			return nil, err
 		}
-		values = embedded
+		packagedLayer = Layer{
+			Name:   LayerSource{Type: LayerSourcePackagedDefaults, File: packagedDefaultsPath},
+			Config: cloneMap(embedded),
+		}
+		values = effectiveStatusLineLayerValues(packagedLayer.Name, embedded)
 	}
-	featureLayers := []Layer{{
-		Name:   LayerSource{Type: LayerSourcePackagedDefaults, File: packagedDefaultsPath},
-		Config: cloneMap(values),
-	}}
+	featureLayers := []Layer{packagedLayer}
 	ignoreUserConfig := opts != nil && opts.IgnoreUserConfig
 	// Rust's load_user_config_layer (codex-rs/config/src/loader/mod.rs)
 	// returns an empty User layer when ignore_user_config is set instead of
@@ -427,9 +525,10 @@ func LoadWithOptions(codexHome string, opts *LoadOptions) (*Config, error) {
 	// Packaged defaults always supply a URL, so explicitness needs the layers
 	// above them rather than the merged value (Rust #57178).
 	chatgptBaseURLExplicit := configValuePresent(userValues, "chatgpt_base_url")
-	mergeConfigMaps(values, userValues)
+	userSource := LayerSource{Type: LayerSourceUser, File: ConfigPath(codexHome)}
+	mergeConfigMaps(values, effectiveStatusLineLayerValues(userSource, userValues))
 	featureLayers = append(featureLayers, Layer{
-		Name:   LayerSource{Type: LayerSourceUser, File: ConfigPath(codexHome)},
+		Name:   userSource,
 		Config: cloneMap(userValues),
 	})
 	profile := ""
@@ -465,13 +564,16 @@ func LoadWithOptions(codexHome string, opts *LoadOptions) (*Config, error) {
 				resolveProjectRelativeConfigValues(projectValues, filepath.Dir(path))
 				sanitizeProjectConfigValues(projectValues, brokerState, trustedProviderEnvKeys)
 				chatgptBaseURLExplicit = chatgptBaseURLExplicit || configValuePresent(projectValues, "chatgpt_base_url")
-				mergeConfigMaps(values, projectValues)
+				projectSource := LayerSource{
+					Type:           LayerSourceProject,
+					File:           path,
+					DotCodexFolder: filepath.Dir(path),
+				}
+				// The project layer keeps the configured choice for diagnostics
+				// (Rust #61211) while effective values ignore it.
+				mergeConfigMaps(values, effectiveStatusLineLayerValues(projectSource, projectValues))
 				featureLayers = append(featureLayers, Layer{
-					Name: LayerSource{
-						Type:           LayerSourceProject,
-						File:           path,
-						DotCodexFolder: filepath.Dir(path),
-					},
+					Name:   projectSource,
 					Config: cloneMap(projectValues),
 				})
 			}
@@ -494,9 +596,10 @@ func LoadWithOptions(codexHome string, opts *LoadOptions) (*Config, error) {
 		if err != nil {
 			return nil, err
 		}
+		profilePath, _ := ResolveProfileConfigPath(codexHome, profile)
 		chatgptBaseURLExplicit = chatgptBaseURLExplicit || profileSetsBaseURL
 		featureLayers = append(featureLayers, Layer{
-			Name:   LayerSource{Type: LayerSourceUser, Profile: stringPtrIfNotEmpty(profile)},
+			Name:   LayerSource{Type: LayerSourceUser, File: profilePath, Profile: stringPtrIfNotEmpty(profile)},
 			Config: cloneMap(profileValues),
 		})
 	}
@@ -513,9 +616,10 @@ func LoadWithOptions(codexHome string, opts *LoadOptions) (*Config, error) {
 			}
 			if exists {
 				chatgptBaseURLExplicit = chatgptBaseURLExplicit || configValuePresent(managedValues, "chatgpt_base_url")
-				mergeConfigMaps(values, managedValues)
+				managedSource := LayerSource{Type: LayerSourceLegacyManagedConfigFromFile, File: managedConfigPath(codexHome, opts.ManagedConfigPath)}
+				mergeConfigMaps(values, effectiveStatusLineLayerValues(managedSource, managedValues))
 				featureLayers = append(featureLayers, Layer{
-					Name:   LayerSource{Type: LayerSourceLegacyManagedConfigFromFile, File: managedConfigPath(codexHome, opts.ManagedConfigPath)},
+					Name:   managedSource,
 					Config: cloneMap(managedValues),
 				})
 			}
@@ -539,6 +643,13 @@ func LoadWithOptions(codexHome string, opts *LoadOptions) (*Config, error) {
 			return nil, snapshot.Err
 		}
 		if bundle := snapshot.Bundle; bundle != nil && !bundle.IsEmpty() {
+			var requiredServer *ConfigServer
+			if requirements != nil {
+				requiredServer = requirements.ConfigServer
+			}
+			if err := ValidateAppliedConfigServer(snapshot.ConfigServer, requiredServer); err != nil {
+				return nil, err
+			}
 			bundleLayers, err := CloudConfigLayersFromBundle(*bundle, codexHome)
 			if err != nil {
 				return nil, err
@@ -568,8 +679,17 @@ func LoadWithOptions(codexHome string, opts *LoadOptions) (*Config, error) {
 	applyManagedModelProviderOverride(values, requirements)
 	applyManagedExactOverrides(values, requirements)
 	applyManagedOtelOverrides(values, requirements)
+	rawWebSearch, rawWebSearchPresent := values["web_search"]
 	if err := applyManagedConstrainedOverrides(values, requirements); err != nil {
 		return nil, err
+	}
+	// Rust #62894: explicitness compares the raw ConfigToml value with the mode
+	// the managed constraint settled on, so a disallowed raw value is implicit.
+	webSearchModeWasExplicit := false
+	if rawWebSearchPresent && rawWebSearch != nil {
+		effective, ok := values["web_search"]
+		webSearchModeWasExplicit = ok && effective != nil &&
+			codexapi.WebSearchModeFromValue(rawWebSearch) == codexapi.WebSearchModeFromValue(effective)
 	}
 	if requirements != nil && requirements.ChatgptBaseURL != nil {
 		chatgptBaseURLExplicit = true
@@ -584,6 +704,12 @@ func LoadWithOptions(codexHome string, opts *LoadOptions) (*Config, error) {
 	default:
 		filesystemRequirementsSource = "system"
 	}
+	// Rust #64672 validates each layer's http_headers_helper_env_vars request before
+	// the layers merge, so a project layer cannot grant host environment variables
+	// and a displaced grant is reported at the entry that asked for it.
+	if err := ValidateHTTPHeadersHelperEnvGrants(featureLayers); err != nil {
+		return nil, err
+	}
 	cfg := &Config{
 		Values:                       values,
 		Requirements:                 requirements,
@@ -593,6 +719,8 @@ func LoadWithOptions(codexHome string, opts *LoadOptions) (*Config, error) {
 		cloudConfigBinding:           cloudConfigBinding,
 		cloudConfigLoader:            cloudConfigLoader,
 		chatgptBaseURLExplicit:       chatgptBaseURLExplicit,
+		webSearchModeWasExplicit:     webSearchModeWasExplicit,
+		webSearchModeExplicitKnown:   true,
 		filesystemRequirementsSource: filesystemRequirementsSource,
 	}
 	if err := cfg.ValidateWindowsMXCRequirement(); err != nil {
@@ -601,6 +729,13 @@ func LoadWithOptions(codexHome string, opts *LoadOptions) (*Config, error) {
 	if err := cfg.ValidateGuardianSyncElasticBudget(); err != nil {
 		return nil, err
 	}
+	if err := cfg.ValidateGuardianAsyncElasticBudget(); err != nil {
+		return nil, err
+	}
+	if err := cfg.ValidateModelProviderSelection(); err != nil {
+		return nil, err
+	}
+	cfg.refreshStartupWarnings()
 	return cfg, nil
 }
 
@@ -796,7 +931,22 @@ func applyManagedModelProviderOverride(values map[string]any, requirements *Conf
 	if values == nil || requirements == nil {
 		return
 	}
-	if requirements.ModelProvider != nil {
+	if requirements.AllowedModelProviders != nil {
+		// Managed routes replace every local definition and cannot be redirected
+		// by openai/chatgpt endpoint settings (#65776).
+		delete(values, "model_providers")
+		delete(values, "openai_base_url")
+		if requirements.ManagesChatGPTRoute() {
+			delete(values, "chatgpt_base_url")
+		}
+		if requirements.ModelProvider != nil {
+			values["model_provider"] = *requirements.ModelProvider
+		} else if current, _ := values["model_provider"].(string); strings.TrimSpace(current) == "" {
+			if fallback := requirements.DefaultAllowedModelProvider(); fallback != "" {
+				values["model_provider"] = fallback
+			}
+		}
+	} else if requirements.ModelProvider != nil {
 		values["model_provider"] = *requirements.ModelProvider
 	}
 	if len(requirements.ModelProviders) == 0 {
@@ -905,7 +1055,20 @@ func LoadEffectiveWithOptions(codexHome string, opts *EffectiveOptions) (*Config
 		})
 	}
 	cfg.ApplyOverrides(overrides)
+	// Rust #61915: session flags are the layer this loader applies itself. An
+	// invalid selection falls back to the built-in status line in normal mode,
+	// while --strict-config rejects it in every configuration source.
+	if opts != nil && opts.StrictConfig {
+		if _, err := statusLineProviderWarning(cfg.ConfigLayers(), true); err != nil {
+			return nil, err
+		}
+	} else {
+		applyEffectiveStatusLineProvider(cfg.Values)
+	}
 	if err := cfg.ValidateGuardianSyncElasticBudget(); err != nil {
+		return nil, err
+	}
+	if err := cfg.ValidateGuardianAsyncElasticBudget(); err != nil {
 		return nil, err
 	}
 	applyDisablePasteBurstOverride(overrides, cfg.Values)
@@ -996,6 +1159,13 @@ func LoadEffectiveWithOptions(codexHome string, opts *EffectiveOptions) (*Config
 	if err := ValidateTUIPresets(cfg.Values); err != nil {
 		return nil, err
 	}
+	// Rust Config::load resolves features.rollout_budget and fails the load
+	// with the resolver's message, so an enabled section without a positive
+	// allowance or with an out-of-range reminder threshold never reaches a
+	// session as a silently disabled budget.
+	if _, err := cfg.RolloutBudgetConfig(); err != nil {
+		return nil, err
+	}
 	if opts != nil && opts.StrictConfig {
 		if err := validateKnownTopLevelConfigFields(cfg.Values); err != nil {
 			return nil, err
@@ -1008,6 +1178,7 @@ func LoadEffectiveWithOptions(codexHome string, opts *EffectiveOptions) (*Config
 		}
 	}
 	cfg.resolveFreshMemoryVersion(codexHome)
+	cfg.refreshStartupWarnings()
 	return cfg, nil
 }
 
@@ -1123,6 +1294,7 @@ var knownTopLevelConfigFields = map[string]struct{}{
 	"check_for_update_on_startup":       {},
 	"cli_auth_credentials_store":        {},
 	"cloud":                             {},
+	"code_mode":                         {},
 	"compact_prompt":                    {},
 	"computer_use":                      {},
 	"daybreak":                          {},
@@ -1197,9 +1369,11 @@ var knownTopLevelConfigFields = map[string]struct{}{
 	"projects":                                   {},
 	"realtime":                                   {},
 	"profile":                                    {},
+	"responses":                                  {},
 	"responsesapi_client_metadata":               {},
 	"responses_api_metadata":                     {},
 	"review_model":                               {},
+	"rollout_trace":                              {},
 	"resume_cwd":                                 {},
 	"requirements":                               {},
 	"sandbox_mode":                               {},
@@ -1243,41 +1417,44 @@ func KnownTopLevelConfigFields() []string {
 // against the keys the host actually reads.
 var knownTuiConfigFields = map[string]struct{}{
 	// Flattened TuiNotificationSettings.
-	"notifications":                   {},
-	"notification_method":             {},
-	"notification_condition":          {},
-	"animations":                      {},
-	"screen_reader_detection_done":    {},
-	"effects":                         {},
-	"rendering":                       {},
-	"show_tooltips":                   {},
-	"show_server_version_notice":      {},
-	"auto_recap":                      {},
-	"prompt_suggestions":              {},
-	"disable_paste_burst":             {},
-	"vim_mode_default":                {},
-	"question_esc_back":               {},
-	"raw_output_mode":                 {},
-	"fullscreen_transcript":           {},
-	"collapse_turn_details":           {},
-	"mouse_scroll_speed":              {},
-	"sidebar_width_percent":           {},
-	"copy_on_select":                  {},
-	"right_click_paste":               {},
-	"alternate_screen":                {},
-	"status_line":                     {},
-	"status_line_use_colors":          {},
-	"terminal_title":                  {},
-	"theme":                           {},
-	"pet":                             {},
-	"pet_anchor":                      {},
-	"session_picker_view":             {},
-	"agents_overview_grouping":        {},
-	"resume_cwd":                      {},
-	"keymap":                          {},
-	"presets":                         {},
-	"model_availability_nux":          {},
-	"terminal_resize_reflow_max_rows": {},
+	"notifications":                       {},
+	"notification_method":                 {},
+	"notification_condition":              {},
+	"animations":                          {},
+	"screen_reader_detection_done":        {},
+	"effects":                             {},
+	"rendering":                           {},
+	"show_tooltips":                       {},
+	"show_server_version_notice":          {},
+	"auto_recap":                          {},
+	"prompt_suggestions":                  {},
+	"disable_paste_burst":                 {},
+	"vim_mode_default":                    {},
+	"question_esc_back":                   {},
+	"raw_output_mode":                     {},
+	"fullscreen_transcript":               {},
+	"collapse_turn_details":               {},
+	"close_command_center_on_chat_switch": {},
+	"mouse_scroll_speed":                  {},
+	"sidebar_width_percent":               {},
+	"max_conversation_width":              {},
+	"copy_on_select":                      {},
+	"right_click_paste":                   {},
+	"alternate_screen":                    {},
+	"status_line":                         {},
+	"status_line_provider":                {},
+	"status_line_use_colors":              {},
+	"terminal_title":                      {},
+	"theme":                               {},
+	"pet":                                 {},
+	"pet_anchor":                          {},
+	"session_picker_view":                 {},
+	"agents_overview_grouping":            {},
+	"resume_cwd":                          {},
+	"keymap":                              {},
+	"presets":                             {},
+	"model_availability_nux":              {},
+	"terminal_resize_reflow_max_rows":     {},
 }
 
 // validateKnownTuiConfigFields mirrors Rust unknown_tui_toml_value_path
@@ -1365,6 +1542,24 @@ func validateKnownTopLevelConfigFields(values map[string]any) error {
 	for _, key := range keys {
 		if _, ok := knownTopLevelConfigFields[key]; !ok {
 			return fmt.Errorf("unknown configuration field `%s`", key)
+		}
+	}
+	// Rust #61385: CodeModeToml denies unknown fields, so only the heartbeat
+	// interval is accepted in the top-level `[code_mode]` table.
+	if codeMode, ok := values["code_mode"].(map[string]any); ok {
+		for key := range codeMode {
+			if key != "heartbeat_interval_s" {
+				return fmt.Errorf("unknown configuration field `code_mode.%s`", key)
+			}
+		}
+	}
+	// Rust reports serde_ignored paths for every struct, so `[rollout_trace]`
+	// accepts only the two capture limits RolloutTraceToml declares.
+	if rolloutTrace, ok := values["rollout_trace"].(map[string]any); ok {
+		for _, key := range sortedConfigKeys(rolloutTrace) {
+			if key != "max_payload_bytes" && key != "max_bytes" {
+				return fmt.Errorf("unknown configuration field `rollout_trace.%s`", key)
+			}
 		}
 	}
 	// Rust #50525 orders the strict checks as ignored fields, then `[tui]`, then
@@ -1472,7 +1667,7 @@ func validateKnownTopLevelConfigFields(values map[string]any) error {
 		// deny_unknown_fields): each marketplace entry allows the Rust fields.
 		known := map[string]bool{
 			"last_updated": true, "last_revision": true, "source_type": true,
-			"source": true, "ref": true, "sparse_paths": true,
+			"source": true, "ref": true, "sparse_paths": true, "auto_update": true,
 		}
 		for name, raw := range marketplaces {
 			entry, ok := raw.(map[string]any)
@@ -1558,6 +1753,34 @@ func microphoneChannelNumber(raw any) (uint16, bool) {
 	}
 }
 
+// guardianV3Count decodes a non-negative (optionally non-zero) Guardian V3
+// integer setting in any numeric spelling the TOML loader produces.
+func guardianV3Count(raw any, nonZero bool) (int64, bool) {
+	var value int64
+	switch typed := raw.(type) {
+	case int:
+		value = int64(typed)
+	case int64:
+		value = typed
+	case float64:
+		if typed != float64(int64(typed)) {
+			return 0, false
+		}
+		value = int64(typed)
+	case uint64:
+		if typed > uint64(math.MaxInt64) {
+			return 0, false
+		}
+		value = int64(typed)
+	default:
+		return 0, false
+	}
+	if value < 0 || (nonZero && value == 0) {
+		return 0, false
+	}
+	return value, true
+}
+
 func microphoneChannelRange(value int64) (uint16, bool) {
 	if value < 1 || value > 65535 {
 		return 0, false
@@ -1609,16 +1832,118 @@ func validateKnownFeatureFieldsAt(value any, prefix string) error {
 		}
 	}
 	if guardianV3, ok := features["guardianv3"].(map[string]any); ok {
-		// Rust GuardianV3ConfigToml (#56459) denies unknown fields and only
-		// carries the shared `enabled` toggle.
-		for key := range guardianV3 {
-			if key != "enabled" {
+		// Rust GuardianV3ConfigToml (#56459, #62372) denies unknown fields and
+		// carries the shared `enabled` toggle, the optional per-prompt token cap,
+		// and the configurable housekeeper routing and reviewer retrieval
+		// guidance.
+		for key, value := range guardianV3 {
+			switch key {
+			case "enabled":
+			case "shadow_enabled":
+				if _, ok := value.(bool); !ok {
+					return fmt.Errorf("invalid type for `%s.guardianv3.shadow_enabled`: expected a boolean", prefix)
+				}
+			case "max_instruction_tokens":
+				if _, ok := guardianV3Count(value, false); !ok {
+					return fmt.Errorf("invalid value for `%s.guardianv3.max_instruction_tokens`: expected a non-negative integer", prefix)
+				}
+			case "housekeeper":
+				table, isTable := value.(map[string]any)
+				if !isTable {
+					return fmt.Errorf("invalid type for `%s.guardianv3.housekeeper`: expected a table", prefix)
+				}
+				for nested, nestedValue := range table {
+					switch nested {
+					case "routing_instructions":
+						if _, isString := nestedValue.(string); !isString {
+							return fmt.Errorf("invalid type for `%s.guardianv3.housekeeper.routing_instructions`: expected a string", prefix)
+						}
+					case "batch_timeout_ms":
+						if _, ok := guardianV3Count(nestedValue, true); !ok {
+							return fmt.Errorf("invalid value for `%s.guardianv3.housekeeper.batch_timeout_ms`: expected a positive integer", prefix)
+						}
+					case "batch_limit":
+						limit, isTable := nestedValue.(map[string]any)
+						if !isTable {
+							return fmt.Errorf("invalid type for `%s.guardianv3.housekeeper.batch_limit`: expected a table", prefix)
+						}
+						for field, fieldValue := range limit {
+							switch field {
+							case "mode":
+								mode, isString := fieldValue.(string)
+								if !isString || (mode != "tokens" && mode != "messages") {
+									return fmt.Errorf("invalid value for `%s.guardianv3.housekeeper.batch_limit.mode`: expected \"tokens\" or \"messages\"", prefix)
+								}
+							case "limit":
+								if _, ok := guardianV3Count(fieldValue, true); !ok {
+									return fmt.Errorf("invalid value for `%s.guardianv3.housekeeper.batch_limit.limit`: expected a positive integer", prefix)
+								}
+							default:
+								return fmt.Errorf("unknown configuration field `%s.guardianv3.housekeeper.batch_limit.%s`", prefix, field)
+							}
+						}
+						// Rust's tagged enum carries both fields, so a partial table is invalid.
+						if _, ok := limit["mode"]; !ok {
+							return fmt.Errorf("missing configuration field `%s.guardianv3.housekeeper.batch_limit.mode`", prefix)
+						}
+						if _, ok := limit["limit"]; !ok {
+							return fmt.Errorf("missing configuration field `%s.guardianv3.housekeeper.batch_limit.limit`", prefix)
+						}
+					default:
+						return fmt.Errorf("unknown configuration field `%s.guardianv3.housekeeper.%s`", prefix, nested)
+					}
+				}
+			case "reviewer":
+				table, isTable := value.(map[string]any)
+				if !isTable {
+					return fmt.Errorf("invalid type for `%s.guardianv3.reviewer`: expected a table", prefix)
+				}
+				for nested, nestedValue := range table {
+					switch nested {
+					case "retrieval_instructions":
+						if _, isString := nestedValue.(string); !isString {
+							return fmt.Errorf("invalid type for `%s.guardianv3.reviewer.retrieval_instructions`: expected a string", prefix)
+						}
+					default:
+						return fmt.Errorf("unknown configuration field `%s.guardianv3.reviewer.%s`", prefix, nested)
+					}
+				}
+			default:
 				return fmt.Errorf("unknown configuration field `%s.guardianv3.%s`", prefix, key)
 			}
 		}
 	}
+	// Rust #62372: max_instruction_tokens caps each custom prompt separately,
+	// trimmed and measured with the shared approximate token count.
+	if guardianV3, ok := features["guardianv3"].(map[string]any); ok {
+		if limit, hasLimit := guardianV3Count(guardianV3["max_instruction_tokens"], false); hasLimit {
+			for _, capped := range []struct{ key, section, field string }{
+				{"housekeeper.routing_instructions", "housekeeper", "routing_instructions"},
+				{"reviewer.retrieval_instructions", "reviewer", "retrieval_instructions"},
+			} {
+				table, _ := guardianV3[capped.section].(map[string]any)
+				prompt, ok := table[capped.field].(string)
+				if !ok {
+					continue
+				}
+				tokens := utils.ApproxTokensFromByteCount(len(strings.TrimSpace(prompt)))
+				if tokens > uint64(limit) {
+					return fmt.Errorf("%s.guardianv3.%s is %d estimated tokens, exceeding max_instruction_tokens = %d", prefix, capped.key, tokens, limit)
+				}
+			}
+		}
+	}
 	if tokenBudget, ok := features["token_budget"].(map[string]any); ok {
-		known := map[string]bool{"enabled": true, "reminder_threshold_tokens": true, "reminder_message_template": true, "guidance_message": true, "auto_compact_fallback_prompt": true, "auto_compact_fallback_buffer_tokens": true}
+		known := map[string]bool{
+			"enabled":                             true,
+			"use_history_notes_extension":         true,
+			"context_window_as_tool_output":       true,
+			"reminder_threshold_tokens":           true,
+			"reminder_message_template":           true,
+			"guidance_message":                    true,
+			"auto_compact_fallback_prompt":        true,
+			"auto_compact_fallback_buffer_tokens": true,
+		}
 		for key := range tokenBudget {
 			if !known[key] {
 				return fmt.Errorf("unknown configuration field `%s.token_budget.%s`", prefix, key)
@@ -1674,9 +1999,12 @@ func validateKnownFeatureFieldsAt(value any, prefix string) error {
 		}
 	}
 	if rolloutBudget, ok := features["rollout_budget"].(map[string]any); ok {
-		// Mirrors Rust RolloutBudgetConfigToml (serde deny_unknown_fields).
+		// Mirrors Rust RolloutBudgetConfigToml (serde deny_unknown_fields):
+		// features/src/feature_configs.rs accepts the fractional limit_budget
+		// alias and reminder_at_context_start alongside the integer form.
 		known := map[string]bool{
-			"enabled": true, "enforce_limit": true, "limit_tokens": true, "reminder_at_remaining_tokens": true,
+			"enabled": true, "enforce_limit": true, "limit_tokens": true, "limit_budget": true,
+			"reminder_at_context_start": true, "reminder_at_remaining_tokens": true,
 			"sampling_token_weight": true, "prefill_token_weight": true,
 		}
 		for key := range rolloutBudget {
@@ -1853,6 +2181,19 @@ func ProjectHooksDotCodexFolder(cwd string, dotCodexFolder string) string {
 	return filepath.Join(repoRoot, relative, ".gcode")
 }
 
+// SendMessageToUserAsyncSubagents reports the independent
+// [features.send_message_to_user_async].subagents opt-in for spawned
+// subagents (Rust #63069).
+func (c *Config) SendMessageToUserAsyncSubagents() bool {
+	if c == nil || c.Values == nil {
+		return false
+	}
+	featuresValue, _ := c.Values["features"].(map[string]any)
+	entry, _ := featuresValue["send_message_to_user_async"].(map[string]any)
+	enabled, _ := entry["subagents"].(bool)
+	return enabled
+}
+
 func (c *Config) FeatureSettings() map[string]bool {
 	settings, _ := c.FeatureSettingsWithLegacyUsages()
 	return settings
@@ -2003,6 +2344,16 @@ func (c *Config) GuardianPolicyConfig() (string, bool) {
 	if c == nil {
 		return "", false
 	}
+	if c.guardianConfig != nil {
+		// A published Guardian policy snapshot owns the policy text, so the
+		// merged fallbacks answer instead of the loaded config values (Rust
+		// #62274 ConfigLayerStack::guardian_config).
+		fallback, err := c.guardianPolicyFallback()
+		if err != nil {
+			return "", false
+		}
+		return guardianPolicyFallbackText(c.Requirements, fallback)
+	}
 	if c.Requirements != nil && c.Requirements.GuardianPolicyConfig != nil {
 		if value := strings.TrimSpace(*c.Requirements.GuardianPolicyConfig); value != "" {
 			return value, true
@@ -2077,6 +2428,138 @@ func (c *Config) GuardianConversationHistoryPrompt() (string, bool) {
 		return "", false
 	}
 	value, ok := autoReview["experimental_conversation_history_prompt"].(string)
+	return value, ok
+}
+
+// GuardianV3RoutingInstructions returns
+// features.guardianv3.housekeeper.routing_instructions, the host strategy that
+// replaces the housekeeper's built-in routing sentence (Rust #62372). The
+// second result reports that the key was set at all, so a blank value can still
+// be distinguished from an absent one.
+func (c *Config) GuardianV3RoutingInstructions() (string, bool) {
+	return guardianV3StringSetting(c, "housekeeper", "routing_instructions")
+}
+
+// GuardianV3RetrievalInstructions returns
+// features.guardianv3.reviewer.retrieval_instructions, the host strategy that
+// replaces the reviewer's built-in board retrieval sentence (Rust #62372).
+func (c *Config) GuardianV3RetrievalInstructions() (string, bool) {
+	return guardianV3StringSetting(c, "reviewer", "retrieval_instructions")
+}
+
+// GuardianV3MaxInstructionTokens returns
+// features.guardianv3.max_instruction_tokens, the per-prompt estimated token
+// cap applied at load time (Rust #62372).
+func (c *Config) GuardianV3MaxInstructionTokens() (int, bool) {
+	if c == nil {
+		return 0, false
+	}
+	features, ok := c.Values["features"].(map[string]any)
+	if !ok {
+		return 0, false
+	}
+	guardianV3, ok := features["guardianv3"].(map[string]any)
+	if !ok {
+		return 0, false
+	}
+	value, ok := guardianV3Count(guardianV3["max_instruction_tokens"], false)
+	if !ok {
+		return 0, false
+	}
+	return int(value), true
+}
+
+// guardianV3DefaultBatchTimeout is Rust's routing budget when
+// housekeeper.batch_timeout_ms is unset.
+const guardianV3DefaultBatchTimeout = 90 * time.Second
+
+// GuardianV3HousekeeperBatchTimeout returns the per-batch routing budget.
+// Rust defaults it to 90 seconds when the setting is absent (#62372).
+func (c *Config) GuardianV3HousekeeperBatchTimeout() time.Duration {
+	if c == nil {
+		return guardianV3DefaultBatchTimeout
+	}
+	features, ok := c.Values["features"].(map[string]any)
+	if !ok {
+		return guardianV3DefaultBatchTimeout
+	}
+	guardianV3, ok := features["guardianv3"].(map[string]any)
+	if !ok {
+		return guardianV3DefaultBatchTimeout
+	}
+	housekeeper, ok := guardianV3["housekeeper"].(map[string]any)
+	if !ok {
+		return guardianV3DefaultBatchTimeout
+	}
+	value, ok := guardianV3Count(housekeeper["batch_timeout_ms"], true)
+	if !ok || value <= 0 {
+		return guardianV3DefaultBatchTimeout
+	}
+	return time.Duration(value) * time.Millisecond
+}
+
+// GuardianV3HousekeeperBatchLimit is features.guardianv3.housekeeper.batch_limit
+// (Rust #65027/#65028).
+type GuardianV3HousekeeperBatchLimit struct {
+	// Mode is "tokens" or "messages".
+	Mode  string
+	Limit int
+}
+
+// GuardianV3HousekeeperBatchLimit returns the configured routing batch size.
+// Rust defaults it to 100,000 estimated tokens when the setting is absent.
+func (c *Config) GuardianV3HousekeeperBatchLimit() GuardianV3HousekeeperBatchLimit {
+	defaultLimit := GuardianV3HousekeeperBatchLimit{Mode: "tokens", Limit: 100_000}
+	if c == nil {
+		return defaultLimit
+	}
+	features, ok := c.Values["features"].(map[string]any)
+	if !ok {
+		return defaultLimit
+	}
+	guardianV3, ok := features["guardianv3"].(map[string]any)
+	if !ok {
+		return defaultLimit
+	}
+	housekeeper, ok := guardianV3["housekeeper"].(map[string]any)
+	if !ok {
+		return defaultLimit
+	}
+	table, ok := housekeeper["batch_limit"].(map[string]any)
+	if !ok {
+		return defaultLimit
+	}
+	limit, ok := guardianV3Count(table["limit"], true)
+	if !ok || limit <= 0 {
+		return defaultLimit
+	}
+	mode, _ := table["mode"].(string)
+	if mode != "tokens" && mode != "messages" {
+		return defaultLimit
+	}
+	return GuardianV3HousekeeperBatchLimit{Mode: mode, Limit: int(limit)}
+}
+
+// guardianV3StringSetting reads one string under features.guardianv3.<section>.
+// Project configuration strips these prompts before they reach a Config, so a
+// value here always came from user configuration.
+func guardianV3StringSetting(c *Config, section string, key string) (string, bool) {
+	if c == nil {
+		return "", false
+	}
+	features, ok := c.Values["features"].(map[string]any)
+	if !ok {
+		return "", false
+	}
+	guardianV3, ok := features["guardianv3"].(map[string]any)
+	if !ok {
+		return "", false
+	}
+	nested, ok := guardianV3[section].(map[string]any)
+	if !ok {
+		return "", false
+	}
+	value, ok := nested[key].(string)
 	return value, ok
 }
 
@@ -2222,33 +2705,6 @@ func (c *Config) GuardianV2FreeGuardian() bool {
 	}
 	value, _ := guardianV2["free_guardian"].(bool)
 	return value
-}
-
-func (c *Config) SkillShadowSelectionEnabled() bool {
-	if featureflags.Enabled(c.FeatureSettings(), "skill_search") {
-		return true
-	}
-	if c == nil || c.Values == nil {
-		return false
-	}
-	skills, ok := c.Values["skills"].(map[string]any)
-	if !ok {
-		return false
-	}
-	enabled, ok := skills["shadow_selection_enabled"].(bool)
-	return ok && enabled
-}
-
-func (c *Config) SkillSelectionEnabled() bool {
-	if c == nil || c.Values == nil {
-		return false
-	}
-	skills, ok := c.Values["skills"].(map[string]any)
-	if !ok {
-		return false
-	}
-	enabled, ok := skills["selection_enabled"].(bool)
-	return ok && enabled
 }
 
 // CloudSkillsEnabled reports whether host-supplied cloud skills are discovered
@@ -2471,6 +2927,25 @@ func (c *Config) CodeModeDefaultExecYieldTime() time.Duration {
 	return time.Duration(value) * time.Millisecond
 }
 
+// CodeModeHeartbeatIntervalSeconds mirrors Rust's top-level
+// `[code_mode] heartbeat_interval_s` (#61385): idle seconds between gRPC stream
+// heartbeats, where zero (the default) disables them. The gRPC Transport host
+// applies the interval to idle output and the client ignores liveness frames.
+func (c *Config) CodeModeHeartbeatIntervalSeconds() uint32 {
+	if c == nil || c.Values == nil {
+		return 0
+	}
+	table, ok := c.Values["code_mode"].(map[string]any)
+	if !ok {
+		return 0
+	}
+	seconds, ok := nonNegativeIntFromConfigValue(table["heartbeat_interval_s"])
+	if !ok || uint64(seconds) > math.MaxUint32 {
+		return 0
+	}
+	return uint32(seconds)
+}
+
 // CodeModeExperimentalShowCellOverhead mirrors Rust's
 // `features.code_mode.experimental_show_cell_overhead` (#46288): when enabled,
 // code-mode cell responses report the handler duration, the code-mode host
@@ -2625,6 +3100,9 @@ func (c *Config) FeatureSettingsWithLegacyUsages() (map[string]bool, []featurefl
 			values[key] = value
 		}
 	}
+	// Rust #62690: daemon_updates is a requirements-only gate. User config
+	// cannot opt in or out of it; managed requirements below still can.
+	delete(values, "daemon_updates")
 	if enabled, ok := c.Values["experimental_use_unified_exec_tool"].(bool); ok {
 		values["experimental_use_unified_exec_tool"] = enabled
 	}
@@ -3045,7 +3523,7 @@ func (c *Config) BackgroundTerminalMaxTimeoutMS() uint64 {
 
 // MCPOAuthCredentialsStoreModeValues lists the accepted
 // `mcp_oauth_credentials_store` values (Rust OAuthCredentialsStoreMode).
-var MCPOAuthCredentialsStoreModeValues = []string{"auto", "file", "keyring"}
+var MCPOAuthCredentialsStoreModeValues = []string{"auto", "file", "keyring", "disabled"}
 
 // ValidateMCPOAuthCredentialsStoreMode rejects an unrecognized
 // `mcp_oauth_credentials_store` value, mirroring Rust's enum deserialization,
@@ -3064,7 +3542,7 @@ func ValidateMCPOAuthCredentialsStoreMode(values map[string]any) error {
 			return fmt.Errorf("invalid %s: expected one of %s", key, strings.Join(MCPOAuthCredentialsStoreModeValues, ", "))
 		}
 		switch strings.ToLower(strings.TrimSpace(text)) {
-		case "", "auto", "file", "keyring":
+		case "", "auto", "file", "keyring", "disabled":
 		default:
 			return fmt.Errorf("invalid %s %q; expected one of %s", key, text, strings.Join(MCPOAuthCredentialsStoreModeValues, ", "))
 		}
@@ -3086,6 +3564,8 @@ func (c *Config) MCPOAuthCredentialsStoreMode() string {
 				return "file"
 			case "keyring":
 				return "keyring"
+			case "disabled":
+				return "disabled"
 			case "", "auto":
 				return "auto"
 			}
@@ -3784,6 +4264,27 @@ func sanitizeProjectConfigValues(values map[string]any, broker CredentialBrokerP
 				ignored = append(ignored, "features.multi_agent_v2.message_board_remote")
 			}
 		}
+		// Rust sanitize_project_config (#62372): the Guardian V3 routing and
+		// retrieval prompts and the instruction cap are user settings, so a
+		// project cannot supply them. The per-batch timeout stays project-set.
+		if guardianV3, ok := features["guardianv3"].(map[string]any); ok {
+			if _, ok := guardianV3["max_instruction_tokens"]; ok {
+				delete(guardianV3, "max_instruction_tokens")
+				ignored = append(ignored, "features.guardianv3.max_instruction_tokens")
+			}
+			if housekeeper, ok := guardianV3["housekeeper"].(map[string]any); ok {
+				if _, ok := housekeeper["routing_instructions"]; ok {
+					delete(housekeeper, "routing_instructions")
+					ignored = append(ignored, "features.guardianv3.housekeeper.routing_instructions")
+				}
+			}
+			if reviewer, ok := guardianV3["reviewer"].(map[string]any); ok {
+				if _, ok := reviewer["retrieval_instructions"]; ok {
+					delete(reviewer, "retrieval_instructions")
+					ignored = append(ignored, "features.guardianv3.reviewer.retrieval_instructions")
+				}
+			}
+		}
 		// Rust sanitize_project_config: project configuration cannot change the
 		// system-proxy switches.
 		// Rust sanitize_project_config (config/src/loader/mod.rs:1191-1202)
@@ -3853,6 +4354,9 @@ func sanitizeProjectConfigValues(values map[string]any, broker CredentialBrokerP
 	// increase (#39873): permission-mode cycling shortcuts are session-only and
 	// are stripped from project config.
 	if tui, ok := values["tui"].(map[string]any); ok {
+		// Rust #61211 strips `tui.status_line_provider` from the project layer's
+		// effective values only; the layer keeps the configured choice, so it is
+		// not reported as an unsupported project-local key here.
 		if keymap, ok := tui["keymap"].(map[string]any); ok {
 			if chat, ok := keymap["chat"].(map[string]any); ok {
 				for _, key := range []string{"previous_permission_mode", "next_permission_mode"} {
@@ -3959,9 +4463,12 @@ func applyProfileLayer(codexHome string, values map[string]any, profile string) 
 	if err != nil {
 		return false, nil, err
 	}
+	profileSource := LayerSource{Type: LayerSourceUser, File: profilePath, Profile: stringPtrIfNotEmpty(profile)}
 	if exists {
 		setsBaseURL := configValuePresent(profileValues, "chatgpt_base_url")
-		mergeConfigMaps(values, profileValues)
+		// Rust #61915: an invalid profile selection falls back to the built-in
+		// status line while the layer keeps the configured choice.
+		mergeConfigMaps(values, effectiveStatusLineLayerValues(profileSource, profileValues))
 		return setsBaseURL, profileValues, nil
 	}
 	if legacyProfile, ok, err := legacyProfileValues(values, profile); ok || err != nil {
@@ -3969,7 +4476,7 @@ func applyProfileLayer(codexHome string, values map[string]any, profile string) 
 			return false, nil, err
 		}
 		setsBaseURL := configValuePresent(legacyProfile, "chatgpt_base_url")
-		mergeConfigMaps(values, legacyProfile)
+		mergeConfigMaps(values, effectiveStatusLineLayerValues(LayerSource{Type: LayerSourceUser, File: ConfigPath(codexHome)}, legacyProfile))
 		return setsBaseURL, legacyProfile, nil
 	}
 	return false, nil, fmt.Errorf("profile %q not found", profile)
@@ -4029,18 +4536,25 @@ func normalizeConfigKeyAliasesDeep(value any, path []string) any {
 func mergeConfigMapsAt(dst map[string]any, src map[string]any, path []string) {
 	for key, value := range src {
 		childPath := append(append([]string(nil), path...), key)
-		if _, ok := structuredFeatureName(childPath); ok {
-			// Mirrors Rust merge_toml_values_at_path's multi_agent_v2 handling
-			// (config/src/merge.rs): a legacy boolean toggle converts to an
-			// `enabled` field when merged with a nested table, in either
-			// direction, without discarding nested configuration.
+		// A server and tool identify one provider; a higher layer replaces the
+		// complete identity instead of inheriting half of a lower one (#61211).
+		if isStatusLineProviderPath(childPath) {
+			dst[key] = cloneConfigValue(value)
+			continue
+		}
+		if feature, ok := structuredFeatureName(childPath); ok {
+			// Mirrors Rust merge_toml_values_at_path (config/src/merge.rs): a
+			// legacy boolean toggle converts to the feature's toggle field when
+			// merged with a nested table, in either direction, without
+			// discarding nested configuration.
+			toggleField := featureflags.ToggleField(feature)
 			if baseBool, ok := dst[key].(bool); ok {
 				if _, overlayIsMap := value.(map[string]any); overlayIsMap {
-					dst[key] = map[string]any{"enabled": baseBool}
+					dst[key] = map[string]any{toggleField: baseBool}
 				}
 			} else if baseTable, ok := dst[key].(map[string]any); ok {
 				if overlayBool, ok := value.(bool); ok {
-					baseTable["enabled"] = overlayBool
+					baseTable[toggleField] = overlayBool
 					continue
 				}
 			}
@@ -4097,7 +4611,7 @@ func structuredFeatureName(path []string) (string, bool) {
 		return "", false
 	}
 	switch feature {
-	case "code_mode", "multi_agent_v2", "network_proxy", "sleep_tool":
+	case "code_mode", "multi_agent_v2", "network_proxy", "send_message_to_user_async", "sleep_tool":
 		return feature, true
 	default:
 		return "", false

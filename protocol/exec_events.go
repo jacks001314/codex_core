@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -139,6 +140,7 @@ type ThreadItem struct {
 	Phase    string         `json:"phase,omitempty"`
 	Delivery string         `json:"delivery,omitempty"`
 	ToolName string         `json:"tool_name,omitempty"`
+	Name     string         `json:"name,omitempty"`
 	CallID   string         `json:"call_id,omitempty"`
 	Input    string         `json:"input,omitempty"`
 	Output   string         `json:"output,omitempty"`
@@ -150,17 +152,21 @@ type ThreadItem struct {
 	// Results carries the structured results a web search returned, mirroring
 	// Rust's `WebSearchItem { results }`. The pointer keeps Rust's distinction
 	// between an absent field and a present-but-empty array.
-	Results           *[]any                       `json:"results,omitempty"`
-	Changes           []FileChange                 `json:"changes,omitempty"`
-	Server            string                       `json:"server,omitempty"`
-	Tool              string                       `json:"tool,omitempty"`
-	SenderThreadID    string                       `json:"sender_thread_id,omitempty"`
-	ReceiverThreadIDs *[]string                    `json:"receiver_thread_ids,omitempty"`
-	Prompt            *string                      `json:"prompt,omitempty"`
-	AgentsStates      *map[string]CollabAgentState `json:"agents_states,omitempty"`
-	ActivityKind      string                       `json:"kind,omitempty"`
-	AgentThreadID     string                       `json:"agent_thread_id,omitempty"`
-	AgentPath         string                       `json:"agent_path,omitempty"`
+	Results *[]any       `json:"results,omitempty"`
+	Changes []FileChange `json:"changes,omitempty"`
+	Server  string       `json:"server,omitempty"`
+	Tool    string       `json:"tool,omitempty"`
+	// ServerEnvironmentID is the MCP registration scope a tool call reached
+	// (Rust #61257). It stays nil for local and thread-wide registrations,
+	// which also keeps older records readable.
+	ServerEnvironmentID *string                      `json:"environmentId,omitempty"`
+	SenderThreadID      string                       `json:"sender_thread_id,omitempty"`
+	ReceiverThreadIDs   *[]string                    `json:"receiver_thread_ids,omitempty"`
+	Prompt              *string                      `json:"prompt,omitempty"`
+	AgentsStates        *map[string]CollabAgentState `json:"agents_states,omitempty"`
+	ActivityKind        string                       `json:"kind,omitempty"`
+	AgentThreadID       string                       `json:"agent_thread_id,omitempty"`
+	AgentPath           string                       `json:"agent_path,omitempty"`
 	// Model and ReasoningEffort are the resolved settings of a started sub-agent
 	// activity (Rust #51463); older records and other activity kinds omit them.
 	Model           *string        `json:"model,omitempty"`
@@ -188,10 +194,14 @@ type ThreadItem struct {
 	TransparentBackground *bool            `json:"transparent_background,omitempty"`
 	// GenerationID is the backend-provided image generation identifier
 	// (Rust #57552). It is omitted for older records that predate the field.
-	GenerationID *string        `json:"generation_id,omitempty"`
-	Success      *bool          `json:"success,omitempty"`
-	Items        []TodoItem     `json:"items,omitempty"`
-	Metadata     map[string]any `json:"metadata,omitempty"`
+	GenerationID *string `json:"generation_id,omitempty"`
+	// ImageMetadata carries the per-image backend metadata exposed on
+	// image-generation items (Rust #62871). Empty metadata stays out of the
+	// serialized item.
+	ImageMetadata map[string]any `json:"imageMetadata,omitempty"`
+	Success       *bool          `json:"success,omitempty"`
+	Items         []TodoItem     `json:"items,omitempty"`
+	Metadata      map[string]any `json:"metadata,omitempty"`
 	// ClientID is the app server's echoed clientUserMessageId on a completed
 	// user message (Rust #42451). It lets the TUI acknowledge the exact pending
 	// steer even when several submissions carry identical content. The value is
@@ -320,6 +330,12 @@ func ImageGenerationItem(id string, status string, revisedPrompt string, savedPa
 // ImageGenerationItemWithID builds an image-generation item that also carries
 // the backend-provided generation id (Rust #57552).
 func ImageGenerationItemWithID(id string, status string, revisedPrompt string, savedPath string, transparentBackground *bool, generationID *string) ThreadItem {
+	return ImageGenerationItemWithMetadata(id, status, revisedPrompt, savedPath, transparentBackground, generationID, nil)
+}
+
+// ImageGenerationItemWithMetadata also carries the per-image backend metadata
+// (Rust #62871); empty metadata is omitted from the item and its metadata map.
+func ImageGenerationItemWithMetadata(id string, status string, revisedPrompt string, savedPath string, transparentBackground *bool, generationID *string, imageMetadata map[string]any) ThreadItem {
 	metadata := map[string]any{
 		"status":         status,
 		"revisedPrompt":  revisedPrompt,
@@ -331,6 +347,10 @@ func ImageGenerationItemWithID(id string, status string, revisedPrompt string, s
 		metadata["generationId"] = *generationID
 		metadata["generation_id"] = *generationID
 	}
+	if len(imageMetadata) > 0 {
+		metadata["imageMetadata"] = imageMetadata
+		metadata["image_metadata"] = imageMetadata
+	}
 	return ThreadItem{
 		ID:                    id,
 		Type:                  "imageGeneration",
@@ -339,6 +359,7 @@ func ImageGenerationItemWithID(id string, status string, revisedPrompt string, s
 		SavedPath:             savedPath,
 		TransparentBackground: transparentBackground,
 		GenerationID:          generationID,
+		ImageMetadata:         imageMetadata,
 		Metadata:              metadata,
 	}
 }
@@ -356,6 +377,34 @@ func ToolCallItemWithCallID(id string, callID string, toolName string, input str
 	item := ToolCallItem(id, toolName, input)
 	item.CallID = callID
 	return item
+}
+
+// ToolCallOnlyItem mirrors Rust's minimal ThreadItemDetails::ToolCall { tool },
+// which carries the tool name and no raw inputs or outputs.
+func ToolCallOnlyItem(id string, tool string) ThreadItem {
+	return ThreadItem{
+		ID:   id,
+		Type: "tool_call",
+		Tool: tool,
+	}
+}
+
+// FunctionCallOutputItem mirrors Rust's ThreadItemDetails::FunctionCallOutput
+// { name }: a named function result supplied to the thread, not a new call.
+func FunctionCallOutputItem(id string, name string) ThreadItem {
+	return ThreadItem{
+		ID:   id,
+		Type: "function_call_output",
+		Name: name,
+	}
+}
+
+// HookPromptItem mirrors Rust's unit ThreadItemDetails::HookPrompt variant.
+func HookPromptItem(id string) ThreadItem {
+	return ThreadItem{
+		ID:   id,
+		Type: "hook_prompt",
+	}
 }
 
 func ToolOutputItem(id string, toolName string, output string, success bool) ThreadItem {
@@ -420,6 +469,52 @@ func CollabToolCallItem(id string, collabTool string, senderThreadID string, rec
 		AgentsStates:      &states,
 		Status:            status,
 	}
+}
+
+// CollabWaitCallPolicy reshapes the collected states of a completed wait_agent
+// call like Rust #65287: the call fails when a target errored or is missing, and
+// only the targets the wait actually observed stay in the item, so a rejected
+// target is never listed as a completed agent. The receiver IDs are the sorted
+// keys that remain, which Rust derives from its own retained status map.
+func CollabWaitCallPolicy(status string, states map[string]CollabAgentState) (string, []string) {
+	if !collabStatusKindIs(status, "failed") {
+		for _, state := range states {
+			if collabAgentStatusFailsWait(state.Status) {
+				status = "failed"
+				break
+			}
+		}
+	}
+	receivers := make([]string, 0, len(states))
+	for id, state := range states {
+		if CollabAgentStatusMissing(state.Status) {
+			continue
+		}
+		receivers = append(receivers, id)
+	}
+	sort.Strings(receivers)
+	return status, receivers
+}
+
+// CollabAgentStatusMissing reports whether a collab agent status names a target
+// the wait never observed (Rust `CollabAgentStatus::NotFound`), so a wait row
+// keeps it out of the completed agent list.
+func CollabAgentStatusMissing(status string) bool {
+	return collabStatusKindIs(status, "notfound")
+}
+
+// collabAgentStatusFailsWait mirrors Rust's `wait_tool_call_status`, which fails
+// the call when any collected target errored or was missing.
+func collabAgentStatusFailsWait(status string) bool {
+	return collabStatusKindIs(status, "errored") || CollabAgentStatusMissing(status)
+}
+
+// collabStatusKindIs compares collab statuses ignoring case and separators, so
+// the app server's camelCase vocabulary and the exec/SDK shape agree.
+func collabStatusKindIs(status string, kind string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(status))
+	normalized = strings.NewReplacer("_", "", "-", "").Replace(normalized)
+	return normalized == kind
 }
 
 func SubAgentActivityItem(id string, kind string, agentThreadID string, agentPath string) ThreadItem {
@@ -488,7 +583,12 @@ func WebSearchItemWithResults(id string, query string, action map[string]any, re
 		action = map[string]any{"type": "other"}
 	}
 	return ThreadItem{
-		ID:      id,
+		ID: id,
+		// Rust #66216: the exec item id and the provider's search call id are
+		// distinct fields on the wire. The JSON sink numbers the item
+		// (`item_N`) and keeps this value as `call_id`; a provider that omits
+		// the call id falls back to the raw id.
+		CallID:  id,
 		Type:    "web_search",
 		Query:   query,
 		Action:  cloneAnyMap(action),
@@ -504,23 +604,27 @@ func (i ThreadItem) MarshalJSON() ([]byte, error) {
 			arguments = *i.Arguments
 		}
 		return marshalThreadItemJSON(struct {
-			ID        string         `json:"id"`
-			Type      string         `json:"type"`
-			Server    string         `json:"server"`
-			Tool      string         `json:"tool"`
-			Arguments any            `json:"arguments"`
-			Result    *MCPToolResult `json:"result"`
-			Error     *MCPToolError  `json:"error"`
-			Status    string         `json:"status"`
+			ID     string `json:"id"`
+			Type   string `json:"type"`
+			Server string `json:"server"`
+			Tool   string `json:"tool"`
+			// EnvironmentID identifies the registration scope of the call
+			// (Rust #61257); omitempty keeps local registrations unchanged.
+			EnvironmentID *string        `json:"environmentId,omitempty"`
+			Arguments     any            `json:"arguments"`
+			Result        *MCPToolResult `json:"result"`
+			Error         *MCPToolError  `json:"error"`
+			Status        string         `json:"status"`
 		}{
-			ID:        i.ID,
-			Type:      i.Type,
-			Server:    i.Server,
-			Tool:      i.Tool,
-			Arguments: arguments,
-			Result:    i.Result,
-			Error:     i.CallError,
-			Status:    i.Status,
+			ID:            i.ID,
+			Type:          i.Type,
+			Server:        i.Server,
+			Tool:          i.Tool,
+			EnvironmentID: i.ServerEnvironmentID,
+			Arguments:     arguments,
+			Result:        i.Result,
+			Error:         i.CallError,
+			Status:        i.Status,
 		})
 	case "collab_tool_call":
 		receivers := []string{}
@@ -552,6 +656,33 @@ func (i ThreadItem) MarshalJSON() ([]byte, error) {
 			Prompt:            cloneStringPointer(i.Prompt),
 			AgentsStates:      states,
 			Status:            i.Status,
+		})
+	case "web_search":
+		// Rust #66216: `id` is the exec item id and `call_id` is the provider's
+		// search call id. Keeping them apart stops the JSON encoder from
+		// emitting duplicate `id` keys for started and completed events.
+		var results any
+		if i.Results != nil {
+			results = *i.Results
+		}
+		callID := i.CallID
+		if callID == "" {
+			callID = i.ID
+		}
+		return marshalThreadItemJSON(struct {
+			ID      string         `json:"id"`
+			Type    string         `json:"type"`
+			CallID  string         `json:"call_id"`
+			Query   string         `json:"query"`
+			Action  map[string]any `json:"action"`
+			Results any            `json:"results,omitempty"`
+		}{
+			ID:      i.ID,
+			Type:    i.Type,
+			CallID:  callID,
+			Query:   i.Query,
+			Action:  cloneAnyMap(i.Action),
+			Results: results,
 		})
 	default:
 		type threadItemAlias ThreadItem

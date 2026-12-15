@@ -70,20 +70,21 @@ type CodexTurnEventParams struct {
 	// default-off `critical_path_timing` feature produced a frozen dependency
 	// path (Rust #57201/#57209). Missing capture never becomes a zero
 	// measurement.
-	CriticalPathStatus             string  `json:"critical_path_status"`
-	CriticalPathDurationMS         *uint64 `json:"critical_path_duration_ms"`
-	CriticalPathInferenceMS        *uint64 `json:"critical_path_inference_ms"`
-	CriticalPathSamplingMS         *uint64 `json:"critical_path_sampling_ms"`
-	CriticalPathCompactionMS       *uint64 `json:"critical_path_compaction_ms"`
-	CriticalPathAutoReview         *uint64 `json:"critical_path_auto_review_ms"`
-	CriticalPathAutoReviewOverhead *uint64 `json:"critical_path_auto_review_overhead_ms"`
-	CriticalPathUserWaitMS         *uint64 `json:"critical_path_user_wait_ms"`
-	CriticalPathToolsMS            *uint64 `json:"critical_path_tools_ms"`
-	CriticalPathOverheadMS         *uint64 `json:"critical_path_overhead_ms"`
-	CriticalPathUnknownMS          *uint64 `json:"critical_path_unknown_ms"`
-	ThreadID                       string  `json:"thread_id"`
-	SessionID                      string  `json:"session_id"`
-	TurnID                         string  `json:"turn_id"`
+	CriticalPathStatus             string   `json:"critical_path_status"`
+	CriticalPathDurationMS         *uint64  `json:"critical_path_duration_ms"`
+	CriticalPathInferenceMS        *uint64  `json:"critical_path_inference_ms"`
+	CriticalPathSamplingMS         *uint64  `json:"critical_path_sampling_ms"`
+	CriticalPathCompactionMS       *uint64  `json:"critical_path_compaction_ms"`
+	CriticalPathAutoReview         *uint64  `json:"critical_path_auto_review_ms"`
+	CriticalPathAutoReviewOverhead *uint64  `json:"critical_path_auto_review_overhead_ms"`
+	CriticalPathUserWaitMS         *uint64  `json:"critical_path_user_wait_ms"`
+	CriticalPathToolsMS            *uint64  `json:"critical_path_tools_ms"`
+	CriticalPathOverheadMS         *uint64  `json:"critical_path_overhead_ms"`
+	CriticalPathUnknownMS          *uint64  `json:"critical_path_unknown_ms"`
+	CriticalPathIncompleteReasons  []string `json:"critical_path_incomplete_reasons,omitempty"`
+	ThreadID                       string   `json:"thread_id"`
+	SessionID                      string   `json:"session_id"`
+	TurnID                         string   `json:"turn_id"`
 	// VoiceSessionID attributes this turn to a realtime voice session when the
 	// turn was started or steered by one (Rust #46058).
 	VoiceSessionID *string `json:"voice_session_id"`
@@ -123,31 +124,38 @@ type CodexTurnEventParams struct {
 	ExplicitClientInterruptRequestedAtMS *uint64                      `json:"explicit_client_interrupt_requested_at_ms"`
 	TurnError                            any                          `json:"turn_error"`
 	CodexErrorKind                       *string                      `json:"codex_error_kind"`
-	CodexErrorHTTPStatusCode             *uint16                      `json:"codex_error_http_status_code"`
-	UsageLimitWindowMinutes              *uint16                      `json:"usage_limit_window_minutes"`
-	SteerCount                           *int                         `json:"steer_count"`
-	RunningBackgroundProcessCount        *int                         `json:"running_background_process_count"`
-	TotalToolCallCount                   *int                         `json:"total_tool_call_count"`
-	ShellCommandCount                    *int                         `json:"shell_command_count"`
-	FileChangeCount                      *int                         `json:"file_change_count"`
-	MCPToolCallCount                     *int                         `json:"mcp_tool_call_count"`
-	DynamicToolCallCount                 *int                         `json:"dynamic_tool_call_count"`
-	SubagentToolCallCount                *int                         `json:"subagent_tool_call_count"`
-	WebSearchCount                       *int                         `json:"web_search_count"`
-	ImageGenerationCount                 *int                         `json:"image_generation_count"`
-	InputTokens                          *int64                       `json:"input_tokens"`
-	CachedInputTokens                    *int64                       `json:"cached_input_tokens"`
-	CacheWriteInputTokens                *int64                       `json:"cache_write_input_tokens"`
-	OutputTokens                         *int64                       `json:"output_tokens"`
-	ReasoningOutputTokens                *int64                       `json:"reasoning_output_tokens"`
-	TotalTokens                          *int64                       `json:"total_tokens"`
-	BeforeFirstSamplingMS                uint64                       `json:"before_first_sampling_ms"`
-	SamplingMS                           uint64                       `json:"sampling_ms"`
-	BetweenSamplingOverheadMS            uint64                       `json:"between_sampling_overhead_ms"`
-	ToolBlockingMS                       uint64                       `json:"tool_blocking_ms"`
-	AfterLastSamplingMS                  uint64                       `json:"after_last_sampling_ms"`
-	SamplingRequestCount                 uint32                       `json:"sampling_request_count"`
-	SamplingRetryCount                   uint32                       `json:"sampling_retry_count"`
+	// CodexErrorSubreason is the producer-supplied diagnostic reason, recorded
+	// only when it explains the turn's terminal failure (Rust #65356).
+	CodexErrorSubreason      *string `json:"codex_error_subreason"`
+	CodexErrorHTTPStatusCode *uint16 `json:"codex_error_http_status_code"`
+	UsageLimitWindowMinutes  *uint16 `json:"usage_limit_window_minutes"`
+	SteerCount               *int    `json:"steer_count"`
+	// UsedDictation is true when any accepted input used dictation. False is
+	// reported only when every accepted input has known, non-dictation
+	// provenance; nil means unknown (Rust #61215).
+	UsedDictation                 *bool  `json:"used_dictation,omitempty"`
+	RunningBackgroundProcessCount *int   `json:"running_background_process_count"`
+	TotalToolCallCount            *int   `json:"total_tool_call_count"`
+	ShellCommandCount             *int   `json:"shell_command_count"`
+	FileChangeCount               *int   `json:"file_change_count"`
+	MCPToolCallCount              *int   `json:"mcp_tool_call_count"`
+	DynamicToolCallCount          *int   `json:"dynamic_tool_call_count"`
+	SubagentToolCallCount         *int   `json:"subagent_tool_call_count"`
+	WebSearchCount                *int   `json:"web_search_count"`
+	ImageGenerationCount          *int   `json:"image_generation_count"`
+	InputTokens                   *int64 `json:"input_tokens"`
+	CachedInputTokens             *int64 `json:"cached_input_tokens"`
+	CacheWriteInputTokens         *int64 `json:"cache_write_input_tokens"`
+	OutputTokens                  *int64 `json:"output_tokens"`
+	ReasoningOutputTokens         *int64 `json:"reasoning_output_tokens"`
+	TotalTokens                   *int64 `json:"total_tokens"`
+	BeforeFirstSamplingMS         uint64 `json:"before_first_sampling_ms"`
+	SamplingMS                    uint64 `json:"sampling_ms"`
+	BetweenSamplingOverheadMS     uint64 `json:"between_sampling_overhead_ms"`
+	ToolBlockingMS                uint64 `json:"tool_blocking_ms"`
+	AfterLastSamplingMS           uint64 `json:"after_last_sampling_ms"`
+	SamplingRequestCount          uint32 `json:"sampling_request_count"`
+	SamplingRetryCount            uint32 `json:"sampling_retry_count"`
 	// ToolsChangeCount is the number of sampling requests in the turn whose full
 	// model-visible tool list differed from the previous request's list
 	// (Rust #50964 `CodexTurnEventParams::tools_change_count`).
@@ -200,9 +208,11 @@ type CodexTurnEventInput struct {
 	ExplicitClientInterruptRequestedAtMS *uint64
 	TurnError                            any
 	CodexErrorKind                       *string
+	CodexErrorSubreason                  *string
 	CodexErrorHTTPStatusCode             *uint16
 	UsageLimitWindowMinutes              *uint16
 	SteerCount                           *int
+	UsedDictation                        *bool
 	RunningBackgroundProcessCount        *int
 	ToolCounts                           *CodexTurnToolCounts
 	TokenUsage                           *CodexTurnTokenUsage
@@ -255,6 +265,9 @@ type CodexTurnTimingProfile struct {
 type CodexTurnCriticalPath struct {
 	Status    string
 	Durations *CodexTurnCriticalPathDurations
+	// IncompleteReasons explains an incomplete capture (Rust #62357). It is
+	// empty for disabled or complete captures.
+	IncompleteReasons []string
 }
 
 // CodexTurnCriticalPathDurations holds exclusive category totals over the turn
@@ -334,9 +347,11 @@ func NewCodexTurnEvent(input CodexTurnEventInput) CodexTurnEventRequest {
 			ExplicitClientInterruptRequestedAtMS: input.ExplicitClientInterruptRequestedAtMS,
 			TurnError:                            input.TurnError,
 			CodexErrorKind:                       input.CodexErrorKind,
+			CodexErrorSubreason:                  input.CodexErrorSubreason,
 			CodexErrorHTTPStatusCode:             input.CodexErrorHTTPStatusCode,
 			UsageLimitWindowMinutes:              input.UsageLimitWindowMinutes,
 			SteerCount:                           input.SteerCount,
+			UsedDictation:                        input.UsedDictation,
 			RunningBackgroundProcessCount:        input.RunningBackgroundProcessCount,
 			TotalToolCallCount:                   toolCountPtr(input.ToolCounts, func(c CodexTurnToolCounts) int { return c.Total }),
 			ShellCommandCount:                    toolCountPtr(input.ToolCounts, func(c CodexTurnToolCounts) int { return c.ShellCommand }),
@@ -371,6 +386,7 @@ func NewCodexTurnEvent(input CodexTurnEventInput) CodexTurnEventRequest {
 			CriticalPathToolsMS:                  criticalPathDuration(input.TimingProfile.CriticalPath, func(value CodexTurnCriticalPathDurations) uint64 { return value.ToolsMS }),
 			CriticalPathOverheadMS:               criticalPathDuration(input.TimingProfile.CriticalPath, func(value CodexTurnCriticalPathDurations) uint64 { return value.OverheadMS }),
 			CriticalPathUnknownMS:                criticalPathDuration(input.TimingProfile.CriticalPath, func(value CodexTurnCriticalPathDurations) uint64 { return value.UnknownMS }),
+			CriticalPathIncompleteReasons:        criticalPathIncompleteReasons(input.TimingProfile.CriticalPath),
 			DurationMS:                           input.DurationMS,
 			StartedAt:                            input.StartedAt,
 			CompletedAt:                          input.CompletedAt,
@@ -387,6 +403,15 @@ func criticalPathStatus(path CodexTurnCriticalPath) string {
 	default:
 		return CodexTurnCriticalPathStatusDisabled
 	}
+}
+
+// criticalPathIncompleteReasons reports deduplicated capture failures only for
+// an incomplete path (Rust #62357).
+func criticalPathIncompleteReasons(path CodexTurnCriticalPath) []string {
+	if path.Status != CodexTurnCriticalPathStatusIncomplete || len(path.IncompleteReasons) == 0 {
+		return nil
+	}
+	return append([]string(nil), path.IncompleteReasons...)
 }
 
 func criticalPathOptionalDuration(path CodexTurnCriticalPath, value func(CodexTurnCriticalPathDurations) *uint64) *uint64 {

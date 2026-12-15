@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 )
@@ -17,6 +18,18 @@ type HookToolName struct {
 type PreToolUsePayload struct {
 	ToolName  *HookToolName
 	ToolInput any
+	// ParentToolUseID links a nested tool hook to the outer call that caused
+	// it, such as the exec_command that carried an intercepted apply_patch
+	// (Rust #65077 `parent_tool_use_id`).
+	ParentToolUseID string
+	// ReviewOnly marks a recorded Guardian review, where hooks may block or
+	// rewrite but hook-provided context is never published or executed
+	// (Rust #65077 `review_only`).
+	ReviewOnly bool
+	// ToolTargetIsRemote reports whether the target filesystem is not the
+	// hook process's own. False confirms a command hook shares the target
+	// filesystem; nil leaves ownership unknown (Rust #65077).
+	ToolTargetIsRemote *bool
 	// TargetEnvironments is the internal hook-dispatch scope for one call: the
 	// execution environments the call resolves to before it runs (Rust
 	// `ToolInvocation::environments.hook_ids()`). It is not part of the hook
@@ -56,6 +69,11 @@ type McpToolContext struct {
 	Connector  string        `json:"connector,omitempty"`
 	PluginID   string        `json:"pluginId,omitempty"`
 	Source     McpToolSource `json:"source,omitempty"`
+	// InvocationID and NativeRealtimeOrigin carry the invocation that issued the
+	// call plus the input origin its sampling step froze (Rust #65370). Both stay
+	// in memory: they never reach hook input, the model, or connector requests.
+	InvocationID         string                `json:"-"`
+	NativeRealtimeOrigin *NativeRealtimeOrigin `json:"-"`
 }
 
 type PostToolUsePayload struct {
@@ -63,6 +81,10 @@ type PostToolUsePayload struct {
 	ToolUseID    string
 	ToolInput    any
 	ToolResponse any
+	// ParentToolUseID mirrors PreToolUsePayload.ParentToolUseID.
+	ParentToolUseID string
+	// ToolTargetIsRemote mirrors PreToolUsePayload.ToolTargetIsRemote.
+	ToolTargetIsRemote *bool
 	// TargetEnvironments mirrors PreToolUsePayload.TargetEnvironments. Rust
 	// captures the call's environments before PreToolUse and reuses them after
 	// the tool runs, so an input rewrite cannot retarget the hooks.
@@ -92,6 +114,31 @@ type PostToolUseHookOutcome struct {
 type HookRunner interface {
 	RunPreToolUse(ctx context.Context, invocation *Invocation, payload *PreToolUsePayload) (*PreToolUseHookOutcome, error)
 	RunPostToolUse(ctx context.Context, invocation *Invocation, payload *PostToolUsePayload) (*PostToolUseHookOutcome, error)
+}
+
+// hookRunnerContextKey carries the turn's hook runner to executors that run a
+// nested tool on the invocation's behalf, such as an intercepted apply_patch
+// inside exec_command (Rust #65077 gives the interception the session's hook
+// runtime for the same purpose).
+type hookRunnerContextKey struct{}
+
+// WithHookRunner attaches the hook runner that dispatch is using for this
+// call so a nested tool can run its own pre/post hooks.
+func WithHookRunner(ctx context.Context, runner HookRunner) context.Context {
+	if ctx == nil || runner == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, hookRunnerContextKey{}, runner)
+}
+
+// HookRunnerFromContext returns the hook runner dispatch attached to ctx, or
+// nil when hooks are not configured for this call.
+func HookRunnerFromContext(ctx context.Context) HookRunner {
+	if ctx == nil {
+		return nil
+	}
+	runner, _ := ctx.Value(hookRunnerContextKey{}).(HookRunner)
+	return runner
 }
 
 // runCancellableStep waits for one dispatch step while keeping cancellation
@@ -135,6 +182,25 @@ type PostToolUsePayloadProvider interface {
 	PostToolUsePayload(invocation *Invocation, output *Output) (*PostToolUsePayload, bool)
 }
 
+// PostToolUseMatcher is implemented by hook runners that can report whether any
+// enabled PostToolUse hook matches a call before its payload is built. Dispatch
+// skips the payload for an unmatched call so a large output is never converted
+// into hook input (Rust #65714 `has_post_tool_use_match`).
+type PostToolUseMatcher interface {
+	MatchesPostToolUse(invocation *Invocation, toolName *HookToolName, targetEnvironments []string) bool
+}
+
+// BlockingPreToolUseMatcher is implemented by hook runners that can report
+// whether any enabled PreToolUse hook matching these hook tool names can still
+// block or rewrite the call (Rust #66517 `Hooks::has_blocking_pre_tool_use`).
+// Names are hook identities, so they include the matcher aliases a
+// configuration may select instead of the canonical name. Code Mode records
+// nested calls while a synchronous hook may be deciding, so the recorder
+// withholds their arguments from model metadata whenever such a hook matches.
+type BlockingPreToolUseMatcher interface {
+	MatchesBlockingPreToolUse(toolNames []string, targetEnvironments []string) bool
+}
+
 // HookEnvironmentSelector is implemented by tool executors that can name the
 // execution environments a call targets before it runs (Rust
 // `Tool::environments_for_input` and `Tool::live_environment_resolver`). The
@@ -158,7 +224,7 @@ func (r *Router) DispatchWithHooks(ctx context.Context, invocation *Invocation, 
 // executes it, invoking onStarted (when non-nil) after pre-tool hooks complete
 // and before the executor runs (Rust #38568). The callback receives the
 // possibly hook-rewritten invocation, mirroring Rust's tool lifecycle ordering.
-func (r *Router) DispatchWithHooksAfterPreHooks(ctx context.Context, invocation *Invocation, hooks HookRunner, onStarted func(*Invocation)) (*Output, error) {
+func (r *Router) DispatchWithHooksAfterPreHooks(ctx context.Context, invocation *Invocation, hooks HookRunner, onStarted func(*Invocation)) (output *Output, err error) {
 	if hooks == nil {
 		if onStarted != nil {
 			onStarted(invocation)
@@ -175,6 +241,7 @@ func (r *Router) DispatchWithHooksAfterPreHooks(ctx context.Context, invocation 
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrToolNotFound, invocation.ToolName.Key())
 	}
+	defer func() { ObserveSendFailure(ctx, executor, err) }()
 	select {
 	case <-ctx.Done():
 		return nil, ErrToolCancelled
@@ -182,6 +249,7 @@ func (r *Router) DispatchWithHooksAfterPreHooks(ctx context.Context, invocation 
 	}
 
 	current := cloneInvocation(invocation)
+	ctx = WithHookRunner(ctx, hooks)
 	// Rust resolves the invocation's environments before PreToolUse and keeps
 	// them for PostToolUse, so hook scoping is stable across input rewrites.
 	targetEnvironments := hookTargetEnvironments(executor, current)
@@ -200,7 +268,7 @@ func (r *Router) DispatchWithHooksAfterPreHooks(ctx context.Context, invocation 
 			return nil, Fatal(hookFatalMessage("PreToolUse", outcome.FatalReason))
 		}
 		if outcome != nil && outcome.Blocked {
-			return nil, RespondToModel(preToolUseBlockMessage(current, outcome.BlockReason))
+			return nil, RespondToModel(preToolUseBlockMessage(payload.ToolName, outcome.BlockReason))
 		}
 		if outcome != nil && len(outcome.AdditionalContexts) > 0 {
 			appendInvocationHookContexts(current, outcome.AdditionalContexts)
@@ -209,6 +277,13 @@ func (r *Router) DispatchWithHooksAfterPreHooks(ctx context.Context, invocation 
 			updated, err := updatedHookInvocation(executor, current, outcome.UpdatedInput)
 			if err != nil {
 				return nil, err
+			}
+			// Rust #64810: an identical rewrite preserves normal review behavior,
+			// while a changed payload marks the call so a risk score for its id no
+			// longer describes the action being reviewed.
+			if !sameToolPayload(updated.Payload, current.Payload) {
+				updated.HookRewroteInput = true
+				ctx = WithHookRewroteInput(ctx)
 			}
 			current = updated
 		}
@@ -222,14 +297,14 @@ func (r *Router) DispatchWithHooksAfterPreHooks(ctx context.Context, invocation 
 	if onStarted != nil {
 		onStarted(current)
 	}
-	output, err := executor.Execute(ctx, current)
+	output, err = executor.Execute(ctx, current)
 	if err != nil {
 		return nil, err
 	}
 	output = normalizeOutput(current, output, r.now)
 
 	if output.Success {
-		if payload, ok := postToolUsePayload(executor, current, output); ok {
+		if payload, ok := postToolUsePayload(executor, current, output, hooks); ok {
 			// Capture confirmed messaging text from the post-hook input. The
 			// pre-tool rewrite is already reflected in current's arguments, and
 			// the result must not be recorded before the tool succeeds.
@@ -297,6 +372,21 @@ func hookTargetEnvironments(executor Executor, invocation *Invocation) []string 
 	return targets
 }
 
+// HookTargetEnvironments names the hook scope of one call before it is
+// dispatched (Rust `ToolInvocation::environments.hook_ids()`). The executed
+// tool-call recorder uses it so a nested Code Mode call consults exactly the
+// hooks dispatch would consult for the same call.
+func (r *Router) HookTargetEnvironments(invocation *Invocation) []string {
+	if r == nil || invocation == nil {
+		return nil
+	}
+	executor, ok := r.registry.Lookup(invocation.ToolName)
+	if !ok {
+		return nil
+	}
+	return hookTargetEnvironments(executor, invocation)
+}
+
 func preToolUsePayload(executor Executor, invocation *Invocation) (*PreToolUsePayload, bool) {
 	if provider, ok := executor.(PreToolUsePayloadProvider); ok {
 		return provider.PreToolUsePayload(invocation)
@@ -310,15 +400,22 @@ func preToolUsePayload(executor Executor, invocation *Invocation) (*PreToolUsePa
 	}, true
 }
 
-func postToolUsePayload(executor Executor, invocation *Invocation, output *Output) (*PostToolUsePayload, bool) {
+func postToolUsePayload(executor Executor, invocation *Invocation, output *Output, hooks HookRunner) (*PostToolUsePayload, bool) {
 	if provider, ok := executor.(PostToolUsePayloadProvider); ok {
 		return provider.PostToolUsePayload(invocation, output)
 	}
-	if invocation == nil || output == nil || invocation.Payload.Kind != PayloadFunction {
+	// Rust #65714: the default implementation only builds a payload for a
+	// successful function call whose tool has a matching PostToolUse hook.
+	if invocation == nil || output == nil || !output.Success || invocation.Payload.Kind != PayloadFunction {
+		return nil, false
+	}
+	toolName := hookToolName(invocation.ToolName)
+	if matcher, ok := hooks.(PostToolUseMatcher); ok &&
+		!matcher.MatchesPostToolUse(invocation, toolName, hookTargetEnvironments(executor, invocation)) {
 		return nil, false
 	}
 	return &PostToolUsePayload{
-		ToolName:     hookToolName(invocation.ToolName),
+		ToolName:     toolName,
 		ToolUseID:    firstNonEmptyString(output.CallID, invocation.CallID),
 		ToolInput:    functionHookInput(invocation.Payload.Arguments),
 		ToolResponse: outputHookResponse(output),
@@ -341,6 +438,13 @@ func updatedHookInvocation(executor Executor, invocation *Invocation, updatedInp
 	return updated, nil
 }
 
+func sameToolPayload(left, right Payload) bool {
+	return left.Kind == right.Kind &&
+		left.Arguments == right.Arguments &&
+		left.Input == right.Input &&
+		reflect.DeepEqual(left.Search, right.Search)
+}
+
 func normalizeOutput(invocation *Invocation, output *Output, now func() time.Time) *Output {
 	if output == nil {
 		output = &Output{Success: true}
@@ -359,6 +463,12 @@ func normalizeOutput(invocation *Invocation, output *Output, now func() time.Tim
 }
 
 func hookToolName(name ToolName) *HookToolName {
+	// Rust #67955 keeps a built-in's hook identity when it moves out of the default
+	// namespace: a resource helper grouped under `mcp_utils` still matches hooks
+	// written for `list_mcp_resources`.
+	if IsNamespacedMCPResourceTool(name) {
+		return &HookToolName{Name: name.Name}
+	}
 	return &HookToolName{Name: name.Key()}
 }
 
@@ -467,29 +577,31 @@ func appendStringContextValue(existing any, values []string) []string {
 	return out
 }
 
-func preToolUseBlockMessage(invocation *Invocation, reason string) string {
+func preToolUseBlockMessage(toolName *HookToolName, reason string) string {
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
 		reason = "blocked by hook"
 	}
-	toolName := ""
-	if invocation != nil {
-		toolName = invocation.ToolName.Key()
-		if input, ok := functionHookInput(invocation.Payload.Arguments).(map[string]any); ok {
-			if command, ok := input["command"].(string); ok && strings.TrimSpace(command) != "" {
-				return fmt.Sprintf("Command blocked by PreToolUse hook: %s. Command: %s", reason, command)
-			}
-		}
+	name := ""
+	if toolName != nil {
+		name = toolName.Name
 	}
-	return fmt.Sprintf("Tool call blocked by PreToolUse hook: %s. Tool: %s", reason, toolName)
+	// Rust #66517: a denied shell or patch hook no longer echoes the blocked
+	// input, which already travels with the call the model issued.
+	if name == BashHookName || name == DefaultApplyPatchToolName {
+		return fmt.Sprintf("Command blocked by PreToolUse hook: %s", reason)
+	}
+	return fmt.Sprintf("Tool call blocked by PreToolUse hook: %s. Tool: %s", reason, name)
 }
 
 // PreToolUseBlockMessage exposes the model-facing rejection a blocked
 // pre-tool-use hook produces. Shared by the live dispatch path and direct
 // Guardian review, which applies the same hooks before checking approval
-// policy (Rust #58357/#58368 `apply_pre_tool_use`).
-func PreToolUseBlockMessage(invocation *Invocation, reason string) string {
-	return preToolUseBlockMessage(invocation, reason)
+// policy (Rust #58357/#58368 `apply_pre_tool_use`). Callers pass the call's hook
+// identity, which differs from its Responses API name for shell and patch
+// tools.
+func PreToolUseBlockMessage(toolName *HookToolName, reason string) string {
+	return preToolUseBlockMessage(toolName, reason)
 }
 
 // PreToolUseStoppedMessage exposes the fatal pre-tool-use hook message.

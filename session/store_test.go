@@ -417,6 +417,13 @@ func TestStoreArchiveUnarchiveAndList(t *testing.T) {
 func TestStoreListFiltersSortsAndPages(t *testing.T) {
 	store := NewStore(t.TempDir())
 	now := fixedTime()
+	// An existing directory lets the cwd filter exercise Rust's
+	// paths_match_after_normalization (canonicalization) instead of the
+	// direct-equality fallback used for missing paths.
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "nested"), 0o755); err != nil {
+		t.Fatalf("MkdirAll(nested) error = %v", err)
+	}
 	fixtures := []*Record{
 		{
 			ID:        "thread-1",
@@ -425,7 +432,7 @@ func TestStoreListFiltersSortsAndPages(t *testing.T) {
 			CreatedAt: now,
 			UpdatedAt: now,
 			RecencyAt: now,
-			Metadata:  Metadata{CWD: "/repo", ModelProvider: "openai", Source: "cli"},
+			Metadata:  Metadata{CWD: root, ModelProvider: "openai", Source: "cli"},
 		},
 		{
 			ID:        "thread-2",
@@ -483,7 +490,7 @@ func TestStoreListFiltersSortsAndPages(t *testing.T) {
 	filtered, err := store.List(ListOptions{
 		Archived:       false,
 		ModelProviders: []string{"openai"},
-		CWDs:           []string{"/repo"},
+		CWDs:           []string{root},
 		Sources:        []string{"cli"},
 	})
 	if err != nil {
@@ -494,7 +501,7 @@ func TestStoreListFiltersSortsAndPages(t *testing.T) {
 	}
 	normalizedCWD, err := store.List(ListOptions{
 		Archived: false,
-		CWDs:     []string{filepath.Join("/repo", "nested", "..")},
+		CWDs:     []string{root + string(os.PathSeparator) + "nested" + string(os.PathSeparator) + ".."},
 		Sources:  []string{"cli"},
 	})
 	if err != nil {
@@ -631,6 +638,73 @@ func TestStoreForkUsesExplicitSessionID(t *testing.T) {
 	}
 }
 
+// TestStorePreparedForkCarriesLastInheritedTurnLikeRust mirrors Rust #65111: a
+// prepared fork resolves the boundary turn while preparing history and forwards
+// it to child creation, so the store never has to resolve it twice.
+func TestStorePreparedForkCarriesLastInheritedTurnLikeRust(t *testing.T) {
+	store := NewStore(t.TempDir())
+	now := fixedTime()
+	source := &Record{
+		ID:        "source",
+		SessionID: "session-1",
+		CreatedAt: now,
+		UpdatedAt: now,
+		RecencyAt: now,
+		Metadata: Metadata{RolloutTurns: []TurnSnapshot{
+			{ID: "turn-1", Status: "completed"},
+			{ID: "turn-2", Status: "completed"},
+		}},
+		Items: []Item{
+			{ID: "item-1", Type: "user_message", Role: "user", Text: "one", CreatedAt: now, Metadata: map[string]any{"turnId": "turn-1"}},
+			{ID: "item-2", Type: "agent_message", Role: "assistant", Text: "two", CreatedAt: now, Metadata: map[string]any{"turnId": "turn-2"}},
+		},
+	}
+	if err := store.Save(source); err != nil {
+		t.Fatalf("Save() error = %v", err)
+	}
+
+	prepared, err := store.PrepareFork(source, PrepareForkParams{
+		Boundary: ForkBoundary{Kind: ForkBoundaryThroughTurn, TurnID: "turn-1"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareFork(through turn-1) error = %v", err)
+	}
+	if prepared.LastInheritedTurnID != "turn-1" {
+		t.Fatalf("prepared LastInheritedTurnID = %q, want turn-1", prepared.LastInheritedTurnID)
+	}
+	child, err := store.FinalizePreparedFork(source, prepared, ForkOptions{NewID: "child", Mode: ForkAll, Now: now.Add(time.Hour)})
+	if err != nil {
+		t.Fatalf("FinalizePreparedFork() error = %v", err)
+	}
+	if got := child.Metadata.Extra["last_inherited_turn_id"]; got != "turn-1" {
+		t.Fatalf("child last_inherited_turn_id = %#v, want turn-1", got)
+	}
+	reloaded, err := store.Load("child")
+	if err != nil {
+		t.Fatalf("Load(child) error = %v", err)
+	}
+	if got := reloaded.Metadata.Extra["last_inherited_turn_id"]; got != "turn-1" {
+		t.Fatalf("persisted last_inherited_turn_id = %#v, want turn-1", got)
+	}
+
+	before, err := store.PrepareFork(source, PrepareForkParams{
+		Boundary: ForkBoundary{Kind: ForkBoundaryBeforeTurn, TurnID: "turn-2"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareFork(before turn-2) error = %v", err)
+	}
+	if before.LastInheritedTurnID != "turn-1" {
+		t.Fatalf("before-turn boundary = %q, want turn-1", before.LastInheritedTurnID)
+	}
+	latest, err := store.PrepareFork(source, PrepareForkParams{})
+	if err != nil {
+		t.Fatalf("PrepareFork(latest) error = %v", err)
+	}
+	if latest.LastInheritedTurnID != "turn-2" {
+		t.Fatalf("latest boundary = %q, want turn-2", latest.LastInheritedTurnID)
+	}
+}
+
 func TestStoreForkRecordDoesNotRequirePersistedSource(t *testing.T) {
 	store := NewStore(t.TempDir())
 	source := &Record{
@@ -652,6 +726,28 @@ func TestStoreForkRecordDoesNotRequirePersistedSource(t *testing.T) {
 	}
 	if _, err := store.Load("fork"); err != nil {
 		t.Fatalf("Load(fork) error = %v", err)
+	}
+}
+
+func TestStoreReadMetadataStopsBeforeLargeHistory(t *testing.T) {
+	store := NewStore(t.TempDir())
+	path, err := store.Path("metadata-only")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"id":"metadata-only","session_id":"root-session","archived":false,"created_at":"2026-12-02T00:00:00Z","updated_at":"2026-12-02T00:00:00Z","recency_at":"2026-12-02T00:00:00Z","metadata":{"history_mode":"paginated","instructions":"keep policy"},"items":[{malformed-history]}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	record, err := store.ReadMetadata("metadata-only", true)
+	if err != nil {
+		t.Fatalf("ReadMetadata() error = %v", err)
+	}
+	if record.SessionID != "root-session" || record.Metadata.Instructions != "keep policy" || record.Metadata.HistoryMode != "paginated" {
+		t.Fatalf("ReadMetadata() = %#v", record)
+	}
+	if _, err := store.Read("metadata-only", true, true); err == nil {
+		t.Fatal("Read() accepted malformed history; metadata test did not exercise the bounded path")
 	}
 }
 

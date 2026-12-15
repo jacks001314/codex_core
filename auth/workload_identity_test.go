@@ -67,6 +67,48 @@ func TestWorkloadIdentityExchangeForwardsWorkloadIdentityContext(t *testing.T) {
 	}
 }
 
+// TestWorkloadIdentityExchangeClassifiesTLSFailuresLikeRust covers Rust #65145: a
+// failed secure connection tells the operator to check the trusted CA
+// certificates while timeouts stay a generic unavailable exchange, and both
+// remain transient.
+func TestWorkloadIdentityExchangeClassifiesTLSFailuresLikeRust(t *testing.T) {
+	tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer tlsServer.Close()
+	config, err := NewWorkloadIdentityConfig("rule-1", writeAssertion(t), "")
+	if err != nil {
+		t.Fatalf("NewWorkloadIdentityConfig() error = %v", err)
+	}
+	// The default client does not trust the test server's own certificate.
+	exchange, err := NewWorkloadIdentityExchange(config, tlsServer.URL, &http.Client{Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("NewWorkloadIdentityExchange() error = %v", err)
+	}
+	_, err = exchange.Resolve(context.Background())
+	want := "Could not establish a secure connection for workload identity sign-in. Check the trusted CA certificates on this host or container."
+	if err == nil || err.Error() != want {
+		t.Fatalf("TLS failure = %v, want %q", err, want)
+	}
+	if !workloadErrorIsTransient(err) {
+		t.Fatal("a TLS failure must stay transient")
+	}
+
+	slowServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+	}))
+	defer slowServer.Close()
+	timeoutExchange, err := NewWorkloadIdentityExchange(config, slowServer.URL, &http.Client{Timeout: 30 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("NewWorkloadIdentityExchange() error = %v", err)
+	}
+	_, err = timeoutExchange.Resolve(context.Background())
+	if err == nil || err.Error() != "workload identity token exchange is unavailable" {
+		t.Fatalf("timeout = %v, want the unavailable exchange", err)
+	}
+	if !workloadErrorIsTransient(err) {
+		t.Fatal("a timeout must stay transient")
+	}
+}
+
 func TestWorkloadTokenURLValidation(t *testing.T) {
 	for _, invalid := range []string{"http://example.com/token", "ftp://example.com", "https://", "https://user@example.com/token", "https://example.com/token?q=1"} {
 		if err := validateWorkloadTokenURL(mustParseURL(t, invalid)); err == nil {
@@ -98,6 +140,39 @@ func TestReadWorkloadAssertion(t *testing.T) {
 	}
 	if _, err := readWorkloadAssertion(big); err == nil {
 		t.Fatal("oversized assertion accepted")
+	}
+}
+
+func TestWorkloadAssertionFileErrorExplainsConfigurationLikeRust(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "missing",
+			err:  os.ErrNotExist,
+			want: "Workload identity token file not found. Check that OPENAI_IDENTITY_TOKEN_FILE points to a file visible to the Codex process. Path: identity.jwt",
+		},
+		{
+			name: "permission denied",
+			err:  os.ErrPermission,
+			want: "Permission denied reading the workload identity token file. Check that the Codex process can read the file configured by OPENAI_IDENTITY_TOKEN_FILE. Path: identity.jwt",
+		},
+		{
+			name: "other",
+			err:  fmt.Errorf("read failed"),
+			want: "Could not read the workload identity token file. Check that OPENAI_IDENTITY_TOKEN_FILE points to a file the Codex process can read. Path: identity.jwt",
+		},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			err := (&workloadAssertionFileError{path: "identity.jwt", err: testCase.err}).Error()
+			if err != testCase.want {
+				t.Fatalf("error = %q, want %q", err, testCase.want)
+			}
+		})
 	}
 }
 

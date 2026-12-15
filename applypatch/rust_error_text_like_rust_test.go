@@ -158,7 +158,6 @@ func TestUpdateReadErrorUsesRustIOTextLikeRust(t *testing.T) {
 		t.Fatalf("error = %q, want Rust io suffix \" (os error N)\"", message)
 	}
 }
-
 // TestHeredocWrappedPatchParsesLikeRust pins parser.rs's lenient boundary
 // handling for gpt-4.1 local_shell heredoc arguments.
 func TestHeredocWrappedPatchParsesLikeRust(t *testing.T) {

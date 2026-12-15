@@ -17,6 +17,7 @@ import (
 	_ "image/png"
 
 	"codex_core/eventmap"
+	"codex_core/utils"
 )
 
 const (
@@ -306,12 +307,7 @@ func (m *HistoryManager) ForPrompt(supportsImages bool, supportsAudio ...bool) [
 	items := cloneItems(m.items)
 	EnsureCallOutputsPresent(&items)
 	RemoveOrphanOutputs(&items)
-	if !supportsImages {
-		StripImages(&items, ImageOmittedPlaceholder)
-	}
-	if len(supportsAudio) == 0 || !supportsAudio[0] {
-		StripAudio(&items, AudioOmittedPlaceholder)
-	}
+	StripUnsupportedMedia(&items, supportsImages, len(supportsAudio) > 0 && supportsAudio[0])
 	return items
 }
 
@@ -474,6 +470,7 @@ func IsModelGeneratedHistoryItem(item *HistoryItem) bool {
 	return false
 }
 
+// Configuration updates and internal system messages require harness provenance.
 func IsAPIMessage(item *HistoryItem) bool {
 	if item == nil {
 		return false
@@ -488,58 +485,132 @@ func IsAPIMessage(item *HistoryItem) bool {
 	}
 }
 
-// callOutputTypeForCall maps a model-emitted call to the output type Rust's
-// ensure_call_outputs_present pairs it with. A forked or recovered history can
-// restore a call before its output was written, so the caller synthesizes an
-// aborted output instead of leaving the call unpaired (Rust #60519).
-func callOutputTypeForCall(action string) (string, bool) {
-	switch action {
+// toolPairKind mirrors Rust's `PairKey`: call IDs are scoped to their output
+// kind, and local shell calls share the function kind because upstream
+// represents them with a `function_call_output` (Rust #66636).
+type toolPairKind int
+
+const (
+	toolPairFunction toolPairKind = iota
+	toolPairCustom
+	toolPairSearch
+)
+
+type toolPairKey struct {
+	kind toolPairKind
+	id   string
+}
+
+// callPairKey reports the output a model-emitted call pairs with.
+func callPairKey(item *HistoryItem) (toolPairKey, bool) {
+	if item == nil || item.Kind != eventmap.ResponseOther || item.ID == "" {
+		return toolPairKey{}, false
+	}
+	switch item.WebSearchAction {
 	case "function_call", "local_shell_call":
-		// Local shell calls are represented upstream by a function_call_output.
-		return "function_call_output", true
+		return toolPairKey{kind: toolPairFunction, id: item.ID}, true
 	case "custom_tool_call":
-		return "custom_tool_call_output", true
+		return toolPairKey{kind: toolPairCustom, id: item.ID}, true
 	case "tool_search_call":
-		return "tool_search_output", true
+		return toolPairKey{kind: toolPairSearch, id: item.ID}, true
 	default:
-		return "", false
+		return toolPairKey{}, false
 	}
 }
 
-func callOutputKey(action, id string) string {
-	return action + "\x00" + id
+// outputPairKey reports the call an output pairs with.
+func outputPairKey(item *HistoryItem) (toolPairKey, bool) {
+	if item == nil || item.Kind != eventmap.ResponseOther || item.ID == "" {
+		return toolPairKey{}, false
+	}
+	switch item.WebSearchAction {
+	case "function_call_output":
+		return toolPairKey{kind: toolPairFunction, id: item.ID}, true
+	case "custom_tool_call_output":
+		return toolPairKey{kind: toolPairCustom, id: item.ID}, true
+	case "tool_search_output":
+		return toolPairKey{kind: toolPairSearch, id: item.ID}, true
+	default:
+		return toolPairKey{}, false
+	}
+}
+
+// toolPairIndex mirrors Rust's `PairIndex`: one membership set per kind.
+type toolPairIndex struct {
+	functions map[string]bool
+	custom    map[string]bool
+	searches  map[string]bool
+}
+
+func (index *toolPairIndex) add(key toolPairKey) {
+	switch key.kind {
+	case toolPairCustom:
+		if index.custom == nil {
+			index.custom = map[string]bool{}
+		}
+		index.custom[key.id] = true
+	case toolPairSearch:
+		if index.searches == nil {
+			index.searches = map[string]bool{}
+		}
+		index.searches[key.id] = true
+	default:
+		if index.functions == nil {
+			index.functions = map[string]bool{}
+		}
+		index.functions[key.id] = true
+	}
+}
+
+func (index *toolPairIndex) contains(key toolPairKey) bool {
+	if index == nil {
+		return false
+	}
+	switch key.kind {
+	case toolPairCustom:
+		return index.custom[key.id]
+	case toolPairSearch:
+		return index.searches[key.id]
+	default:
+		return index.functions[key.id]
+	}
+}
+
+// syntheticPairOutput rebuilds the output a forked or recovered history never
+// recorded, so the call is not left unpaired (Rust #60519).
+func syntheticPairOutput(key toolPairKey) HistoryItem {
+	output := HistoryItem{Kind: eventmap.ResponseOther, ID: key.id}
+	switch key.kind {
+	case toolPairCustom:
+		output.WebSearchAction = "custom_tool_call_output"
+		output.ImageResult = "aborted"
+	case toolPairSearch:
+		// Tool search outputs carry no text payload.
+		output.WebSearchAction = "tool_search_output"
+	default:
+		output.WebSearchAction = "function_call_output"
+		output.ImageResult = "aborted"
+	}
+	return output
 }
 
 func EnsureCallOutputsPresent(items *[]HistoryItem) {
 	if items == nil {
 		return
 	}
-	outputs := map[string]bool{}
-	for _, item := range *items {
-		if item.Kind == eventmap.ResponseOther {
-			outputs[callOutputKey(item.WebSearchAction, item.ID)] = true
+	outputs := &toolPairIndex{}
+	for index := range *items {
+		if key, ok := outputPairKey(&(*items)[index]); ok {
+			outputs.add(key)
 		}
 	}
 	insertions := make([]insertion, 0)
-	for index, item := range *items {
-		if item.Kind != eventmap.ResponseOther || item.ID == "" {
+	for index := range *items {
+		key, ok := callPairKey(&(*items)[index])
+		if !ok || outputs.contains(key) {
 			continue
 		}
-		outputType, ok := callOutputTypeForCall(item.WebSearchAction)
-		if !ok || outputs[callOutputKey(outputType, item.ID)] {
-			continue
-		}
-		synthetic := HistoryItem{
-			Kind:            eventmap.ResponseOther,
-			ID:              item.ID,
-			WebSearchAction: outputType,
-		}
-		if outputType != "tool_search_output" {
-			// Tool search outputs carry no text payload; the others report the
-			// interrupted work as an aborted result.
-			synthetic.ImageResult = "aborted"
-		}
-		insertions = append(insertions, insertion{Index: index + 1, Item: synthetic})
+		insertions = append(insertions, insertion{Index: index + 1, Item: syntheticPairOutput(key)})
 	}
 	for i := len(insertions) - 1; i >= 0; i-- {
 		insert := insertions[i]
@@ -551,25 +622,45 @@ func RemoveOrphanOutputs(items *[]HistoryItem) {
 	if items == nil {
 		return
 	}
-	calls := map[string]bool{}
-	for _, item := range *items {
-		if item.Kind != eventmap.ResponseOther {
-			continue
-		}
-		// Local shell calls are paired with a function_call_output upstream, so
-		// their synthetic or recorded output is not an orphan (Rust #60519).
-		if item.WebSearchAction == "function_call" || item.WebSearchAction == "local_shell_call" {
-			calls[item.ID] = true
+	calls := &toolPairIndex{}
+	for index := range *items {
+		if key, ok := callPairKey(&(*items)[index]); ok {
+			calls.add(key)
 		}
 	}
 	filtered := (*items)[:0]
-	for _, item := range *items {
-		if item.Kind == eventmap.ResponseOther && item.WebSearchAction == "function_call_output" && item.ID != "" && !calls[item.ID] {
+	for index := range *items {
+		item := (*items)[index]
+		// This view keeps no `execution`, so a server-executed tool search output
+		// cannot be told from a client one and both survive (Rust keeps the
+		// server kind and drops only client orphans).
+		if key, ok := outputPairKey(&item); ok && key.kind != toolPairSearch && !calls.contains(key) {
 			continue
 		}
 		filtered = append(filtered, item)
 	}
 	*items = filtered
+}
+
+// StripUnsupportedMedia replaces the media a model cannot take in one pass,
+// keeping message annotations aligned with their content and clearing image
+// generation results when images are unsupported (Rust #66639).
+func StripUnsupportedMedia(items *[]HistoryItem, supportsImages bool, supportsAudio bool) {
+	if items == nil || (supportsImages && supportsAudio) {
+		return
+	}
+	for index := range *items {
+		item := &(*items)[index]
+		if !supportsImages {
+			replaceImagesInContent(item.Content, item.ContentItemKinds, ImageOmittedPlaceholder)
+			if item.Kind == eventmap.ResponseImageGeneration {
+				item.ImageResult = ""
+			}
+		}
+		if !supportsAudio {
+			replaceAudioInContent(item.Content, item.ContentItemKinds, AudioOmittedPlaceholder)
+		}
+	}
 }
 
 func StripImages(items *[]HistoryItem, placeholder string) {
@@ -730,7 +821,7 @@ func estimateOriginalImageBytes(imageURL string) (int64, bool) {
 		return cached.bytes, cached.ok
 	}
 	estimate := imageEstimate{}
-	if payload, ok := parseBase64ImageDataURL(imageURL); ok {
+	if payload, ok := utils.ParseBase64ImageDataURL(imageURL); ok {
 		if raw, err := base64.StdEncoding.DecodeString(payload); err == nil {
 			if config, _, err := image.DecodeConfig(bytes.NewReader(raw)); err == nil &&
 				config.Width > 0 && config.Height > 0 {
@@ -768,36 +859,6 @@ func originalImagePatchBytes(width int64, height int64) int64 {
 	return patches * approxImageBytesPerToken
 }
 
-// parseBase64ImageDataURL mirrors Rust parse_base64_image_data_url: only an
-// `image/*;base64,` data URL can be measured, and the media type is parsed
-// without decoding so the estimator stays cheap.
-func parseBase64ImageDataURL(url string) (string, bool) {
-	if len(url) < len("data:") || !strings.EqualFold(url[:len("data:")], "data:") {
-		return "", false
-	}
-	comma := strings.IndexByte(url, ',')
-	if comma < 0 {
-		return "", false
-	}
-	metadata := url[len("data:"):comma]
-	payload := url[comma+1:]
-	parts := strings.Split(metadata, ";")
-	mimeType := parts[0]
-	hasBase64Marker := false
-	for _, part := range parts[1:] {
-		if strings.EqualFold(part, "base64") {
-			hasBase64Marker = true
-		}
-	}
-	if len(mimeType) < len("image/") || !strings.EqualFold(mimeType[:len("image/")], "image/") {
-		return "", false
-	}
-	if !hasBase64Marker {
-		return "", false
-	}
-	return payload, true
-}
-
 func ApproxTokenCount(text string) int64 {
 	return ApproxTokensFromBytes(int64(len(text)))
 }
@@ -829,20 +890,40 @@ func userTurnPositions(items []HistoryItem) []int {
 }
 
 func removeCorrespondingFor(items *[]HistoryItem, removed *HistoryItem) {
-	if items == nil || removed == nil || removed.ID == "" || removed.Kind != eventmap.ResponseOther {
+	if items == nil || removed == nil {
 		return
 	}
-	counterpart := ""
-	switch removed.WebSearchAction {
-	case "function_call":
-		counterpart = "function_call_output"
-	case "function_call_output":
-		counterpart = "function_call"
-	default:
+	if key, ok := callPairKey(removed); ok {
+		removeFirstMatching(items, func(candidate *HistoryItem) bool {
+			candidateKey, ok := outputPairKey(candidate)
+			return ok && candidateKey == key
+		})
 		return
 	}
+	key, ok := outputPairKey(removed)
+	if !ok {
+		return
+	}
+	// If both share an ID, a function output belongs to the function call first
+	// (Rust #66636).
+	if key.kind == toolPairFunction {
+		for index := range *items {
+			candidate := &(*items)[index]
+			if candidate.Kind == eventmap.ResponseOther && candidate.WebSearchAction == "function_call" && candidate.ID == key.id {
+				*items = append((*items)[:index], (*items)[index+1:]...)
+				return
+			}
+		}
+	}
+	removeFirstMatching(items, func(candidate *HistoryItem) bool {
+		candidateKey, ok := callPairKey(candidate)
+		return ok && candidateKey == key
+	})
+}
+
+func removeFirstMatching(items *[]HistoryItem, match func(*HistoryItem) bool) {
 	for i := range *items {
-		if (*items)[i].Kind == eventmap.ResponseOther && (*items)[i].ID == removed.ID && (*items)[i].WebSearchAction == counterpart {
+		if match(&(*items)[i]) {
 			*items = append((*items)[:i], (*items)[i+1:]...)
 			return
 		}

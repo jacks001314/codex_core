@@ -21,11 +21,17 @@ import (
 const (
 	CodexAppsServerName           = "codex_apps"
 	DefaultMCPServerEnvironmentID = "local"
-	ServerAuthOAuth               = "oauth"
-	ServerAuthChatGPT             = "chatgpt"
-	// ServerAuthEMAAuth exchanges an enterprise IdP refresh token for
-	// resource-specific authorization (Rust #44832). EMA connections are not
-	// enabled in this version; the mode only drives config provenance.
+	// Rust's rmcp-client defaults: a startup handshake gets 30 seconds, while
+	// an individual tool call gets 300 seconds. The two budgets stay separate
+	// so a slow fallback handshake cannot consume the first tool call's time.
+	defaultMCPStartupTimeout = 30 * time.Second
+	defaultMCPToolTimeout    = 300 * time.Second
+	ServerAuthOAuth          = "oauth"
+	ServerAuthChatGPT        = "chatgpt"
+	// ServerAuthEMAAuth exchanges an enterprise IdP refresh token or a current
+	// ID token for resource-specific authorization (Rust #44832, #62129). EMA
+	// connections are not enabled in this version; the mode only drives config
+	// provenance.
 	ServerAuthEMAAuth                  = "ema_auth"
 	codexConnectorsTokenEnvVar         = "CODEX_CONNECTORS_TOKEN"
 	legacyCodexAppsRegistrationID      = "legacy_codex_apps"
@@ -81,17 +87,32 @@ func (m McpOAuthRefreshMode) String() string {
 }
 
 type ServerConfig struct {
-	Command           string            `json:"command,omitempty"`
-	Args              []string          `json:"args,omitempty"`
-	Env               map[string]string `json:"env,omitempty"`
-	EnvVars           []EnvVar          `json:"env_vars,omitempty"`
-	CWD               string            `json:"cwd,omitempty"`
-	URL               string            `json:"url,omitempty"`
-	BearerTokenEnvVar string            `json:"bearer_token_env_var,omitempty"`
-	HTTPHeaders       map[string]string `json:"http_headers,omitempty"`
-	EnvHTTPHeaders    map[string]string `json:"env_http_headers,omitempty"`
-	HTTPHeadersHelper string            `json:"http_headers_helper,omitempty"`
-	OAuthClientID     string            `json:"oauth_client_id,omitempty"`
+	// appsDiscoveryOwner is trusted runtime identity, never accepted from config JSON.
+	appsDiscoveryOwner string
+	// LocalRuntimeUnavailable records that the host has no local runtime, so a
+	// locally configured http_headers_helper must not run on the host
+	// (Rust #65119). It is runtime state and never parses from config JSON.
+	LocalRuntimeUnavailable bool              `json:"-"`
+	Command                 string            `json:"command,omitempty"`
+	Args                    []string          `json:"args,omitempty"`
+	Env                     map[string]string `json:"env,omitempty"`
+	EnvVars                 []EnvVar          `json:"env_vars,omitempty"`
+	CWD                     string            `json:"cwd,omitempty"`
+	URL                     string            `json:"url,omitempty"`
+	BearerTokenEnvVar       string            `json:"bearer_token_env_var,omitempty"`
+	HTTPHeaders             map[string]string `json:"http_headers,omitempty"`
+	EnvHTTPHeaders          map[string]string `json:"env_http_headers,omitempty"`
+	HTTPHeadersHelper       string            `json:"http_headers_helper,omitempty"`
+	// HTTPHeadersHelperEnvVars is the variable list the merged configuration
+	// declares for the helper (Rust #64672 http_headers_helper_env_vars). The
+	// CLI reports the resolved names; launches use HTTPHeadersHelperGrant.
+	HTTPHeadersHelperEnvVars *[]string `json:"http_headers_helper_env_vars,omitempty"`
+	// HTTPHeadersHelperGrant is the resolved launch grant (Rust
+	// McpHttpHeadersHelper::env_vars). Nil keeps shell syntax; a non-nil list,
+	// even an empty one, launches the helper executable directly with exactly the
+	// granted host variables.
+	HTTPHeadersHelperGrant *[]string `json:"-"`
+	OAuthClientID          string    `json:"oauth_client_id,omitempty"`
 	// OAuthClientSecret is the configured secret for a pre-registered
 	// confidential OAuth client (Rust #47891). It is only valid with a client
 	// ID and is used for token exchange/refresh instead of persisting it in the
@@ -136,6 +157,21 @@ type ServerConfig struct {
 	ToolTimeout               time.Duration                     `json:"-"`
 	CatalogItemLimit          int                               `json:"-"`
 	ApplyHTTPRequest          func(*http.Request, []byte) error `json:"-"`
+	// RequestAuthProvider is an in-process credential source for a host-local
+	// HTTP server (Rust #63532 SetWithAuthProvider). RequestAuthSession is the
+	// owner bound for one connection; DisableRedirects keeps provider headers on
+	// the original origin.
+	RequestAuthProvider *McpRequestAuthProvider `json:"-"`
+	RequestAuthSession  *McpRequestAuthSession  `json:"-"`
+	DisableRedirects    bool                    `json:"-"`
+	// RequestHook prepares outbound requests and notifications for this
+	// host-local HTTP server, including protocol negotiation, so a host
+	// extension can attach request-specific context while Codex keeps its own
+	// metadata and authentication (Rust #65608).
+	RequestHook *McpRequestHookProvider `json:"-"`
+	// parentMCPSocket is the launcher-provided endpoint for a local plugin
+	// stdio server (Rust #64828). Nil launches the declared command.
+	parentMCPSocket *parentSocket
 	// HTTPClient overrides the runtime's shared HTTP transport for this server.
 	// Executor-discovered HTTP MCP servers use a route-bound client so their
 	// requests originate from the selected executor.
@@ -241,6 +277,12 @@ func ValidateServerAuth(serverName string, config *ServerConfig) error {
 	if config == nil {
 		return nil
 	}
+	// Rust #63497: a Desktop socket endpoint is only served for a local,
+	// authenticated codex_app server, so refuse other configurations before
+	// any connection is attempted.
+	if err := ValidateDesktopMCPRoute(serverName, config); err != nil {
+		return err
+	}
 	if config.EffectiveAuth() == ServerAuthEMAAuth {
 		// Rust #55334: EMA is admitted only from a trusted enterprise profile
 		// and always uses a host-owned streamable HTTP transport.
@@ -266,6 +308,11 @@ func ValidateServerAuth(serverName string, config *ServerConfig) error {
 		}
 		if !config.IsLocalEnvironment() {
 			return fmt.Errorf("http_headers_helper is only supported for local MCP servers")
+		}
+		// Rust #65119: ambient HTTP does not grant permission to run a helper
+		// command on a host that has no local runtime.
+		if config.LocalRuntimeUnavailable {
+			return fmt.Errorf("HTTP headers helper for MCP server `%s` requires a local runtime", serverName)
 		}
 	}
 	if config.EffectiveAuth() != ServerAuthChatGPT || config.IsLocalEnvironment() {
@@ -357,6 +404,24 @@ type ServerRegistration struct {
 	CredentialPolicy CredentialPolicy
 }
 
+// ApplyHTTPHeadersHelperEnvGrants installs the resolved helper grants on the
+// matching local HTTP servers (Rust #64672 resolve_http_headers_helper_env).
+// Servers without a grant keep shell syntax for their helper.
+func (c *RuntimeConfig) ApplyHTTPHeadersHelperEnvGrants(grants map[string]managedconfig.MCPHelperEnvGrant) {
+	if c == nil {
+		return
+	}
+	for name, grant := range grants {
+		registration, ok := c.Servers[name]
+		if !ok || !grant.DirectExec {
+			continue
+		}
+		envVars := append([]string{}, grant.EnvVars...)
+		registration.Config.HTTPHeadersHelperGrant = &envVars
+		c.Servers[name] = registration
+	}
+}
+
 type RuntimeConfig struct {
 	Servers              map[string]ServerRegistration
 	AppsEnabled          bool
@@ -383,9 +448,13 @@ type RuntimeConfig struct {
 	// a regular chat may satisfy startup for an eligible stdio server from a warm
 	// tool catalog and connect on first use.
 	LazyStdioStartup bool
+	// AppsCatalogPersistence lets a host persist connection-scoped Apps MCP
+	// catalogs. Nil keeps the process-scoped compatibility cache (#65798).
+	AppsCatalogPersistence AppsCatalogPersistence
 	// DiscoverLocalStdio mirrors Rust McpConfig::discover_local_stdio (feature
-	// mcp_connection_sharing, disabled by default): eligible local stdio servers
-	// are probed with `server/discover` before the legacy handshake (#57210).
+	// mcp_connection_sharing, stable and on by default since #62552): eligible
+	// local stdio servers are probed with `server/discover` before the legacy
+	// handshake (#57210).
 	DiscoverLocalStdio bool
 	// NetworkPolicyMetadata, when set, supplies call-scoped network policy
 	// metadata to trusted ChatGPT MCP servers (Rust NetworkPolicyMetadataProvider,
@@ -418,6 +487,11 @@ type RuntimeConfig struct {
 	// Rust #59020 freezes it with each prepared MCP call so a later runtime
 	// refresh cannot reinterpret those permissions in another checkout.
 	HostCWD string
+	// LocalRuntimeAvailable reports whether this host configured a local runtime.
+	// A nil value keeps the historical permissive behavior for callers that do
+	// not model a remote-only host (Rust #65119 requires the host to retain a
+	// local runtime before a locally configured http_headers_helper may run).
+	LocalRuntimeAvailable *bool
 	// EnvironmentUseMXC maps an environment id to its effective Windows sandbox
 	// backend (Rust McpConfig::environment_use_mxc, #49781). A missing entry
 	// reports false, so one environment's MXC preference never leaks into
@@ -606,10 +680,33 @@ func NewManager(baseServers map[string]ServerRegistration) *Manager {
 }
 
 func (m *Manager) RuntimeConfig(base RuntimeConfig, overlays []ConfigOverlay) *RuntimeConfig {
-	servers := cloneRegistrations(m.baseServers)
-	for name, registration := range base.Servers {
-		registration.Name = name
-		servers[name] = cloneRegistration(&registration)
+	// MCP inventory is keyed by registration scope (Rust #61257), so a server
+	// registered under one name in two environments keeps two entries. A local
+	// registration keeps its bare name and therefore its legacy identity.
+	servers := make(map[string]ServerRegistration, len(m.baseServers)+len(base.Servers))
+	register := func(key string, registration ServerRegistration) {
+		name, keyEnvironmentID := SplitServerRegistrationKey(key)
+		if trimmed := strings.TrimSpace(registration.Name); trimmed != "" {
+			name = trimmed
+		} else {
+			registration.Name = name
+		}
+		environmentID := keyEnvironmentID
+		if configured := strings.TrimSpace(registration.Config.EnvironmentID); configured != "" && configured != DefaultMCPServerEnvironmentID {
+			environmentID = configured
+		}
+		if environmentID == DefaultMCPServerEnvironmentID {
+			registration.Config.EnvironmentID = ""
+		} else {
+			registration.Config.EnvironmentID = environmentID
+		}
+		servers[ServerRegistrationKey(name, environmentID)] = cloneRegistration(&registration)
+	}
+	for key, registration := range m.baseServers {
+		register(key, registration)
+	}
+	for key, registration := range base.Servers {
+		register(key, registration)
 	}
 	// Rust #56266: an explicit disable must survive runtime overlays, which only
 	// replace a registration's transport and source. A requirements denial also
@@ -648,14 +745,15 @@ func (m *Manager) RuntimeConfig(base RuntimeConfig, overlays []ConfigOverlay) *R
 		if source == "" {
 			source = CatalogSourceExtension
 		}
-		if current, ok := servers[overlay.Name]; ok && CatalogSourcePriority(SourceFromRegistration(&current)) > CatalogSourcePriority(source) {
+		key := ServerRegistrationKey(overlay.Name, overlay.Config.EffectiveEnvironmentID())
+		if current, ok := servers[key]; ok && CatalogSourcePriority(SourceFromRegistration(&current)) > CatalogSourcePriority(source) {
 			continue
 		}
 		if overlay.Remove {
-			delete(servers, overlay.Name)
+			delete(servers, key)
 			continue
 		}
-		servers[overlay.Name] = ServerRegistration{
+		servers[key] = ServerRegistration{
 			Name:              overlay.Name,
 			Config:            cloneServerConfig(&overlay.Config),
 			Source:            string(source),
@@ -678,14 +776,14 @@ func (m *Manager) RuntimeConfig(base RuntimeConfig, overlays []ConfigOverlay) *R
 	}
 	for name := range requirementsDisabled {
 		registration, ok := servers[name]
-		if !ok || isHostOwnedCodexAppsRegistration(name, registration) {
+		if !ok || isHostOwnedCodexAppsRegistration(registration.Name, registration) {
 			continue
 		}
 		disableMCPRegistrationByRequirements(&registration)
 		servers[name] = registration
 	}
 	out := base
-	out.Servers = servers
+	out.Servers = ScopedServerKeys(servers)
 	out.Requirements = managedconfig.CloneConfigRequirements(base.Requirements)
 	normalizeMCPServerChatGPTAuth(out.Servers, out.ChatGPTBaseURL)
 	applyManagedMCPRequirements(out.Servers, out.Requirements)
@@ -766,7 +864,11 @@ func applyManagedMCPRequirements(servers map[string]ServerRegistration, requirem
 		}
 	}
 	emptyGlobalAllowlist := requirements.MCPServers != nil && len(requirements.MCPServers) == 0
-	for name, registration := range servers {
+	for key, registration := range servers {
+		name := registration.Name
+		if name == "" {
+			name, _ = SplitServerRegistrationKey(key)
+		}
 		source := SourceFromRegistration(&registration)
 		switch source {
 		case CatalogSourcePlugin, CatalogSourceSelectedPlugin:
@@ -792,7 +894,7 @@ func applyManagedMCPRequirements(servers map[string]ServerRegistration, requirem
 				}
 			}
 		}
-		servers[name] = registration
+		servers[key] = registration
 	}
 }
 
@@ -908,6 +1010,9 @@ func runtimeServerConfigFromValues(values map[string]any) *ServerConfig {
 		server.HTTPHeaders = runtimeConfigStringMap(values, "http_headers")
 		server.EnvHTTPHeaders = runtimeConfigStringMap(values, "env_http_headers")
 		server.HTTPHeadersHelper = runtimeConfigString(values, "http_headers_helper")
+		if names, ok := runtimeConfigOptionalStringSlice(values, "http_headers_helper_env_vars"); ok {
+			server.HTTPHeadersHelperEnvVars = &names
+		}
 		server.OAuthClientID = runtimeConfigOAuthClientID(values)
 		server.OAuthClientSecret = runtimeConfigOAuthClientSecret(values)
 		server.OAuthTokenEndpointAuthMethod = runtimeConfigOAuthTokenEndpointAuthMethod(values)
@@ -1417,6 +1522,10 @@ func CodexAppsServerConfig(baseURL string, productSKU string, runtimeAuth *Runti
 		StartupTimeout:   30 * time.Second,
 		CatalogItemLimit: maxCodexAppsCatalogItems,
 		ApplyHTTPRequest: runtimeAuthRequestApplier(runtimeAuth),
+	}
+	if runtimeAuth != nil && runtimeAuth.RuntimeProvider == nil && (runtimeAuth.AccountID != "" || runtimeAuth.ChatGPTUserID != "") {
+		identity, _ := json.Marshal([]string{runtimeAuth.AccountID, runtimeAuth.ChatGPTUserID})
+		config.appsDiscoveryOwner = string(identity)
 	}
 	if strings.TrimSpace(os.Getenv(codexConnectorsTokenEnvVar)) != "" {
 		config.BearerTokenEnvVar = codexConnectorsTokenEnvVar

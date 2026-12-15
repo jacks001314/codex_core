@@ -135,37 +135,58 @@ func TestPrepareExecutorNetworkProxyWindowsNativeLaunchStripsControllerProxyLike
 
 func uint64PtrForExecServerTest(value uint64) *uint64 { return &value }
 
-func TestCredentialMaskingSupportedShellLikeRust(t *testing.T) {
-	argv := []string{"/bin/bash", "-c", "echo hi"}
-	if !credentialMaskingSupportedShell(&ExecParams{Argv: argv, Env: map[string]string{}}, map[string]string{}) {
-		t.Fatal("plain non-login bash command should support masking")
-	}
-	zshSnapshot := &ShellSnapshotRequest{ScopeID: "scope", Shell: ShellInfo{Name: "zsh", Path: "/bin/zsh"}}
-	if !credentialMaskingSupportedShell(&ExecParams{
-		Argv:          []string{"/bin/zsh", "-lc", "echo hi"},
-		ShellSnapshot: zshSnapshot,
-	}, map[string]string{}) {
-		t.Fatal("zsh login command with a trusted snapshot should support masking")
-	}
+// Rust #62050 ShellStartupCredentials::for_command: only a plain `bash -c`
+// masks, only the exact captured zsh login command replays a protected
+// snapshot, and everything else keeps the child's real credentials.
+func TestShellStartupCredentialsClassificationLikeRust(t *testing.T) {
+	bashCommand := []string{"/bin/bash", "-c", "echo hi"}
+	zshSnapshot := &ShellInfo{Name: "zsh", Path: "/bin/zsh"}
 	for _, testCase := range []struct {
 		name   string
 		params *ExecParams
 		env    map[string]string
+		unix   bool
+		want   shellStartupCredentials
 	}{
-		{name: "non bash", params: &ExecParams{Argv: []string{"/bin/zsh", "-c", "echo hi"}}},
-		{name: "login", params: &ExecParams{Argv: []string{"/bin/bash", "-lc", "echo hi"}}},
-		{name: "arg0", params: &ExecParams{Argv: argv, Arg0: stringPtrForExecServerTest("codex")}},
-		{name: "snapshot", params: &ExecParams{Argv: argv, ShellSnapshot: &ShellSnapshotRequest{ScopeID: "scope"}}},
-		{name: "zsh without snapshot", params: &ExecParams{Argv: []string{"/bin/zsh", "-lc", "echo hi"}}},
-		{name: "zsh non-login snapshot", params: &ExecParams{Argv: []string{"/bin/zsh", "-c", "echo hi"}, ShellSnapshot: zshSnapshot}},
-		{name: "startup profile", params: &ExecParams{Argv: argv}, env: map[string]string{"BASH_ENV": "profile"}},
-		{name: "ssh startup", params: &ExecParams{Argv: argv}, env: map[string]string{"SSH_CLIENT": "remote"}},
+		{name: "plain bash command", params: &ExecParams{Argv: bashCommand}, unix: true, want: shellStartupMaskedCommand},
+		{name: "zsh login snapshot", params: &ExecParams{Argv: []string{"/bin/zsh", "-lc", "echo hi"}, ShellSnapshot: &ShellSnapshotRequest{ScopeID: "scope", Shell: *zshSnapshot}}, unix: true, want: shellStartupProtectedSnapshot},
+		{name: "snapshot program mismatch", params: &ExecParams{Argv: []string{"/opt/bin/zsh", "-lc", "echo hi"}, ShellSnapshot: &ShellSnapshotRequest{ScopeID: "scope", Shell: *zshSnapshot}}, unix: true, want: shellStartupUnmaskedCommand},
+		{name: "snapshot non-login", params: &ExecParams{Argv: []string{"/bin/zsh", "-c", "echo hi"}, ShellSnapshot: &ShellSnapshotRequest{ScopeID: "scope", Shell: *zshSnapshot}}, unix: true, want: shellStartupUnmaskedCommand},
+		{name: "snapshot with arg0", params: &ExecParams{Argv: []string{"/bin/zsh", "-lc", "echo hi"}, Arg0: stringPtrForExecServerTest("codex"), ShellSnapshot: &ShellSnapshotRequest{ScopeID: "scope", Shell: *zshSnapshot}}, unix: true, want: shellStartupUnmaskedCommand},
+		{name: "bash snapshot", params: &ExecParams{Argv: bashCommand, ShellSnapshot: &ShellSnapshotRequest{ScopeID: "scope", Shell: ShellInfo{Name: "bash", Path: "/bin/bash"}}}, unix: true, want: shellStartupUnmaskedCommand},
+		{name: "login bash", params: &ExecParams{Argv: []string{"/bin/bash", "-lc", "echo hi"}}, unix: true, want: shellStartupUnmaskedCommand},
+		{name: "zsh command", params: &ExecParams{Argv: []string{"/bin/zsh", "-c", "echo hi"}}, unix: true, want: shellStartupUnmaskedCommand},
+		{name: "arg0", params: &ExecParams{Argv: bashCommand, Arg0: stringPtrForExecServerTest("codex")}, unix: true, want: shellStartupUnmaskedCommand},
+		{name: "startup profile", params: &ExecParams{Argv: bashCommand}, env: map[string]string{"BASH_ENV": "profile"}, unix: true, want: shellStartupUnmaskedCommand},
+		{name: "ssh startup", params: &ExecParams{Argv: bashCommand}, env: map[string]string{"SSH2_CLIENT": "remote"}, unix: true, want: shellStartupUnmaskedCommand},
+		{name: "non unix host", params: &ExecParams{Argv: bashCommand}, unix: false, want: shellStartupUnmaskedCommand},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			if credentialMaskingSupportedShell(testCase.params, testCase.env) {
-				t.Fatal("unsupported shell startup accepted")
+			var snapshot *ShellInfo
+			if testCase.params.ShellSnapshot != nil {
+				snapshot = &testCase.params.ShellSnapshot.Shell
+			}
+			got := classifyShellStartup(testCase.params.Argv, testCase.params.Arg0, snapshot, testCase.env, testCase.unix)
+			if got != testCase.want {
+				t.Fatalf("classify = %d, want %d", got, testCase.want)
 			}
 		})
+	}
+}
+
+// A shell snapshot that is not a captured zsh login replays nothing protected,
+// so the child keeps its real credentials instead of masking them.
+func TestShellStartupCredentialsForCommandMatchesUnclassifiedStartups(t *testing.T) {
+	if got := shellStartupCredentialsForCommand(nil, nil); got != shellStartupUnmaskedCommand {
+		t.Fatalf("nil params = %d, want unmasked", got)
+	}
+	params := &ExecParams{Argv: []string{"/bin/zsh", "-lc", "echo hi"}, ShellSnapshot: &ShellSnapshotRequest{ScopeID: "scope", Shell: ShellInfo{Name: "zsh", Path: "/bin/zsh"}}}
+	want := shellStartupUnmaskedCommand
+	if shellStartupPlatformSupportsCredentials() {
+		want = shellStartupProtectedSnapshot
+	}
+	if got := shellStartupCredentialsForCommand(params, map[string]string{}); got != want {
+		t.Fatalf("classified = %d, want %d", got, want)
 	}
 }
 
@@ -917,7 +938,7 @@ func TestStdioProcessStartReadAndWriteClosed(t *testing.T) {
 		`{"id":3,"method":"process/write","params":{"processId":"proc-1","chunk":"` + base64.StdEncoding.EncodeToString([]byte("ignored\n")) + `","writeId":"w1"}}` + "\n" +
 		`{"id":4,"method":"process/read","params":{"processId":"proc-1","afterSeq":0}}` + "\n"
 	var stdout bytes.Buffer
-	if err := NewServer().Serve(context.Background(), strings.NewReader(input), &stdout); err != nil {
+	if err := newSequentialStdioServer().Serve(context.Background(), strings.NewReader(input), &stdout); err != nil {
 		t.Fatalf("Serve() error = %v", err)
 	}
 	output := stdout.String()
@@ -963,7 +984,21 @@ func TestProcessStartFailureRemovesReservationAndClosedIDsRemainReservedLikeRust
 	if runtime.GOOS == "windows" {
 		command = []string{"powershell", "-NoProfile", "-Command", "exit 0"}
 	}
-	if _, err := server.startProcess(context.Background(), &ExecParams{
+	// Hold the closed notification until the duplicate-ID assertion finishes.
+	// A 75ms retention window can otherwise expire while startProcess resolves
+	// the executable on a busy Windows machine.
+	closedNotification := make(chan struct{})
+	releaseNotification := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseNotification) }) }
+	defer release()
+	ctx := context.WithValue(context.Background(), processNotifierContextKey{}, processNotifier(func(method string, _ any) {
+		if method == MethodProcessClosed {
+			close(closedNotification)
+			<-releaseNotification
+		}
+	}))
+	if _, err := server.startProcess(ctx, &ExecParams{
 		ProcessID: processID,
 		Argv:      command,
 		EnvPolicy: &ExecEnvPolicy{Inherit: "all", IgnoreDefaultExcludes: true},
@@ -971,16 +1006,10 @@ func TestProcessStartFailureRemovesReservationAndClosedIDsRemainReservedLikeRust
 	}); err != nil {
 		t.Fatalf("retry startProcess() error = %v", err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		state := server.lookup(processID)
-		state.mu.Lock()
-		closed := state.closed
-		state.mu.Unlock()
-		if closed {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-closedNotification:
+	case <-time.After(10 * time.Second):
+		t.Fatal("process did not close")
 	}
 	if _, err := server.startProcess(context.Background(), &ExecParams{
 		ProcessID: processID,
@@ -990,7 +1019,8 @@ func TestProcessStartFailureRemovesReservationAndClosedIDsRemainReservedLikeRust
 	}); err == nil || !strings.Contains(err.Error(), "process reserved already exists") {
 		t.Fatalf("duplicate closed start error = %v", err)
 	}
-	deadline = time.Now().Add(3 * time.Second)
+	release()
+	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) && server.lookup(processID) != nil {
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -1280,7 +1310,7 @@ func TestStdioFileSystemMethods(t *testing.T) {
 		`{"id":8,"method":"fs/readBlock","params":{"handleId":"h1","offset":1,"len":3}}` + "\n" +
 		`{"id":9,"method":"fs/close","params":{"handleId":"h1"}}` + "\n"
 	var stdout bytes.Buffer
-	if err := NewServer().Serve(context.Background(), strings.NewReader(input), &stdout); err != nil {
+	if err := newSequentialStdioServer().Serve(context.Background(), strings.NewReader(input), &stdout); err != nil {
 		t.Fatalf("Serve() error = %v", err)
 	}
 	output := stdout.String()
@@ -1514,7 +1544,10 @@ func TestFilesystemCloseReleasesCapacityWhileReadUsesFileLikeRust(t *testing.T) 
 	}
 }
 
-func TestFilesystemSandboxContextRunsThroughHelperLikeRust(t *testing.T) {
+func TestFilesystemRequiredSandboxRejectsReadWhenDisabled(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows disabled sandbox rejection")
+	}
 	path := filepath.Join(t.TempDir(), "secret.txt")
 	if err := os.WriteFile(path, []byte("secret"), 0o600); err != nil {
 		t.Fatalf("WriteFile() error = %v", err)
@@ -1527,19 +1560,21 @@ func TestFilesystemSandboxContextRunsThroughHelperLikeRust(t *testing.T) {
 	params := &FSReadFileParams{
 		Path: path,
 		Sandbox: &FileSystemSandboxContext{
-			Permissions:         json.RawMessage(`{"type":"managed","file_system":{"type":"restricted","entries":[]},"network":"restricted"}`),
+			Permissions:         json.RawMessage(`{"type":"managed","file_system":{"type":"restricted","entries":[{"path":{"type":"glob_pattern","pattern":"*.txt"},"access":"deny"}]},"network":"restricted"}`),
 			CWD:                 filepath.Dir(path),
 			WindowsSandboxLevel: "disabled",
 		},
 	}
-	response, err := readFile(params)
-	if err != nil {
-		t.Fatalf("readFile(sandbox) error = %v", err)
+	required, _, _, _, _, prepErr := prepareFSSandboxForOperation(params.Sandbox, MethodFSReadFile)
+	if prepErr != nil || !required {
+		t.Fatalf("expected restricted read: required=%v err=%v", required, prepErr)
 	}
-	data, err := base64.StdEncoding.DecodeString(response.DataBase64)
-	if err != nil || string(data) != "secret" {
-		t.Fatalf("readFile(sandbox) data = %q, err = %v", data, err)
+	response, err := readFile(context.Background(), params)
+	var failure *requestFailure
+	if !errors.As(err, &failure) || failure.code != -32602 || !strings.Contains(failure.message, "filesystem sandbox cannot be enforced") {
+		t.Fatalf("disabled helper must reject restricted read, got response=%v err=%v", response, err)
 	}
+
 }
 
 func TestReadFileRejectsFilesOverRustLimit(t *testing.T) {
@@ -1553,7 +1588,7 @@ func TestReadFileRejectsFilesOverRustLimit(t *testing.T) {
 		t.Fatalf("Truncate() error = %v", err)
 	}
 	_ = file.Close()
-	if _, err := readFile(&FSReadFileParams{Path: path}); err == nil || !strings.Contains(err.Error(), "file is too large") {
+	if _, err := readFile(context.Background(), &FSReadFileParams{Path: path}); err == nil || !strings.Contains(err.Error(), "file is too large") {
 		t.Fatalf("readFile(large) error = %v", err)
 	}
 }
@@ -1585,7 +1620,7 @@ func TestStdioFileSystemWalk(t *testing.T) {
 }
 
 func TestWalkPathEmptyDirectoryUsesEmptyArrays(t *testing.T) {
-	response, err := walkPath(&FSWalkParams{Path: t.TempDir(), Options: FSWalkOptions{MaxDepth: 4, MaxDirectories: 10, MaxEntries: 10}})
+	response, err := walkPath(context.Background(), &FSWalkParams{Path: t.TempDir(), Options: FSWalkOptions{MaxDepth: 4, MaxDirectories: 10, MaxEntries: 10}})
 	if err != nil {
 		t.Fatalf("walkPath() error = %v", err)
 	}
@@ -1612,7 +1647,7 @@ func TestWalkPathUsesRustBreadthFirstOrderAndRequiresBounds(t *testing.T) {
 			t.Fatalf("WriteFile(%s) error = %v", path, err)
 		}
 	}
-	response, err := walkPath(&FSWalkParams{Path: dir, Options: FSWalkOptions{MaxDepth: 4, MaxDirectories: 10, MaxEntries: 10}})
+	response, err := walkPath(context.Background(), &FSWalkParams{Path: dir, Options: FSWalkOptions{MaxDepth: 4, MaxDirectories: 10, MaxEntries: 10}})
 	if err != nil {
 		t.Fatalf("walkPath() error = %v", err)
 	}
@@ -1629,14 +1664,14 @@ func TestWalkPathUsesRustBreadthFirstOrderAndRequiresBounds(t *testing.T) {
 			t.Fatalf("walk entry %d = %#v, want path %q", i, response.Entries[i], want)
 		}
 	}
-	if _, err := walkPath(&FSWalkParams{Path: dir}); err == nil || err.Error() != "filesystem walk limits must be greater than zero" {
+	if _, err := walkPath(context.Background(), &FSWalkParams{Path: dir}); err == nil || err.Error() != "filesystem walk limits must be greater than zero" {
 		t.Fatalf("unbounded walk error = %v", err)
 	}
 }
 
 func TestCanonicalizeMissingPathFailsLikeRust(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing")
-	if _, err := canonicalize(&FSCanonicalizeParams{Path: missing}); err == nil {
+	if _, err := canonicalize(context.Background(), &FSCanonicalizeParams{Path: missing}); err == nil {
 		t.Fatal("canonicalize(missing) error = nil")
 	}
 }
@@ -1651,7 +1686,7 @@ func TestStdioProcessReadWaitsForOutput(t *testing.T) {
 	input += `],"cwd":` + quote(cwd) + `,"env":{},"tty":false,"pipeStdin":false}}` + "\n" +
 		`{"id":2,"method":"process/read","params":{"processId":"proc-wait","afterSeq":0,"waitMs":1500}}` + "\n"
 	var stdout bytes.Buffer
-	if err := NewServer().Serve(context.Background(), strings.NewReader(input), &stdout); err != nil {
+	if err := newSequentialStdioServer().Serve(context.Background(), strings.NewReader(input), &stdout); err != nil {
 		t.Fatalf("Serve() error = %v", err)
 	}
 	var read *ReadResponse
@@ -1903,7 +1938,7 @@ func TestCopyPathPreservesSymlink(t *testing.T) {
 	}
 
 	destination := filepath.Join(root, "dst")
-	if _, err := copyPath(&FSCopyParams{SourcePath: source, DestinationPath: destination, Recursive: true}); err != nil {
+	if _, err := copyPath(context.Background(), &FSCopyParams{SourcePath: source, DestinationPath: destination, Recursive: true}); err != nil {
 		t.Fatalf("copyPath(directory) error = %v", err)
 	}
 	copiedLink := filepath.Join(destination, "target-link")
@@ -1923,7 +1958,7 @@ func TestCopyPathPreservesSymlink(t *testing.T) {
 	}
 
 	singleLink := filepath.Join(root, "single-link")
-	if _, err := copyPath(&FSCopyParams{SourcePath: filepath.Join(source, "target-link"), DestinationPath: singleLink}); err != nil {
+	if _, err := copyPath(context.Background(), &FSCopyParams{SourcePath: filepath.Join(source, "target-link"), DestinationPath: singleLink}); err != nil {
 		t.Fatalf("copyPath(symlink) error = %v", err)
 	}
 	info, err = os.Lstat(singleLink)
@@ -1943,7 +1978,7 @@ func TestGetMetadataIncludesCreatedAtOnWindows(t *testing.T) {
 	if err := os.WriteFile(path, []byte("created"), 0o600); err != nil {
 		t.Fatalf("WriteFile() error = %v", err)
 	}
-	metadata, err := getMetadata(&FSGetMetadataParams{Path: path})
+	metadata, err := getMetadata(context.Background(), &FSGetMetadataParams{Path: path})
 	if err != nil {
 		t.Fatalf("getMetadata() error = %v", err)
 	}
@@ -1994,7 +2029,7 @@ func TestWriteFileNoFollowRejectsSymlinkTarget(t *testing.T) {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
 	disabled := false
-	_, err := writeFile(&FSWriteFileParams{
+	_, err := writeFile(context.Background(), &FSWriteFileParams{
 		Path:           filepath.Join(dir, "linked", "secret.txt"),
 		DataBase64:     base64.StdEncoding.EncodeToString([]byte("evil")),
 		FollowSymlinks: &disabled,
@@ -2016,19 +2051,19 @@ func TestRemovePathDefaultsRecursiveAndForce(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(directory, "nested", "file.txt"), []byte("data"), 0o600); err != nil {
 		t.Fatalf("WriteFile() error = %v", err)
 	}
-	if _, err := removePath(&FSRemoveParams{Path: directory}); err != nil {
+	if _, err := removePath(context.Background(), &FSRemoveParams{Path: directory}); err != nil {
 		t.Fatalf("removePath(default recursive) error = %v", err)
 	}
 	if _, err := os.Stat(directory); !os.IsNotExist(err) {
 		t.Fatalf("Stat(directory) error = %v, want not exist", err)
 	}
-	if _, err := removePath(&FSRemoveParams{Path: filepath.Join(root, "missing")}); err != nil {
+	if _, err := removePath(context.Background(), &FSRemoveParams{Path: filepath.Join(root, "missing")}); err != nil {
 		t.Fatalf("removePath(default force missing) error = %v", err)
 	}
 }
 
 func TestWriteFileInvalidBase64Message(t *testing.T) {
-	_, err := writeFile(&FSWriteFileParams{Path: filepath.Join(t.TempDir(), "bad.txt"), DataBase64: "not base64"})
+	_, err := writeFile(context.Background(), &FSWriteFileParams{Path: filepath.Join(t.TempDir(), "bad.txt"), DataBase64: "not base64"})
 	if err == nil || !strings.Contains(err.Error(), "fs/writeFile requires valid base64 dataBase64") {
 		t.Fatalf("writeFile() error = %v", err)
 	}
@@ -2037,6 +2072,15 @@ func TestWriteFileInvalidBase64Message(t *testing.T) {
 func quote(value string) string {
 	data, _ := json.Marshal(value)
 	return string(data)
+}
+
+// newSequentialStdioServer dispatches one request at a time. The legacy stdio
+// tests pipeline dependent requests and read their replies in order, so they
+// select sequential dispatch explicitly (Rust #67263: `--concurrent-requests 1`).
+func newSequentialStdioServer() *Server {
+	server := NewServer()
+	server.SetConcurrentRequests(1)
+	return server
 }
 
 func mustCurrentPathURI(t *testing.T) string {

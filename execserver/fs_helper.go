@@ -3,6 +3,7 @@ package execserver
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -35,13 +37,6 @@ const (
 
 var fsHelperCommandForExecutable = func(executable string) []string {
 	return []string{executable, FSHelperArg1}
-}
-
-func windowsSandboxProxySettingsModeForFS(mode WindowsSandboxProxySettingsMode) windowssandbox.ProxySettingsMode {
-	if mode == WindowsSandboxProxySettingsPreserve {
-		return windowssandbox.ProxySettingsPreserve
-	}
-	return windowssandbox.ProxySettingsReconcile
 }
 
 type fsHelperRequest struct {
@@ -114,7 +109,7 @@ func runDirectFSHelperRequest(request *fsHelperRequest) (json.RawMessage, error)
 			return nil, err
 		}
 		params.Sandbox = nil
-		response, err := readFile(&params)
+		response, err := readFile(context.Background(), &params)
 		return marshalResponse(response, err)
 	case MethodFSWriteFile:
 		var params FSWriteFileParams
@@ -122,7 +117,7 @@ func runDirectFSHelperRequest(request *fsHelperRequest) (json.RawMessage, error)
 			return nil, err
 		}
 		params.Sandbox = nil
-		response, err := writeFile(&params)
+		response, err := writeFile(context.Background(), &params)
 		return marshalResponse(response, err)
 	case MethodFSCreateDirectory:
 		var params FSCreateDirectoryParams
@@ -130,7 +125,7 @@ func runDirectFSHelperRequest(request *fsHelperRequest) (json.RawMessage, error)
 			return nil, err
 		}
 		params.Sandbox = nil
-		response, err := createDirectory(&params)
+		response, err := createDirectory(context.Background(), &params)
 		return marshalResponse(response, err)
 	case MethodFSGetMetadata:
 		var params FSGetMetadataParams
@@ -138,7 +133,17 @@ func runDirectFSHelperRequest(request *fsHelperRequest) (json.RawMessage, error)
 			return nil, err
 		}
 		params.Sandbox = nil
-		response, err := getMetadata(&params)
+		response, err := getMetadata(context.Background(), &params)
+		return marshalResponse(response, err)
+	case MethodFSGetMetadataBatch:
+		var params FSGetMetadataBatchParams
+		if err := json.Unmarshal(request.Params, &params); err != nil {
+			return nil, err
+		}
+		// The helper runs inside the sandbox, so the batch resolves without
+		// another helper launch (Rust #63266 run_direct_request).
+		params.Sandbox = nil
+		response, err := getMetadataBatch(context.Background(), &params)
 		return marshalResponse(response, err)
 	case MethodFSCanonicalize:
 		var params FSCanonicalizeParams
@@ -146,7 +151,7 @@ func runDirectFSHelperRequest(request *fsHelperRequest) (json.RawMessage, error)
 			return nil, err
 		}
 		params.Sandbox = nil
-		response, err := canonicalize(&params)
+		response, err := canonicalize(context.Background(), &params)
 		return marshalResponse(response, err)
 	case MethodFSReadDirectory:
 		var params FSReadDirectoryParams
@@ -154,7 +159,7 @@ func runDirectFSHelperRequest(request *fsHelperRequest) (json.RawMessage, error)
 			return nil, err
 		}
 		params.Sandbox = nil
-		response, err := readDirectory(&params)
+		response, err := readDirectory(context.Background(), &params)
 		return marshalResponse(response, err)
 	case MethodFSWalk:
 		var params FSWalkParams
@@ -162,7 +167,7 @@ func runDirectFSHelperRequest(request *fsHelperRequest) (json.RawMessage, error)
 			return nil, err
 		}
 		params.Sandbox = nil
-		response, err := walkPath(&params)
+		response, err := walkPath(context.Background(), &params)
 		return marshalResponse(response, err)
 	case MethodFSRemove:
 		var params FSRemoveParams
@@ -170,7 +175,7 @@ func runDirectFSHelperRequest(request *fsHelperRequest) (json.RawMessage, error)
 			return nil, err
 		}
 		params.Sandbox = nil
-		response, err := removePath(&params)
+		response, err := removePath(context.Background(), &params)
 		return marshalResponse(response, err)
 	case MethodFSCopy:
 		var params FSCopyParams
@@ -178,17 +183,21 @@ func runDirectFSHelperRequest(request *fsHelperRequest) (json.RawMessage, error)
 			return nil, err
 		}
 		params.Sandbox = nil
-		response, err := copyPath(&params)
+		response, err := copyPath(context.Background(), &params)
 		return marshalResponse(response, err)
 	default:
 		return nil, requestError(-32602, fmt.Sprintf("unknown fs helper operation %s", request.Operation))
 	}
 }
 
-func runSandboxedFSOperation(ctx *FileSystemSandboxContext, operation string, params any, target any) (bool, error) {
+func runSandboxedFSOperation(traceCtx context.Context, ctx *FileSystemSandboxContext, operation string, params any, target any) (bool, error) {
 	required, profile, profileJSON, cwd, workspaceRoots, err := prepareFSSandboxForOperation(ctx, operation)
 	if err != nil || !required {
 		return required, err
+	}
+	traceCtx, span := startExecServerSpan(traceCtx, "fs.sandbox_execute", map[string]string{"operation": operation})
+	if span != nil {
+		defer span.End()
 	}
 	paramsJSON, err := json.Marshal(params)
 	if err != nil {
@@ -211,13 +220,17 @@ func runSandboxedFSOperation(ctx *FileSystemSandboxContext, operation string, pa
 	if ctx != nil {
 		allowedSymlinkedCodexHome = ctx.allowedSymlinkedCodexHome
 	}
-	command, env, err := fsSandboxCommand(ctx, profile, profileJSON, cwd, workspaceRoots, allowedSymlinkedCodexHome)
+	command, env, plan, err := fsSandboxCommand(ctx, profile, profileJSON, cwd, workspaceRoots, allowedSymlinkedCodexHome)
 	if err != nil {
 		return true, err
 	}
+	// Rust #61276 records the helper policy's entry count during launch
+	// preparation, after materializing project roots and before the minimal and
+	// runtime read grants are appended (sandboxing::launch::PreparedLaunchPolicy).
+	setExecServerSpanAttribute(traceCtx, "permission_entries", int64(plan.PermissionEntryCount))
 	cmd := exec.Command(command[0], command[1:]...)
 	cmd.Dir = fsHelperLaunchRoot(cwd)
-	cmd.Env = envPairs(env)
+	cmd.Env = fsHelperLauncherEnv(env)
 	// Rust #48483: the helper is piped, so it must not allocate a console window
 	// when the exec server itself has no console.
 	envutil.SuppressConsoleWindow(cmd)
@@ -329,6 +342,9 @@ func prepareFSSandboxForOperation(ctx *FileSystemSandboxContext, operation strin
 		return true, nil, "", "", nil, requestError(-32602, fmt.Sprintf("current directory is not absolute: %s", cwd))
 	}
 	convention := fsSandboxPathConvention(cwd)
+	// Rust #58195 omits the sandbox context for an operation the policy does not
+	// restrict, so older executors do not sandbox it; a context that survives is
+	// then always prepared with SandboxablePreference::Require below.
 	if operation != "" && !fsOperationRequiresSandbox(operation, profile, convention) {
 		return false, profile, profileJSON, "", nil, nil
 	}
@@ -339,9 +355,6 @@ func prepareFSSandboxForOperation(ctx *FileSystemSandboxContext, operation strin
 			return true, nil, "", "", nil, pathErr
 		}
 		workspaceRoots = append(workspaceRoots, native)
-	}
-	if len(workspaceRoots) == 0 {
-		workspaceRoots = []string{cwd}
 	}
 	return true, profile, profileJSON, cwd, workspaceRoots, nil
 }
@@ -358,7 +371,7 @@ func fsOperationRequiresSandbox(operation string, profile *sandbox.PermissionPro
 	writeRestricted := !policy.HasFullDiskWriteAccess()
 	readRestricted := profile.HasDenyReadEntriesForConvention(convention) || !policy.HasFullDiskReadAccess()
 	switch strings.TrimSpace(operation) {
-	case MethodFSReadFile, MethodFSGetMetadata, MethodFSCanonicalize, MethodFSReadDirectory, MethodFSWalk:
+	case MethodFSReadFile, MethodFSGetMetadata, MethodFSGetMetadataBatch, MethodFSCanonicalize, MethodFSReadDirectory, MethodFSWalk:
 		return readRestricted
 	case MethodFSWriteFile, MethodFSCreateDirectory, MethodFSRemove, MethodFSCopy:
 		return writeRestricted
@@ -408,17 +421,162 @@ func fsPermissionsDependOnCWD(raw json.RawMessage) bool {
 	return false
 }
 
-func fsSandboxCommand(ctx *FileSystemSandboxContext, profile *sandbox.PermissionProfile, profileJSON string, cwd string, workspaceRoots []string, allowedSymlinkedCodexHome string) ([]string, map[string]string, error) {
+func fsSandboxCommand(ctx *FileSystemSandboxContext, profile *sandbox.PermissionProfile, profileJSON string, cwd string, workspaceRoots []string, allowedSymlinkedCodexHome string) ([]string, map[string]string, *sandbox.CommandRunPlan, error) {
 	executable, err := os.Executable()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	executable, err = filepath.Abs(executable)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
+	}
+	// Rust #61276 rejects a policy working directory that does not exist on
+	// this executor before any sandbox preparation runs; the helper must never
+	// receive a path it cannot anchor permissions to.
+	if err := validateFSHelperPolicyCWD(runtime.GOOS, cwd); err != nil {
+		return nil, nil, nil, requestError(-32602, err.Error())
 	}
 	env := fsHelperEnvironment()
 	helperCommand := fsHelperCommandForExecutable(executable)
+	planProfile, resolvedTmpdir, err := resolveFSHelperRelativeTmpdir(runtime.GOOS, env, ctx, profile, LocalTemporaryDirectories(cwd))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	planProfileJSON := profileJSON
+	if resolvedTmpdir {
+		planProfileJSON = ""
+	}
+	plan, err := fsSandboxRunPlan(ctx, planProfile, planProfileJSON, cwd, workspaceRoots, allowedSymlinkedCodexHome, executable, helperCommand)
+	if err != nil {
+		return nil, nil, nil, requestError(-32602, fmt.Sprintf("failed to prepare fs sandbox: %v", err))
+	}
+	if err := plan.UnsupportedError(); err != nil {
+		return nil, nil, nil, requestError(-32602, fmt.Sprintf("failed to prepare fs sandbox: %v", err))
+	}
+	runSandboxIntegrityChecks(plan, string(ctx.SandboxOverride), cwd, plan.Command, env)
+	// Rust #61276: a filesystem helper must never run outside a sandbox. A
+	// non-Windows executor cannot provide the Windows token sandbox a request
+	// asked for, so it reports SandboxUnavailable instead of running the helper
+	// unconfined.
+	if fsHelperWindowsSandboxUnavailable(runtime.GOOS, ctx, cwd) {
+		return nil, nil, nil, requestError(-32602, "filesystem sandbox cannot be enforced on this executor")
+	}
+	if runtime.GOOS != "windows" {
+		return plan.Command, env, plan, nil
+	}
+	selection, err := selectWindowsSandboxForExecutor(ctx.WindowsSandboxLevel, cwd)
+	if err != nil {
+		return nil, nil, nil, requestError(-32602, fmt.Sprintf("failed to prepare fs sandbox: %v", err))
+	}
+	if selection == WindowsSandboxSelectionMXC {
+		return nil, nil, nil, requestError(-32602, "failed to prepare fs sandbox: native MXC is unavailable on this executor")
+	}
+	if selection == WindowsSandboxSelectionDisabled {
+		return nil, nil, nil, requestError(-32602, "filesystem sandbox cannot be enforced on this executor")
+	}
+	level := selection.restrictedTokenLevel()
+	args, err := windowssandbox.CreateWindowsSandboxCommandArgsForPermissionProfile(windowssandbox.WindowsSandboxCommandArgsRequest{
+		Command:                          helperCommand,
+		CommandCWD:                       plan.CommandCWD,
+		WorkspaceRoots:                   workspaceRoots,
+		Env:                              env,
+		PermissionProfile:                plan.PermissionProfile,
+		WindowsSandboxLevel:              level,
+		ProxySettingsMode:                windowssandbox.ProxySettingsPreserve,
+		ReadRootsIncludePlatformDefaults: true,
+		CodexHome:                        fsHelperCodexHome(),
+		// Rust #44658: filesystem helpers run through short-lived wrappers, so
+		// the executor keeps the desktop alive and hands over its name.
+		PreparePrivateDesktop: true,
+		// The helper reads its request from stdin, so the wrapper must keep the
+		// sandboxed child's stdin piped and forward this process's stdin.
+		StdinOpen: true,
+	})
+	if err != nil {
+		return nil, nil, nil, requestError(-32602, fmt.Sprintf("failed to prepare fs sandbox: %v", err))
+	}
+	// The wrapper runs in a separate process and must inherit the parent's
+	// runtime selection, not a shell-supplied override (Rust #45550).
+	windowssandbox.ApplyWrapperRuntimeEnv(env)
+	return append([]string{executable}, args...), env, plan, nil
+}
+
+// resolveFSHelperRelativeTmpdir mirrors Rust #64976 (exec-server/src/fs_sandbox.rs).
+// The Linux binder freezes `:tmpdir` into the policy before the helper starts
+// at the filesystem root, so a relative TMPDIR must be resolved against the
+// executor's cwd, exactly as environment/info does. The helper's own launch
+// environment keeps the original TMPDIR for its scratch files.
+func resolveFSHelperRelativeTmpdir(goos string, env map[string]string, ctx *FileSystemSandboxContext, profile *sandbox.PermissionProfile, directories []string) (*sandbox.PermissionProfile, bool, error) {
+	if goos != "linux" || profile == nil {
+		return profile, false, nil
+	}
+	tmpdir := env["TMPDIR"]
+	if tmpdir == "" || filepath.IsAbs(tmpdir) || !sandbox.HasTmpdirEntry(*profile) {
+		return profile, false, nil
+	}
+	if ctx.TemporaryDirectories != nil && !slices.Equal(ctx.TemporaryDirectories, directories) {
+		return nil, false, requestError(-32602, "temporary directories do not match the executor")
+	}
+	if len(directories) == 0 {
+		return nil, false, requestError(-32602, "cannot resolve relative TMPDIR on the executor")
+	}
+	resolved, err := nativeExecServerPath(directories[0], "temporary directory")
+	if err != nil {
+		return nil, false, err
+	}
+	updated, err := sandbox.WithResolvedTmpdir(*profile, resolved)
+	if err != nil {
+		return nil, false, requestError(-32602, fmt.Sprintf("failed to resolve relative TMPDIR: %v", err))
+	}
+	return updated, true, nil
+}
+
+// validateFSHelperPolicyCWD rejects a policy working directory whose absolute
+// path convention does not match the executor (Rust #61276's native_path
+// "sandbox policy cwd" / "sandbox workspace root" checks). An empty or
+// convention-less value is left to the sandbox plan, which already anchors
+// relative rules to the launch root.
+func validateFSHelperPolicyCWD(goos string, cwd string) error {
+	cwd = strings.TrimSpace(cwd)
+	if cwd == "" {
+		return nil
+	}
+	convention := fsSandboxPathConvention(cwd)
+	if convention == "" {
+		return nil
+	}
+	if (goos == "windows") != (convention == utils.ConventionWindows) {
+		return fmt.Errorf("'%s' is invalid on '%s'", cwd, goos)
+	}
+	return nil
+}
+
+// fsHelperWindowsSandboxUnavailable reports whether a filesystem-helper request
+// asks for a Windows token sandbox on an executor that cannot enforce it
+// (Rust #61276 SandboxUnavailable).
+func fsHelperWindowsSandboxUnavailable(goos string, ctx *FileSystemSandboxContext, cwd string) bool {
+	if goos == "windows" || ctx == nil {
+		return false
+	}
+	if !executorPathUsesWindowsConvention(cwd) {
+		return false
+	}
+	selection, err := selectWindowsSandboxForExecutor(ctx.WindowsSandboxLevel, cwd)
+	if err != nil {
+		return false
+	}
+	return selection != WindowsSandboxSelectionDisabled
+}
+
+// fsSandboxRunPlan prepares the shared permission boundary used by both the
+// platform sandbox command and the Windows restricted-token wrapper.
+func fsSandboxRunPlan(ctx *FileSystemSandboxContext, profile *sandbox.PermissionProfile, profileJSON string, cwd string, workspaceRoots []string, allowedSymlinkedCodexHome, executable string, helperCommand []string) (*sandbox.CommandRunPlan, error) {
+	// Legacy Landlock does not need runtime executable grants (Rust #61138).
+	var readableRoots []string
+	if !ctx.UseLegacyLandlock {
+		readableRoots = fsHelperReadableRoots(executable, ctx.codexLinuxSandboxExe)
+	}
+
 	plan, err := sandbox.BuildCommandRunPlan(&sandbox.CommandRunRequest{
 		ResolvedPermissionProfile:     profile,
 		ResolvedPermissionProfileID:   "exec-server-fs-helper",
@@ -432,53 +590,30 @@ func fsSandboxCommand(ctx *FileSystemSandboxContext, profile *sandbox.Permission
 		// Rust #38561: filesystem helpers only need access to their own
 		// executables; granting the containing directory would make unrelated
 		// sibling files readable.
-		SandboxReadableRoots:      fsHelperReadableRoots(executable),
+		SandboxReadableRoots:      readableRoots,
+		CodexLinuxSandboxExe:      ctx.codexLinuxSandboxExe,
+		SandboxDisableNetwork:     true,
 		UseLegacyLandlock:         ctx.UseLegacyLandlock,
 		AllowedSymlinkedCodexHome: allowedSymlinkedCodexHome,
+		LinuxSandboxPIDNamespace:  sandbox.LinuxSandboxPIDNamespace(ctx.linuxSandboxPIDNamespace),
 		Command:                   helperCommand,
 	})
 	if err != nil {
-		return nil, nil, requestError(-32602, fmt.Sprintf("failed to prepare fs sandbox: %v", err))
+		return nil, err
 	}
-	if err := plan.UnsupportedError(); err != nil {
-		return nil, nil, requestError(-32602, fmt.Sprintf("failed to prepare fs sandbox: %v", err))
+	if runtime.GOOS == "windows" {
+		bound, err := sandbox.BindWindowsHelperDenialGlobs(plan.PermissionProfile, cwd)
+		if err != nil {
+			return nil, err
+		}
+		plan.PermissionProfile = bound
+		plan.PermissionProfileJSON, err = sandbox.RuntimePermissionProfileJSON(*bound)
+		if err != nil {
+			return nil, err
+		}
 	}
-	runSandboxIntegrityChecks(plan, string(ctx.SandboxOverride), cwd, plan.Command, env)
-	if runtime.GOOS != "windows" {
-		return plan.Command, env, nil
-	}
-	selection, err := selectWindowsSandboxForExecutor(ctx.WindowsSandboxLevel, cwd)
-	if err != nil {
-		return nil, nil, requestError(-32602, fmt.Sprintf("failed to prepare fs sandbox: %v", err))
-	}
-	if selection == WindowsSandboxSelectionMXC {
-		return nil, nil, requestError(-32602, "failed to prepare fs sandbox: native MXC is unavailable on this executor")
-	}
-	if selection == WindowsSandboxSelectionDisabled {
-		return helperCommand, env, nil
-	}
-	level := selection.restrictedTokenLevel()
-	args, err := windowssandbox.CreateWindowsSandboxCommandArgsForPermissionProfile(windowssandbox.WindowsSandboxCommandArgsRequest{
-		Command:                          helperCommand,
-		CommandCWD:                       cwd,
-		WorkspaceRoots:                   workspaceRoots,
-		Env:                              env,
-		PermissionProfile:                profile,
-		WindowsSandboxLevel:              level,
-		ProxySettingsMode:                windowsSandboxProxySettingsModeForFS(ctx.WindowsSandboxProxySettingsMode),
-		ReadRootsIncludePlatformDefaults: true,
-		CodexHome:                        fsHelperCodexHome(),
-		// Rust #44658: filesystem helpers run through short-lived wrappers, so
-		// the executor keeps the desktop alive and hands over its name.
-		PreparePrivateDesktop: true,
-	})
-	if err != nil {
-		return nil, nil, requestError(-32602, fmt.Sprintf("failed to prepare fs sandbox: %v", err))
-	}
-	// The wrapper runs in a separate process and must inherit the parent's
-	// runtime selection, not a shell-supplied override (Rust #45550).
-	windowssandbox.ApplyWrapperRuntimeEnv(env)
-	return append([]string{executable}, args...), env, nil
+	return plan, nil
+
 }
 
 // fsHelperLaunchRoot returns the filesystem root that contains the policy cwd.
@@ -496,14 +631,26 @@ func fsHelperLaunchRoot(cwd string) string {
 	return volume + string(filepath.Separator)
 }
 
-// fsHelperReadableRoots returns the absolute readable roots for a filesystem
-// helper: only the helper executable itself (Rust helper_read_roots #38561).
-func fsHelperReadableRoots(executable string) []string {
-	executable = strings.TrimSpace(executable)
-	if executable == "" {
-		return nil
+// fsHelperReadableRoots returns the exact executables a filesystem helper may
+// read. The Go helper is the current executable; a separately dispatched Linux
+// sandbox launcher is granted too when it differs (Rust helper_read_roots
+// #38561/#61138). Parent directories are never granted.
+func fsHelperReadableRoots(executable, linuxSandboxExe string) []string {
+	var roots []string
+	seen := map[string]bool{}
+	for _, path := range []string{executable, linuxSandboxExe} {
+		path = strings.TrimSpace(path)
+		if path == "" {
+			continue
+		}
+		path = filepath.Clean(path)
+		if seen[path] {
+			continue
+		}
+		seen[path] = true
+		roots = append(roots, path)
 	}
-	return []string{filepath.Clean(executable)}
+	return roots
 }
 
 func fsHelperEnvironment() map[string]string {
@@ -656,4 +803,33 @@ func terminateFSHelper(cmd *exec.Cmd) {
 	}
 	_ = cmd.Process.Kill()
 	_ = cmd.Wait()
+}
+
+// fsHelperLauncherEnv builds the environment for the launcher process that runs
+// the helper. On Windows that process is the sandbox wrapper, which resolves the
+// executor profile to build the restricted token and ACLs, so it needs the
+// profile variables; the sandboxed helper itself still receives only the
+// allowlisted map (fsHelperEnvironmentFrom). Rust does the same split: the
+// launcher runs in the executor's environment and the helper gets the filtered
+// one.
+func fsHelperLauncherEnv(env map[string]string) []string {
+	pairs := envPairs(env)
+	if runtime.GOOS != "windows" {
+		return pairs
+	}
+	seen := map[string]bool{}
+	for _, pair := range pairs {
+		if name, _, ok := strings.Cut(pair, "="); ok {
+			seen[strings.ToUpper(name)] = true
+		}
+	}
+	for _, key := range []string{"USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "SystemDrive", "SystemRoot", "LOCALAPPDATA"} {
+		if seen[strings.ToUpper(key)] {
+			continue
+		}
+		if value := os.Getenv(key); value != "" {
+			pairs = append(pairs, key+"="+value)
+		}
+	}
+	return pairs
 }

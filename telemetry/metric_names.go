@@ -13,8 +13,13 @@ import (
 var ReasoningItemsRemovedBoundaries = []float64{0, 1, 2, 4, 8, 16, 32, 64, 128, 256}
 
 const (
-	ToolCallCountMetric                        = "codex.tool.call"
-	ToolCallDurationMetric                     = "codex.tool.call.duration_ms"
+	ToolCallCountMetric    = "codex.tool.call"
+	ToolCallDurationMetric = "codex.tool.call.duration_ms"
+	// ExecCommandDurationTotalMetric and ExecCommandCountMetric are the paired
+	// Statsig-exported counters for the built-in exec_command handler interval,
+	// including shell setup through exit or the first yield (Rust #62507).
+	ExecCommandDurationTotalMetric             = "codex.exec_command.duration_total_ms"
+	ExecCommandCountMetric                     = "codex.exec_command.calls"
 	ToolCallUnifiedExecMetric                  = "codex.tool.unified_exec"
 	ArtifactOperationStartedMetric             = "codex.artifact.operation.started"
 	ArtifactOperationExpectedOutputCountMetric = "codex.artifact.operation.expected_output_count"
@@ -73,10 +78,26 @@ const (
 	GuardianReviewRetryWaitMetric               = "codex.guardian.review.retry_wait_ms"
 	GuardianReviewRetryMetric                   = "codex.guardian.review.retry"
 	GuardianReviewRouteMetric                   = "codex.guardian.review.route"
+	// GuardianReviewTruncationMetric counts one accepted Guardian review input
+	// per component and disposition (omitted or truncated), while
+	// GuardianReviewTruncationBytesMetric reports that input's original,
+	// retained and omitted byte totals (Rust #65313,
+	// core/src/guardian/input_budget.rs::finalize).
+	GuardianReviewTruncationMetric      = "codex.guardian.review.truncation"
+	GuardianReviewTruncationBytesMetric = "codex.guardian.review.truncation.bytes"
 	// GuardianV2FastDecisionMetric counts Guardian v2 decisions that skipped the
 	// synchronous review, tagged by decision and reason (Rust #41666's
 	// `codex.guardian_v2.fast_decision`).
-	GuardianV2FastDecisionMetric         = "codex.guardian_v2.fast_decision"
+	GuardianV2FastDecisionMetric = "codex.guardian_v2.fast_decision"
+	// GuardianHousekeeperOutputViolationMetric counts the routing answers the
+	// Guardian v3 housekeeper had to repair, tagged by reason (Rust #65610
+	// HousekeeperSampler::record_output_violation).
+	GuardianHousekeeperOutputViolationMetric = "codex.guardian_v3.housekeeper.output_violation"
+	// GuardianHousekeeperSkippedOriginalsMetric counts the originals a Guardian
+	// v3 housekeeper reply or route skipped, tagged by reason (Rust #65777
+	// HousekeeperSampler::record_skipped).
+	GuardianHousekeeperSkippedOriginalsMetric = "codex.guardian_v3.housekeeper.skipped_originals"
+
 	GuardianContextRequestTokensMetric   = "codex.guardian.context.request_tokens"
 	GuardianContextSectionCostMetric     = "codex.guardian.context.section_cost"
 	GoalCreatedMetric                    = "codex.goal.created"
@@ -93,6 +114,7 @@ const (
 	CuratedPluginsStartupSyncFinalMetric = "codex.plugins.startup_sync.final"
 	HookRunMetric                        = "codex.hooks.run"
 	HookRunDurationMetric                = "codex.hooks.run.duration_ms"
+
 	// StartupPhaseDurationMetric measures coarse startup phases, tagged by
 	// low-cardinality phase and status.
 	StartupPhaseDurationMetric = "codex.startup.phase.duration_ms"
@@ -166,19 +188,35 @@ const (
 	// #47984, otel/src/metrics/names.rs
 	// MULTI_AGENT_SPAWN_PHASE_DURATION_METRIC).
 	MultiAgentSpawnPhaseDurationMetric = "codex.multi_agent.spawn.phase.duration_ms"
+	// MultiAgentSpawnedMetric counts successful subagent spawns (Rust #62567,
+	// otel/src/metrics/names.rs MULTI_AGENT_SPAWNED_METRIC).
+	MultiAgentSpawnedMetric = "codex.multi_agent.spawned"
+	// MultiAgentTurnLifecycleMetric counts child turn attempt starts and their
+	// single outcome (Rust #62567 MULTI_AGENT_TURN_LIFECYCLE_METRIC).
+	MultiAgentTurnLifecycleMetric = "codex.multi_agent.turn.lifecycle"
+	// MultiAgentStopAcceptedMetric counts accepted close_agent/interrupt_agent
+	// calls, including stops of idle or unloaded targets (Rust #62567
+	// MULTI_AGENT_STOP_ACCEPTED_METRIC).
+	MultiAgentStopAcceptedMetric = "codex.multi_agent.stop_accepted"
 )
+
+// GuardianHousekeeperDescriptionBytesMetric measures one UTF-8 byte length per
+// channel description the housekeeper model generated, before filtering,
+// deduplication or truncation (Rust #65727
+// HousekeeperSampler::record_description_bytes).
+const GuardianHousekeeperDescriptionBytesMetric = "codex.guardian_v3.housekeeper.description_bytes"
 
 // ConversationTurnCountMetric mirrors config.rs's local
 // CONVERSATION_TURN_COUNT_METRIC.
 const ConversationTurnCountMetric = "codex.conversation.turn.count"
 
 // AdditionalContextValueBytesBuckets mirrors Rust
-// ADDITIONAL_CONTEXT_VALUE_BYTES_BUCKETS (#58939): logarithmic byte buckets
-// through 4 MiB, with a 4 KiB boundary near the truncation cap.
+// ADDITIONAL_CONTEXT_VALUE_BYTES_BUCKETS (#63843): logarithmic byte buckets
+// through 4 MiB, with a 40 KiB boundary near the truncation cap.
 var AdditionalContextValueBytesBuckets = additionalContextValueBytesBuckets()
 
 func additionalContextValueBytesBuckets() []float64 {
-	buckets := append(metrics.ContextLogBuckets(22), 4096)
+	buckets := append(metrics.ContextLogBuckets(22), 40*1024)
 	sort.Float64s(buckets)
 	out := buckets[:0]
 	for _, bucket := range buckets {

@@ -1,0 +1,37 @@
+{
+  "name": "large-tool-output",
+  "commit": "34fcc28d",
+  "started_at": "2026-10-29T16:43:55.9531789+08:00",
+  "ended_at": "2026-10-29T16:43:55.9531789+08:00",
+  "env": {
+    "elapsed": "6.5787107s",
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows",
+    "heap_after_gc": "69706512",
+    "payload_bytes": "33554432"
+  },
+  "metrics": {
+    "large.tool_output.elapsed_ms": 6578,
+    "large.tool_output.payload_bytes": 33554432,
+    "large.tool_output.peak_heap_bytes": 290911432
+  },
+  "checks": [
+    {
+      "name": "large.tool_output.round_trip",
+      "passed": true,
+      "detail": "len=33554432 want=33554432"
+    },
+    {
+      "name": "large.tool_output.peak_heap",
+      "passed": true,
+      "detail": "peak=290911432 budget=536870912"
+    },
+    {
+      "name": "large.tool_output.proportional",
+      "passed": true,
+      "detail": "peak=290911432 limit=402653184"
+    }
+  ],
+  "passed": true
+}

@@ -31,6 +31,20 @@ type PostPreview struct {
 	Truncated   bool   `json:"truncated"`
 }
 
+// NotificationText renders the attributed notice delivered to a notified agent.
+// Rust parity: message-board types.rs PostPreview::notification_text.
+func (p PostPreview) NotificationText() string {
+	suffix := ""
+	if p.Truncated {
+		suffix = "\n[Use read_post for the rest.]"
+	}
+	return "Message Type: CHANNEL_POST\nSender: " + string(p.Author) +
+		"\nChannel: " + p.ChannelName +
+		"\nMessage ID: " + p.MessageID +
+		"\nThread ID: " + p.ThreadID +
+		"\nPayload:\n" + p.TextPreview + suffix
+}
+
 // PostContent is one bounded post read.
 type PostContent struct {
 	PostMetadata
@@ -114,6 +128,10 @@ type SubscriptionState struct {
 	TargetAgent   agent.AgentPath `json:"target_agent"`
 	Enabled       bool            `json:"enabled"`
 	LastMessageID *string         `json:"last_message_id"`
+	// Description is the subscribed channel's stored description. A reviewer
+	// subscription that starts delivery for a new channel carries it when the
+	// channel has one and it fits the tool-output budget (Rust #65335).
+	Description *string `json:"description,omitempty"`
 }
 
 // Page is a bounded page of results. Counts and the end-of-list marker are

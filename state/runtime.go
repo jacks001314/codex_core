@@ -105,8 +105,19 @@ type StateRuntime struct {
 	// several of them queue on SQLite's own write lock only lengthens the wait a
 	// reader behind them sees, so admission happens before the snapshot is taken.
 	historyWriter chan struct{}
-	metrics       *TaskMetrics
-	closed        bool
+	// turnChangeMu guards the single committed-history subscriber and the
+	// per-thread stop flags a batch that broke continuity sets (Rust #66364
+	// 	hread-store 	urn_sources).
+	turnChangeMu      sync.Mutex
+	turnChangeSend    func(TurnChange)
+	turnChangeStopped map[string]bool
+	// closeHooks release resources owned through this runtime, so a derived cache
+	// never outlives the history database it observes (Rust #66364 ties the cache
+	// to the store it was started with).
+	closeHooksMu sync.Mutex
+	closeHooks   []func() error
+	metrics      *TaskMetrics
+	closed       bool
 	// logsMaintenanceMu guards the background diagnostic-log pruning tasks
 	// (Rust #49425, upstream 8ea2c0e0d4).
 	logsMaintenanceMu   sync.Mutex
@@ -281,6 +292,12 @@ func (r *StateRuntime) Close() error {
 	if r == nil || !r.ownsDBs {
 		return nil
 	}
+	var hookErrs []error
+	for _, hook := range r.takeCloseHooks() {
+		if err := hook(); err != nil {
+			hookErrs = append(hookErrs, err)
+		}
+	}
 	r.threadHistoryMu.Lock()
 	historyDB := r.threadHistoryDB
 	alreadyClosed := r.closed
@@ -307,14 +324,14 @@ func (r *StateRuntime) Close() error {
 	memoriesV2DB := r.memoriesV2DB
 	r.memoriesV2DB = nil
 	r.memoriesV2Mu.Unlock()
-	return errors.Join(
+	return errors.Join(append(hookErrs,
 		closeSQLiteDB(memoriesV2DB),
 		closeSQLiteDB(historyDB),
 		closeSQLiteDB(r.memoriesDB),
 		closeSQLiteDB(r.goalsDB),
 		closeSQLiteDB(r.logsDB),
 		closeSQLiteDB(r.stateDB),
-	)
+	)...)
 }
 
 // acquireHistoryWriter takes the single thread-history write permit. The wait
@@ -336,6 +353,19 @@ func (r *StateRuntime) acquireHistoryWriter(ctx context.Context) (func(), error)
 	}
 }
 
+// historyAcquireContext bounds a thread-history operation with the pool's
+// acquire timeout (Rust #63456); a runtime built without SQLite settings keeps
+// the caller's context unchanged.
+func (r *StateRuntime) historyAcquireContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if r == nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		return ctx, func() {}
+	}
+	return r.sqlite.AcquireContext(ctx)
+}
+
 func (r *StateRuntime) ThreadHistoryDB(ctx context.Context) (*sql.DB, error) {
 	if r == nil {
 		return nil, errors.New("state runtime is nil")
@@ -343,6 +373,8 @@ func (r *StateRuntime) ThreadHistoryDB(ctx context.Context) (*sql.DB, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx, cancel := r.historyAcquireContext(ctx)
+	defer cancel()
 	r.threadHistoryMu.Lock()
 	defer r.threadHistoryMu.Unlock()
 	if r.closed {

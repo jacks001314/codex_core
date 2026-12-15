@@ -22,7 +22,7 @@ func TestConfiguredMCPToolHookMarshalRustShape(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"type":"mcp_tool","server":"linear","tool":"get_issue","input":{"id":"ENG-1"},"timeoutSec":9,"statusMessage":"querying"}`
+	want := `{"type":"mcp_tool","server":"linear","tool":"get_issue","input":{"id":"ENG-1"},"timeoutSec":9,"statusMessage":"querying","onFailure":null}`
 	if string(encoded) != want {
 		t.Fatalf("MCP tool hook JSON = %s, want %s", encoded, want)
 	}
@@ -270,6 +270,24 @@ func TestServiceReadConfigWithLayersAndOrigins(t *testing.T) {
 	}
 	if len(response.Layers) != 1 || response.Layers[0].Name.Type != LayerSourceUser {
 		t.Fatalf("layers = %+v", response.Layers)
+	}
+}
+
+// Rust #61663: config reads with a relative cwd succeed and reflect external
+// configuration edits made after the service was created.
+func TestServiceReadConfigWithRelativeCWDPicksUpExternalEditsLikeRust(t *testing.T) {
+	home := t.TempDir()
+	service := NewConfigService(home)
+	cwd := "."
+	for _, model := range []string{"before", "after"} {
+		writeConfig(t, home, "model = \""+model+"\"\n")
+		response, err := service.Read(&ConfigReadParams{CWD: &cwd})
+		if err != nil {
+			t.Fatalf("Read(cwd=%q) error = %v", cwd, err)
+		}
+		if got := response.Config["model"]; got != model {
+			t.Fatalf("model = %v, want %s", got, model)
+		}
 	}
 }
 

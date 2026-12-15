@@ -30,6 +30,12 @@ const (
 	maxSerializedMCPToolBytes = 8_000
 )
 
+// ErrEncryptedAgentPluginToolTooLarge mirrors the Rust rejection in
+// agent_plugin_mcp_tool_to_responses_api_tool: replacing an encrypted tool's
+// parameters with an accept-anything object would drop the markers Responses
+// needs, so the declaration fails instead.
+var ErrEncryptedAgentPluginToolTooLarge = errors.New("encrypted MCP tool parameters exceed the plugin tool size limit")
+
 // ActorConfirmationPolicies carries the issuing model's Browser Use and native
 // Computer Use confirmation-policy Markdown (Rust
 // protocol::openai_models::ConfirmationPolicies, #41072), forwarded verbatim in
@@ -53,19 +59,6 @@ func IsNodeReplBackedConnector(server string, connectorID string) bool {
 	server = strings.TrimSpace(server)
 	return IsNodeReplBackedServer(server) ||
 		(IsCodexAppsMCPServerName(server) && strings.TrimSpace(connectorID) == BrowserConnectorID)
-}
-
-// McpCallSource is the identity of one completed MCP tools/call, reported to the
-// thread's cumulative attribution recorder (Rust
-// `codex_protocol::mcp::McpAttributionSource` as built by
-// `core/src/mcp_tool_call.rs`). ConnectorID is set only for a host-owned apps
-// server; the first turn is the originating turn id.
-type McpCallSource struct {
-	ConnectorID *string
-	PluginID    *string
-	ServerName  string
-	ToolName    string
-	FirstTurnID string
 }
 
 func mustMarshalJSON(value any) []byte {
@@ -112,10 +105,21 @@ type ToolExecutorOptions struct {
 	// (Rust #58378). Nil omits both keys unless the turn installed one.
 	AgentMetadataRecipient *AgentMCPMetadataRecipient
 	ToolRequestMetaHook    *MCPToolRequestMetaHook
+	// SearchMCP enforces the issuing step's managed Search selection and
+	// contributes openai/search_context for the trusted Search registration.
+	SearchMCP *SearchMCPOptions
+	// SafeImageDecoder mirrors the safe_image_decoder feature: MCP image content
+	// is validated through the selected prompt image decoder.
+	SafeImageDecoder bool
 	// ToolAdmission runs after approval and immediately before dispatch. It
 	// lets the host reject a stale prepared call when another provider has since
 	// taken ownership of the thread.
 	ToolAdmission func(serverName string, toolName string, callID string) error
+	// DirectAppsToolStartObserver reports a direct, host-owned Apps call for the
+	// matching resource URI that passed admission and is about to reach the MCP
+	// peer (Rust #65560). The caller decides the turn's watch; nil disables the
+	// report.
+	DirectAppsToolStartObserver func(callID string, resourceURI string)
 	// ResolvedServer is this executor's effective MCP registration. Matching the
 	// recipient requires the loaded source, plugin attribution, environment and
 	// transport, not just the server name.
@@ -163,6 +167,11 @@ type ToolExecutorOptions struct {
 	// a host-owned apps server; the record itself is written by the tool
 	// dispatcher.
 	CaptureResultMetadata bool
+	// CaptureResultBody exposes the server's own result so the turn can retain an
+	// eligible connector result body (Rust #62392). The caller decides
+	// eligibility; the executor only snapshots the raw result before any
+	// rewriting.
+	CaptureResultBody bool
 	// SessionID and WindowID are the turn's session identity and conversation
 	// window identity (`{thread_id}:{window_number}`); every MCP request reports
 	// them as `sessionId` and `windowId` in `_meta` (Rust #45409). They default
@@ -174,10 +183,6 @@ type ToolExecutorOptions struct {
 	// model-facing rewrite can change it (Rust #45716's classification). Nil
 	// leaves the report off.
 	ConnectorAuthFailureObserver func(callID string)
-	// MCPSourceObserver receives every completed tools/call so the thread can
-	// accumulate its cumulative MCP attribution (Rust `record_mcp_source`). Nil
-	// leaves the report off.
-	MCPSourceObserver func(source McpCallSource)
 }
 
 // AuthElicitationOptions carries the turn-scoped hooks the Codex Apps auth
@@ -226,7 +231,9 @@ type ToolExecutor struct {
 	turnRootTurnID                func() string
 	agentMetadataRecipient        *AgentMCPMetadataRecipient
 	toolRequestMetaHook           *MCPToolRequestMetaHook
+	searchMCP                     *SearchMCPOptions
 	toolAdmission                 func(serverName string, toolName string, callID string) error
+	directAppsToolStartObserver   func(callID string, resourceURI string)
 	resolvedServer                *ResolvedServer
 	turnCyberAccessProgram        func() string
 	hostOwnedApps                 bool
@@ -239,10 +246,11 @@ type ToolExecutor struct {
 	authElicitation               *AuthElicitationOptions
 	toolApproval                  *ToolApprovalOptions
 	captureResultMetadata         bool
+	captureResultBody             bool
 	connectorAuthFailureObserver  func(callID string)
-	mcpSourceObserver             func(source McpCallSource)
 	toolInputSchemaMaxBytes       int
 	codeModeInputSchemaMaxBytes   int
+	safeImageDecoder              bool
 }
 
 func NewToolExecutor(options *ToolExecutorOptions) *ToolExecutor {
@@ -275,7 +283,9 @@ func NewToolExecutor(options *ToolExecutorOptions) *ToolExecutor {
 	executor.turnRootTurnID = options.TurnRootTurnID
 	executor.agentMetadataRecipient = options.AgentMetadataRecipient
 	executor.toolRequestMetaHook = options.ToolRequestMetaHook
+	executor.searchMCP = options.SearchMCP
 	executor.toolAdmission = options.ToolAdmission
+	executor.directAppsToolStartObserver = options.DirectAppsToolStartObserver
 	executor.resolvedServer = options.ResolvedServer
 	executor.turnCyberAccessProgram = options.TurnCyberAccessProgram
 	executor.toolInputSchemaMaxBytes = options.ToolInputSchemaMaxBytes
@@ -295,9 +305,17 @@ func NewToolExecutor(options *ToolExecutorOptions) *ToolExecutor {
 	executor.authElicitation = options.AuthElicitation
 	executor.toolApproval = options.ToolApproval
 	executor.captureResultMetadata = options.CaptureResultMetadata
+	executor.captureResultBody = options.CaptureResultBody
 	executor.connectorAuthFailureObserver = options.ConnectorAuthFailureObserver
-	executor.mcpSourceObserver = options.MCPSourceObserver
+	executor.safeImageDecoder = options.SafeImageDecoder
 	return executor
+}
+
+func (e *ToolExecutor) decoder() utils.Decoder {
+	if e != nil && e.safeImageDecoder {
+		return utils.DecoderSanitizer
+	}
+	return utils.DecoderLegacy
 }
 
 func RegisterToolExecutor(registry *tool.Registry, options *ToolExecutorOptions) error {
@@ -387,7 +405,13 @@ func (e *ToolExecutor) Spec() tool.Spec {
 	// The normalized parameters come from this manager shared definition index
 	// (Rust #55724), so schema normalization is not repeated for every session
 	// that sees the same catalog. Cloning keeps the shared definition immutable.
-	parameters := cloneAnyMap(e.resolvedToolDefinition().parameters)
+	definition := e.resolvedToolDefinition()
+	// A failed declaration is excluded at registration (Rust drops the tool),
+	// so callers never observe a partial spec for it.
+	if err := definition.DefinitionError(); err != nil {
+		return tool.Spec{Name: name}
+	}
+	parameters := cloneAnyMap(definition.parameters)
 	return tool.Spec{
 		Name:        name,
 		Description: firstNonEmptyMCP(e.toolInfo.Description, e.toolInfo.Title),
@@ -395,11 +419,12 @@ func (e *ToolExecutor) Spec() tool.Spec {
 		// parameters go through the JsonSchema subset policy (sanitize, prune
 		// unreachable $defs, drop non-subset fields, compact oversized
 		// schemas); the raw schema stays on the executor for calls.
-		InputSchema:         parameters,
-		InputSchemaMaxBytes: maxIntMCP(tool.DefaultCodeModeInputSchemaMaxBytes, e.codeModeInputSchemaMaxBytes),
-		Search:              e.searchInfo(),
-		Parallel:            e.parallel,
-		ReadOnlyHint:        cloneBoolPtrMCP(e.readOnlyHint),
+		InputSchema:              parameters,
+		InputSchemaInferredTypes: append([]string(nil), definition.inferredTypes...),
+		InputSchemaMaxBytes:      maxIntMCP(tool.DefaultCodeModeInputSchemaMaxBytes, e.codeModeInputSchemaMaxBytes),
+		Search:                   e.searchInfo(),
+		Parallel:                 e.parallel,
+		ReadOnlyHint:             cloneBoolPtrMCP(e.readOnlyHint),
 	}
 }
 
@@ -470,6 +495,18 @@ func (e *ToolExecutor) Execute(ctx context.Context, invocation *tool.Invocation)
 			return nil, tool.RespondToModel(err.Error())
 		}
 	}
+	meta, searchErr := e.applySearchMCPAdmission(meta)
+	if searchErr != nil {
+		return nil, tool.RespondToModel(searchErr.Error())
+	}
+	// Rust #65560: a direct, host-owned Apps call that passed local validation
+	// and admission claims the turn's pending milestone watch before the request
+	// reaches the MCP peer.
+	if e.directAppsToolStartObserver != nil && e.hostOwnedApps && isDirectToolCallSource(invocation.Source) {
+		if resourceURI := mcpToolCallResourceURI(e.toolInfo.Meta); resourceURI != "" {
+			e.directAppsToolStartObserver(invocation.CallID, resourceURI)
+		}
+	}
 	callParams := &MCPToolCallParams{
 		Context:    ctx,
 		ServerName: e.resolvedServerName(),
@@ -495,15 +532,17 @@ func (e *ToolExecutor) Execute(ctx context.Context, invocation *tool.Invocation)
 	} else {
 		response, err = e.mcpService().CallTool(callParams)
 	}
-	// Rust `mcp_tool_call.rs`: direct and Code Mode calls share this boundary, and
-	// an approved call that reached the server is attributed even when it
-	// returned an error, because the error may contain peer data.
-	e.recordMcpAttribution()
 	if err != nil {
 		if output, ok := mcpAuthenticationChallengeToolOutput(err); ok {
 			return output, nil
 		}
 		return nil, err
+	}
+	// Rust captures the eligible connector result body from the server's own
+	// result, before elicitation or truncation can rewrite it (#62392).
+	var resultBody *tool.ResultBodySource
+	if e.captureResultBody {
+		resultBody = resultBodySourceFromMCPResponse(response)
 	}
 	// Rust maybe_request_codex_apps_auth_elicitation: a Codex Apps tool call that
 	// failed because the connector needs authentication can prompt the client to
@@ -525,13 +564,19 @@ func (e *ToolExecutor) Execute(ctx context.Context, invocation *tool.Invocation)
 	// Rust #40737: MCP results become typed function-call output content items.
 	// Encrypted content and unstructured content stay as content items, while
 	// structured content is serialized to text.
-	body, contentItems, useContentItems := mcpFunctionCallOutput(response)
+	body, contentItems, useContentItems := mcpFunctionCallOutput(response, e.decoder())
 	data := mcpToolResponseData(response)
 	if useContentItems {
 		data["content_items"] = contentItems
 	}
 	data["server"] = e.resolvedServerName()
 	data["tool"] = e.resolvedRemoteToolName()
+	// Rust #61257 carries the registration scope of an environment-owned MCP
+	// server into the tool-call record; a local registration reports none.
+	if environmentID := e.mcpService().serverEnvironmentID(e.resolvedServerName()); environmentID != "" &&
+		environmentID != DefaultMCPServerEnvironmentID {
+		data["environmentId"] = environmentID
+	}
 	if e.readOnlyHint != nil {
 		data["read_only_hint"] = *e.readOnlyHint
 	}
@@ -544,12 +589,37 @@ func (e *ToolExecutor) Execute(ctx context.Context, invocation *tool.Invocation)
 		data[openAIFileHookInputKey] = rewrittenArguments
 	}
 	return &tool.Output{
-		Success:            !mcpToolCallIsError(response),
-		Body:               body,
-		Data:               data,
-		LogPreview:         mcpLogPreview(body),
-		ToolResultMetadata: e.capturedResultMetadata(response),
+		Success:             !mcpToolCallIsError(response),
+		Body:                body,
+		Data:                data,
+		LogPreview:          mcpLogPreview(body),
+		ToolResultMetadata:  e.capturedResultMetadata(response),
+		ResultBodySource:    resultBody,
+		OutputBudgetApplied: true,
+		// Rust #63540: an MCP call result is the one value Code Mode may print
+		// without a text fallback that duplicates structuredContent.
+		CodeModeResultFormat: tool.CodeModeToolResultFormatMCPCallToolResult,
 	}, nil
+}
+
+// resultBodySourceFromMCPResponse snapshots the parts of the server result that
+// a connector result body may replay (Rust CallToolResult handed to
+// capture_mcp_result).
+func resultBodySourceFromMCPResponse(response *MCPToolCallResponse) *tool.ResultBodySource {
+	if response == nil {
+		return nil
+	}
+	blocks := make([]any, 0, len(response.Content))
+	for _, content := range response.Content {
+		// The raw block keeps the fields the projection validates, including the
+		// `_meta` marker for encrypted content.
+		blocks = append(blocks, content.Raw)
+	}
+	return &tool.ResultBodySource{
+		Content:           blocks,
+		StructuredContent: response.StructuredContent,
+		IsError:           mcpToolCallIsError(response),
+	}
 }
 
 // capturedResultMetadata mirrors Rust #46010: the raw MCP result `_meta` is
@@ -847,10 +917,18 @@ func (e *ToolExecutor) PreToolUsePayload(invocation *tool.Invocation) (*tool.Pre
 	if invocation == nil || invocation.Payload.Kind != tool.PayloadFunction {
 		return nil, false
 	}
+	mcpTool := e.mcpToolContext()
+	if mcpTool != nil {
+		// Rust #65370: extensions see the invocation that issued the call and the
+		// input origin its sampling step froze.
+		origin := invocation.NativeRealtimeOrigin
+		mcpTool.InvocationID = invocation.CallID
+		mcpTool.NativeRealtimeOrigin = &origin
+	}
 	return &tool.PreToolUsePayload{
 		ToolName:  e.hookToolName(),
 		ToolInput: mcpHookToolInput(invocation.Payload.Arguments),
-		McpTool:   e.mcpToolContext(),
+		McpTool:   mcpTool,
 	}, true
 }
 
@@ -959,36 +1037,6 @@ func (e *ToolExecutor) resolvedRemoteToolName() string {
 	return e.resolvedToolName().Name
 }
 
-// recordMcpAttribution reports a completed tools/call to the thread's cumulative
-// MCP attribution recorder (Rust `ExecutedToolCalls::record_mcp_source`).
-func (e *ToolExecutor) recordMcpAttribution() {
-	if e == nil || e.mcpSourceObserver == nil {
-		return
-	}
-	e.mcpSourceObserver(e.mcpCallSource())
-}
-
-// mcpCallSource mirrors Rust's `McpAttributionSource` construction in
-// `core/src/mcp_tool_call.rs`: the connector id is reported only for a
-// host-owned apps server, the plugin id when a plugin contributed the server,
-// and the first turn is the originating turn id.
-func (e *ToolExecutor) mcpCallSource() McpCallSource {
-	source := McpCallSource{
-		ServerName:  e.resolvedServerName(),
-		ToolName:    e.resolvedRemoteToolName(),
-		FirstTurnID: e.turnID,
-	}
-	if e.connectorID != "" && IsCodexAppsMCPServerName(source.ServerName) {
-		connectorID := e.connectorID
-		source.ConnectorID = &connectorID
-	}
-	if e.pluginID != "" {
-		pluginID := e.pluginID
-		source.PluginID = &pluginID
-	}
-	return source
-}
-
 func (e *ToolExecutor) mcpService() *MCPService {
 	if e == nil || e.service == nil {
 		return NewMCPService(nil)
@@ -1095,8 +1143,8 @@ func MCPToolResponseText(response *MCPToolCallResponse) string {
 // (#40737): a single encrypted content item forces content items, otherwise a
 // non-null structured result is serialized to text, and everything else becomes
 // typed content items.
-func mcpFunctionCallOutput(response *MCPToolCallResponse) (body string, contentItems []any, useContentItems bool) {
-	contentItems = mcpToolModelContentItems(response)
+func mcpFunctionCallOutput(response *MCPToolCallResponse, decoder utils.Decoder) (body string, contentItems []any, useContentItems bool) {
+	contentItems = mcpToolModelContentItems(response, decoder)
 	for _, item := range contentItems {
 		if entry, ok := item.(map[string]any); ok && entry["type"] == "encrypted_content" {
 			return MCPToolResponseText(response), contentItems, true
@@ -1122,18 +1170,20 @@ const (
 // mcpToolModelContentItems mirrors Rust convert_mcp_content_to_items: text,
 // image, and audio become typed items; unknown or malformed content is
 // preserved as serialized text so no result is silently dropped.
-func mcpToolModelContentItems(response *MCPToolCallResponse) []any {
+func mcpToolModelContentItems(response *MCPToolCallResponse, decoder utils.Decoder) []any {
 	if response == nil {
 		return []any{}
 	}
 	items := make([]any, 0, len(response.Content))
 	for i := range response.Content {
-		items = append(items, mcpContentToModelItem(response.Content[i].Map()))
+		if item := mcpContentToModelItem(response.Content[i].Map(), decoder); item != nil {
+			items = append(items, item)
+		}
 	}
 	return items
 }
 
-func mcpContentToModelItem(content map[string]any) any {
+func mcpContentToModelItem(content map[string]any, decoder utils.Decoder) any {
 	contentType, _ := content["type"].(string)
 	switch contentType {
 	case "text":
@@ -1152,9 +1202,13 @@ func mcpContentToModelItem(content map[string]any) any {
 		if !ok {
 			return mcpUnknownContentItem(content)
 		}
+		imageURL := mcpContentDataURL(data, mcpContentMimeType(content))
+		if _, err := utils.LoadDataURLForPromptWithDecoder(imageURL, utils.ModeOriginal, decoder); err != nil {
+			return nil
+		}
 		return map[string]any{
 			"type":      "input_image",
-			"image_url": mcpContentDataURL(data, mcpContentMimeType(content)),
+			"image_url": imageURL,
 			"detail":    mcpContentImageDetail(content),
 		}
 	case "audio":
@@ -1297,6 +1351,32 @@ func (e *ToolExecutor) hostedFileUploadContext() *HostedFileUploadContext {
 	}
 }
 
+// mcpToolCallResourceURI returns the resolved _codex_apps resource URI of a
+// call, mirroring Rust's McpToolApprovalMetadata::apps_resource_uri.
+func mcpToolCallResourceURI(meta any) string {
+	base := metadataMap(meta)
+	if base == nil {
+		return ""
+	}
+	nested := metadataMap(base[MCPToolCodexAppsMetaKey])
+	if nested == nil {
+		return ""
+	}
+	uri, _ := nested["resource_uri"].(string)
+	return uri
+}
+
+// isDirectToolCallSource reports Rust's ToolCallSource::Direct and
+// DirectPlaintextMessage, the only sources that fire a direct Apps milestone.
+func isDirectToolCallSource(source string) bool {
+	switch source {
+	case "", "direct", "direct_plaintext_message":
+		return true
+	default:
+		return false
+	}
+}
+
 // mcpToolCallActionName derives the hosted-app action name from the tool's
 // _codex_apps metadata: the last path segment of the resource_uri (Rust
 // MCP_TOOL_RESOURCE_URI_META_KEY = "resource_uri").
@@ -1376,3 +1456,22 @@ var _ tool.PreToolUsePayloadProvider = (*ToolExecutor)(nil)
 var _ tool.PostToolUsePayloadProvider = (*ToolExecutor)(nil)
 var _ tool.HookEnvironmentSelector = (*ToolExecutor)(nil)
 var _ tool.HookInputUpdater = (*ToolExecutor)(nil)
+
+// DefinitionError reports whether this executor's tool declaration is unusable,
+// matching Rust create_tool_spec returning Err. Registration excludes the tool.
+func (e *ToolExecutor) DefinitionError() error {
+	if e == nil {
+		return nil
+	}
+	return e.resolvedToolDefinition().DefinitionError()
+}
+
+// EncryptedInputSchema reports this MCP tool's raw input schema so the router
+// can retain the native call when Responses encrypts its arguments
+// (Rust #66308 retain_native_call).
+func (e *ToolExecutor) EncryptedInputSchema() (map[string]any, bool) {
+	if e == nil {
+		return nil, false
+	}
+	return e.toolInfo.InputSchema, true
+}

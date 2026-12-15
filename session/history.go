@@ -39,6 +39,9 @@ func ApplyHistoryTruncationBudget(item *Item, policy *utils.TruncationPolicy, fu
 	if item == nil || !functionOrCustom {
 		return
 	}
+	if toolAudioBudgetAppliedForItem(item) {
+		return
+	}
 	limit, ok := historyTruncationTokenLimit(item)
 	if !ok {
 		if policy == nil {
@@ -47,6 +50,16 @@ func ApplyHistoryTruncationBudget(item *Item, policy *utils.TruncationPolicy, fu
 		allowance := policy.WithSerializationAllowance()
 		limit = (&allowance).TokenBudget()
 		mergeHistoryHarnessMetadata(item, map[string]any{historyTruncationTokenLimitKey: limit})
+	}
+	ApplyHistoryTruncationLimit(item, limit)
+}
+
+// ApplyHistoryTruncationLimit bounds a recorded tool output with an already
+// resolved history token limit. Rust `ContextManager::record` uses the same
+// limit for the body whether it came from the model policy or a tool override.
+func ApplyHistoryTruncationLimit(item *Item, limit int) {
+	if item == nil || limit < 0 {
+		return
 	}
 	truncation := utils.TokensPolicy(limit)
 	if item.Data != nil {
@@ -93,6 +106,14 @@ func historyTruncationTokenLimit(item *Item) (int, bool) {
 	}
 }
 
+func toolAudioBudgetAppliedForItem(item *Item) bool {
+	if item == nil {
+		return false
+	}
+	applied, _ := harnessMetadata(item.Data)[toolAudioBudgetApplied].(bool)
+	return applied
+}
+
 func mergeHistoryHarnessMetadata(item *Item, fields map[string]any) {
 	if item == nil || len(fields) == 0 {
 		return
@@ -105,6 +126,15 @@ func mergeHistoryHarnessMetadata(item *Item, fields map[string]any) {
 	}
 	for key, value := range fields {
 		metadata[key] = value
+	}
+	writeHistoryHarnessMetadata(item, metadata)
+}
+
+// writeHistoryHarnessMetadata replaces the whole harness sidecar so a caller can
+// drop keys whose positional alignment no longer holds.
+func writeHistoryHarnessMetadata(item *Item, metadata map[string]any) {
+	if item == nil {
+		return
 	}
 	encoded, err := json.Marshal(metadata)
 	if err != nil {
@@ -236,44 +266,120 @@ func InputItemsFromItems(items []Item, options *HistoryBuildOptions) []any {
 // orphan client tool outputs are removed, while calls interrupted before an
 // output was persisted receive a synthetic "aborted" output immediately after
 // the call. User and assistant messages are never removed by this pass.
+// toolPairKind mirrors Rust's `PairKey`: call IDs are scoped to their output
+// kind, and local shell calls share the function kind because upstream
+// represents them with a `function_call_output` (Rust #66636).
+type toolPairKind int
+
+const (
+	toolPairFunction toolPairKind = iota
+	toolPairCustom
+	toolPairSearch
+)
+
+type toolPairKey struct {
+	kind toolPairKind
+	id   string
+}
+
+func historyCallPairKey(item map[string]any) (toolPairKey, bool) {
+	callID := historyString(item["call_id"])
+	if callID == "" {
+		return toolPairKey{}, false
+	}
+	switch historyString(item["type"]) {
+	case "function_call", "local_shell_call":
+		return toolPairKey{kind: toolPairFunction, id: callID}, true
+	case "custom_tool_call":
+		return toolPairKey{kind: toolPairCustom, id: callID}, true
+	case "tool_search_call":
+		return toolPairKey{kind: toolPairSearch, id: callID}, true
+	default:
+		return toolPairKey{}, false
+	}
+}
+
+func historyOutputPairKey(item map[string]any) (toolPairKey, bool) {
+	callID := historyString(item["call_id"])
+	if callID == "" {
+		return toolPairKey{}, false
+	}
+	switch historyString(item["type"]) {
+	case "function_call_output":
+		return toolPairKey{kind: toolPairFunction, id: callID}, true
+	case "custom_tool_call_output":
+		return toolPairKey{kind: toolPairCustom, id: callID}, true
+	case "tool_search_output":
+		return toolPairKey{kind: toolPairSearch, id: callID}, true
+	default:
+		return toolPairKey{}, false
+	}
+}
+
+// toolPairIndex mirrors Rust's `PairIndex`: one membership set per kind.
+type toolPairIndex struct {
+	functions map[string]bool
+	custom    map[string]bool
+	searches  map[string]bool
+}
+
+func (index *toolPairIndex) add(key toolPairKey) {
+	switch key.kind {
+	case toolPairCustom:
+		if index.custom == nil {
+			index.custom = map[string]bool{}
+		}
+		index.custom[key.id] = true
+	case toolPairSearch:
+		if index.searches == nil {
+			index.searches = map[string]bool{}
+		}
+		index.searches[key.id] = true
+	default:
+		if index.functions == nil {
+			index.functions = map[string]bool{}
+		}
+		index.functions[key.id] = true
+	}
+}
+
+func (index *toolPairIndex) contains(key toolPairKey) bool {
+	switch key.kind {
+	case toolPairCustom:
+		return index.custom[key.id]
+	case toolPairSearch:
+		return index.searches[key.id]
+	default:
+		return index.functions[key.id]
+	}
+}
+
+// syntheticToolPairOutput rebuilds the output an interrupted call never
+// persisted, so the call is not left unpaired.
+func syntheticToolPairOutput(key toolPairKey) map[string]any {
+	switch key.kind {
+	case toolPairCustom:
+		return map[string]any{"type": "custom_tool_call_output", "call_id": key.id, "output": "aborted"}
+	case toolPairSearch:
+		return map[string]any{"type": "tool_search_output", "call_id": key.id, "status": "completed", "execution": "client", "tools": []any{}}
+	default:
+		return map[string]any{"type": "function_call_output", "call_id": key.id, "output": "aborted"}
+	}
+}
+
 func normalizeHistoryToolPairs(items []any) []any {
-	functionCalls := map[string]bool{}
-	customCalls := map[string]bool{}
-	toolSearchCalls := map[string]bool{}
-	functionOutputs := map[string]bool{}
-	customOutputs := map[string]bool{}
-	toolSearchOutputs := map[string]bool{}
+	calls := &toolPairIndex{}
+	outputs := &toolPairIndex{}
 	for _, value := range items {
 		item, ok := value.(map[string]any)
 		if !ok {
 			continue
 		}
-		callID := historyString(item["call_id"])
-		switch historyString(item["type"]) {
-		case "function_call", "local_shell_call":
-			if callID != "" {
-				functionCalls[callID] = true
-			}
-		case "custom_tool_call":
-			if callID != "" {
-				customCalls[callID] = true
-			}
-		case "tool_search_call":
-			if callID != "" {
-				toolSearchCalls[callID] = true
-			}
-		case "function_call_output":
-			if callID != "" {
-				functionOutputs[callID] = true
-			}
-		case "custom_tool_call_output":
-			if callID != "" {
-				customOutputs[callID] = true
-			}
-		case "tool_search_output":
-			if callID != "" {
-				toolSearchOutputs[callID] = true
-			}
+		if key, ok := historyCallPairKey(item); ok {
+			calls.add(key)
+		}
+		if key, ok := historyOutputPairKey(item); ok {
+			outputs.add(key)
 		}
 	}
 
@@ -284,23 +390,12 @@ func normalizeHistoryToolPairs(items []any) []any {
 			cleaned = append(cleaned, value)
 			continue
 		}
-		callID := historyString(item["call_id"])
-		switch historyString(item["type"]) {
-		case "function_call_output":
-			// Rust #39782: standalone named outputs (no call id) are external
-			// context and are preserved; only paired outputs without a
-			// matching call are orphans.
-			if callID != "" && !functionCalls[callID] {
-				continue
-			}
-		case "custom_tool_call_output":
-			if callID != "" && !customCalls[callID] {
-				continue
-			}
-		case "tool_search_output":
-			if historyString(item["execution"]) != "server" && callID != "" && !toolSearchCalls[callID] {
-				continue
-			}
+		// Rust #39782: standalone named outputs (no call id) are external context
+		// and are preserved; only paired outputs without a matching call are
+		// orphans. A server-executed tool search output has no client call.
+		if key, ok := historyOutputPairKey(item); ok && !calls.contains(key) &&
+			!(key.kind == toolPairSearch && historyString(item["execution"]) == "server") {
+			continue
 		}
 		cleaned = append(cleaned, value)
 	}
@@ -312,24 +407,11 @@ func normalizeHistoryToolPairs(items []any) []any {
 		if !ok {
 			continue
 		}
-		callID := historyString(item["call_id"])
-		if callID == "" {
+		key, ok := historyCallPairKey(item)
+		if !ok || outputs.contains(key) {
 			continue
 		}
-		switch historyString(item["type"]) {
-		case "function_call", "local_shell_call":
-			if !functionOutputs[callID] {
-				out = append(out, map[string]any{"type": "function_call_output", "call_id": callID, "output": "aborted"})
-			}
-		case "custom_tool_call":
-			if !customOutputs[callID] {
-				out = append(out, map[string]any{"type": "custom_tool_call_output", "call_id": callID, "output": "aborted"})
-			}
-		case "tool_search_call":
-			if !toolSearchOutputs[callID] {
-				out = append(out, map[string]any{"type": "tool_search_output", "call_id": callID, "status": "completed", "execution": "client", "tools": []any{}})
-			}
-		}
+		out = append(out, syntheticToolPairOutput(key))
 	}
 	return out
 }
@@ -355,6 +437,9 @@ func InputItemFromItem(item *Item, options *HistoryBuildOptions) any {
 	if len(item.Raw) > 0 {
 		var raw any
 		if err := json.Unmarshal(item.Raw, &raw); err == nil {
+			if object, ok := raw.(map[string]any); ok && messageTurnItemPayload(object) {
+				return turnItemMessageInputItem(item, object, options)
+			}
 			if object, ok := raw.(map[string]any); !ok || !legacyRolloutItemWrapper(object) {
 				if object, ok := raw.(map[string]any); ok {
 					if limit, ok := historyToolOutputTruncationLimit(item, options); ok && historyToolOutputType(historyString(object["type"])) {
@@ -369,7 +454,7 @@ func InputItemFromItem(item *Item, options *HistoryBuildOptions) any {
 			}
 		}
 	}
-	if nonModelVisibleHistoryItemType(item.Type) || item.Type == "reasoning" {
+	if !ModelVisibleHistoryItem(item) {
 		return nil
 	}
 	switch item.Type {
@@ -377,19 +462,123 @@ func InputItemFromItem(item *Item, options *HistoryBuildOptions) any {
 		return messageInputItem(item, options)
 	case "imageGeneration", "image_generation", "image_generation_call":
 		return imageGenerationInputItem(item)
+	case "additional_tools":
+		return additionalToolsInputItem(item)
 	case "function_call", "custom_tool_call", "tool_search_call":
 		return toolCallInputItem(item)
+	case "local_shell_call":
+		// The shell action only survives in the recorded payload; the display
+		// fields cannot rebuild a LocalShellCall response item.
+		return nil
 	case "function_call_output", "custom_tool_call_output", "tool_search_output", "tool_output":
 		if options != nil && !options.IncludeToolOutputs {
 			return nil
 		}
 		return toolOutputInputItem(item, options)
+	case "reasoning":
+		// Rust replays a Reasoning response item, but the record only keeps the
+		// sent payload in Raw. Without it there is no encrypted content to send,
+		// and the summary text must never be replayed as a user message.
+		return nil
 	default:
 		if strings.TrimSpace(item.Text) == "" {
 			return nil
 		}
 		return messageInputItem(item, options)
 	}
+}
+
+// messageTurnItemPayload reports whether a recorded payload is a TurnItem
+// message projection (`UserMessage`/`AgentMessage`) whose Responses form must be
+// rebuilt from the recorded session fields. The match is exact: `agent_message`
+// (snake_case) is a model-visible Responses item used for subagent
+// communication, not a TurnItem projection, and must keep its payload.
+func messageTurnItemPayload(object map[string]any) bool {
+	switch historyString(object["type"]) {
+	case "UserMessage", "userMessage", "user_message",
+		"AgentMessage", "agentMessage", "assistantMessage", "assistant_message":
+		return true
+	default:
+		return false
+	}
+}
+
+// turnItemMessageInputItem rebuilds a Responses message from a persisted TurnItem
+// message. The TurnItem payload stores content as `text`/`Text` blocks with
+// `text_elements`, which the Responses API rejects, so only the text survives.
+func turnItemMessageInputItem(item *Item, raw map[string]any, options *HistoryBuildOptions) map[string]any {
+	role := firstNonEmpty(item.Role, roleForSessionItemType(item.Type), stringValue(raw, "role"), "user")
+	content := contentBlocksFromSessionItem(item, role, options)
+	if len(content) == 0 {
+		content = contentBlocksFromTurnItemMessage(raw["content"], role, options)
+	}
+	if len(content) == 0 {
+		return nil
+	}
+	input := map[string]any{
+		"type":    "message",
+		"role":    role,
+		"content": content,
+	}
+	if id := strings.TrimSpace(item.ResponseItemID); id != "" {
+		input["id"] = id
+	}
+	return input
+}
+
+// contentBlocksFromTurnItemMessage converts a TurnItem message `content` array
+// into Responses content blocks. The projection keeps images, audio and file
+// references beside the text (`text_elements` is display-only), so replaying
+// only the text would drop the user's attachments from the model context.
+func contentBlocksFromTurnItemMessage(value any, role string, options *HistoryBuildOptions) []map[string]any {
+	entries, _ := value.([]any)
+	parts := make([]ContentPart, 0, len(entries))
+	for _, entry := range entries {
+		block, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		part := ContentPart{
+			Type:     strings.TrimSpace(stringValue(block, "type")),
+			Text:     stringValue(block, "text"),
+			ImageURL: firstNonEmpty(stringValue(block, "image_url"), stringValue(block, "path")),
+			FileID:   stringValue(block, "file_id"),
+			AudioURL: stringValue(block, "audio_url"),
+		}
+		if detail, ok := block["detail"].(string); ok && strings.TrimSpace(detail) != "" {
+			part.Detail = &detail
+		}
+		if part.Type == "" {
+			continue
+		}
+		parts = append(parts, part)
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	return contentBlocksFromSessionItem(&Item{Content: parts}, role, options)
+}
+
+// additionalToolsInputItem rebuilds a model-authored additional_tools response
+// item from a recorded session item (Rust keeps `ResponseItem::AdditionalTools`
+// in history; the protocol has no TurnItem variant for it, #50435).
+func additionalToolsInputItem(item *Item) map[string]any {
+	if item == nil {
+		return nil
+	}
+	tools, ok := item.Data["tools"]
+	if !ok || tools == nil {
+		return nil
+	}
+	out := map[string]any{
+		"type":  "additional_tools",
+		"role":  firstNonEmpty(item.Role, "developer"),
+		"tools": tools,
+	}
+	if id := strings.TrimSpace(item.ID); id != "" {
+		out["id"] = id
+	}
+	return out
 }
 
 // configurationUpdateInputItem reconstructs a trusted, harness-authored
@@ -452,7 +641,21 @@ func legacyRolloutItemWrapper(object map[string]any) bool {
 	}
 	itemType := historyString(object["type"])
 	_, hasText := object["text"]
-	return hasText && (itemType == "message" || itemType == "user_message" || itemType == "agent_message" || itemType == "assistant_message")
+	if hasText && (itemType == "message" || itemType == "user_message" || itemType == "agent_message" || itemType == "assistant_message") {
+		return true
+	}
+	// Persisted TurnItem message payloads (`UserMessage`, `AgentMessage`) are
+	// display projections. Rebuild the Responses message from the recorded
+	// session fields instead of forwarding their wire shape. The match is
+	// case-sensitive: snake_case `agent_message` is a model-visible Responses
+	// item used for subagent communication, not a TurnItem projection.
+	switch itemType {
+	case "UserMessage", "userMessage", "user_message",
+		"AgentMessage", "agentMessage", "AssistantMessage", "assistantMessage", "assistant_message":
+		return true
+	default:
+		return false
+	}
 }
 
 func imageGenerationInputItem(item *Item) map[string]any {
@@ -544,12 +747,14 @@ func sanitizeHistoryInputItem(input any) any {
 	switch typed := input.(type) {
 	case map[string]any:
 		itemType, _ := typed["type"].(string)
-		if nonModelVisibleHistoryItemType(itemType) {
+		if !modelVisibleResponseItem(typed) {
 			return nil
 		}
 		// Harness metadata records provenance for storage and compaction; it is
 		// not part of the model-visible item (Rust #52671 keeps retention
-		// annotations out of model requests).
+		// annotations out of model requests). Sanitizer replay sources are the
+		// exception: request preparation needs them to reproduce saved images.
+		replaySources := harnessImageReplaySources(typed["harness_metadata"])
 		delete(typed, "harness_metadata")
 		// Preserve harness-owned content classifications through history
 		// sanitization: content_item_kinds are model-visible and must survive
@@ -557,13 +762,26 @@ func sanitizeHistoryInputItem(input any) any {
 		passthrough, _ := typed["internal_chat_message_metadata_passthrough"].(map[string]any)
 		delete(typed, "internal_chat_message_metadata_passthrough")
 		if passthrough != nil {
+			preserved := map[string]any{}
 			if kinds, ok := passthrough["content_item_kinds"]; ok {
-				typed["internal_chat_message_metadata_passthrough"] = map[string]any{
-					"content_item_kinds": kinds,
-				}
+				preserved["content_item_kinds"] = kinds
 			}
+			if replaySources != nil {
+				preserved["image_replay_sources"] = replaySources
+			}
+			if len(preserved) > 0 {
+				typed["internal_chat_message_metadata_passthrough"] = preserved
+			}
+		} else if replaySources != nil {
+			typed["internal_chat_message_metadata_passthrough"] = map[string]any{"image_replay_sources": replaySources}
 		}
 		if itemType == "message" {
+			// Rust's ResponseItem::Message always carries a role, so a legacy
+			// record without one (an older TurnItem projection) still replays as
+			// a user message instead of failing provider validation.
+			if role, _ := typed["role"].(string); strings.TrimSpace(role) == "" {
+				typed["role"] = "user"
+			}
 			normalizeHistoryMessageContentTypes(typed)
 		}
 		if itemType == "image_generation_call" {
@@ -585,6 +803,26 @@ func sanitizeHistoryInputItem(input any) any {
 	default:
 		return input
 	}
+}
+
+// harnessImageReplaySources reads the sanitizer replay records out of an item's
+// harness metadata so request preparation can consult them on later turns.
+func harnessImageReplaySources(value any) any {
+	var metadata map[string]any
+	switch typed := value.(type) {
+	case map[string]any:
+		metadata = typed
+	case json.RawMessage:
+		_ = json.Unmarshal(typed, &metadata)
+	case string:
+		if strings.TrimSpace(typed) != "" {
+			_ = json.Unmarshal([]byte(typed), &metadata)
+		}
+	}
+	if metadata == nil {
+		return nil
+	}
+	return metadata["image_replay_sources"]
 }
 
 // normalizeHistoryMessageContentTypes rewrites message content block types to
@@ -618,17 +856,116 @@ func normalizeHistoryContentBlock(block map[string]any, role string) {
 	delete(block, "textElements")
 }
 
-func nonModelVisibleHistoryItemType(itemType string) bool {
-	switch strings.TrimSpace(itemType) {
-	case "command_execution", "file_change", "mcp_tool_call", "collab_tool_call", "collab_agent_tool_call", "collabAgentToolCall",
-		"sub_agent_activity", "subAgentActivity", "todo_list", "error",
-		"enteredReviewMode", "entered_review_mode", "exitedReviewMode", "exited_review_mode",
-		"contextCompaction", "context_compaction", "external_session_import_marker",
-		"configuration_update":
+// normalizedHistoryItemType folds the two naming styles Go's record uses for
+// the same vocabulary: response items are snake_case (`function_call`) while
+// public TurnItem names are camelCase (`commandExecution`).
+func normalizedHistoryItemType(itemType string) string {
+	return strings.NewReplacer("_", "", "-", "").Replace(strings.ToLower(strings.TrimSpace(itemType)))
+}
+
+// modelVisibleResponseItem mirrors Rust `is_api_message`
+// (core/src/context_manager/history.rs): the response-item types that make up
+// the model-visible conversation. TUI TurnItems, internal system messages,
+// compaction triggers, configuration updates without harness provenance, and
+// unknown provider items are not part of the request. The caller supplies
+// provenance for configuration updates before they reach this predicate.
+func modelVisibleResponseItem(item map[string]any) bool {
+	// Response items use the lowercase snake_case wire vocabulary while Go's
+	// TurnItem projections are PascalCase or camelCase (`Reasoning`,
+	// `contextCompaction`, `UserMessage`), so the comparison stays exact: a
+	// display payload must never pass for a response item that shares its name.
+	switch strings.TrimSpace(historyString(item["type"])) {
+	case "message":
+		return !strings.EqualFold(historyString(item["role"]), "system")
+	case "additional_tools", "agent_message", "function_call_output", "function_call",
+		"tool_search_call", "tool_search_output", "custom_tool_call",
+		"custom_tool_call_output", "local_shell_call", "reasoning", "web_search_call",
+		"image_generation_call", "compaction", "context_compaction":
 		return true
 	default:
 		return false
 	}
+}
+
+// ModelVisibleHistoryItem reports whether a persisted session item belongs to
+// the model-visible conversation (Rust `is_api_message`).
+//
+// Rust keeps the two vocabularies apart in the rollout: only `response_item`
+// lines enter `ContextManager`, while TurnItems are one-way display events
+// (`RolloutItem::EventMsg`, ignored on replay). Go's record stores both in
+// `Record.Items`, so replay recognizes response items by shape. A recorded
+// payload is authoritative when present: the record keeps the model JSON in
+// Raw even when the thread-item type is the public name (`webSearch` for a
+// `web_search_call`, `imageGeneration` for an `image_generation_call`).
+func ModelVisibleHistoryItem(item *Item) bool {
+	if item == nil {
+		return false
+	}
+	// Rust's `is_api_message` admits a configuration update only when the
+	// harness authored it (trusted provenance). Go's replay path makes the
+	// same decision from the recorded metadata, so the compacted-history
+	// estimate must too; otherwise the model receives items the budget never
+	// charged.
+	if item.Type == "configuration_update" {
+		return harnessAuthoredConfigurationUpdate(item)
+	}
+	if object := historyRawResponseItem(item); object != nil {
+		return modelVisibleResponseItem(object)
+	}
+	if strings.TrimSpace(item.Type) == "" {
+		// Older Go records stored messages with only a role and text. Rust's
+		// typed rollout has no such shape, but replaying the text keeps real
+		// conversation history instead of silently dropping it.
+		role := strings.TrimSpace(item.Role)
+		return role != "" && !strings.EqualFold(role, "system")
+	}
+	switch normalizedHistoryItemType(item.Type) {
+	case "message", "usermessage", "assistantmessage", "agentmessage":
+		return !strings.EqualFold(strings.TrimSpace(item.Role), "system")
+	case "functioncall", "customtoolcall", "toolsearchcall", "localshellcall",
+		"functioncalloutput", "customtoolcalloutput", "toolsearchoutput",
+		"tooloutput", "reasoning", "additionaltools", "compaction",
+		"imagegeneration", "imagegenerationcall":
+		return true
+	default:
+		// TurnItem display projections (commandExecution, fileChange,
+		// mcpToolCall, plan, todoList, webSearch tool results, sleep, error,
+		// hookPrompt, contextCompaction checkpoints, …) carry transcript text
+		// the model never saw. Replaying them would duplicate the real
+		// call/output pair and inflate the request past the context window.
+		return false
+	}
+}
+
+// historyRawResponseItem returns the recorded model payload of an item, or nil
+// when the record carries no response item (display-only projections and
+// legacy rollout wrappers).
+func historyRawResponseItem(item *Item) map[string]any {
+	if item == nil || len(item.Raw) == 0 {
+		return nil
+	}
+	var raw any
+	if err := json.Unmarshal(item.Raw, &raw); err != nil {
+		return nil
+	}
+	object, ok := raw.(map[string]any)
+	if !ok || legacyRolloutItemWrapper(object) {
+		return nil
+	}
+	return object
+}
+
+// HasResponseItemPayload reports whether the item carries a recorded
+// model-visible Responses payload, i.e. the `response_item` half of Rust's
+// rollout. TurnItem display projections (UserMessage/AgentMessage/Reasoning,
+// commandExecution, …) return false even though some of them can be rebuilt
+// into a request item for legacy records that never stored a response item.
+func HasResponseItemPayload(item *Item) bool {
+	object := historyRawResponseItem(item)
+	if object == nil {
+		return false
+	}
+	return modelVisibleResponseItem(object)
 }
 
 func toolOutputInputItem(item *Item, options *HistoryBuildOptions) map[string]any {
@@ -688,6 +1025,9 @@ func historyToolOutputType(itemType string) bool {
 }
 
 func historyToolOutputTruncationLimit(item *Item, options *HistoryBuildOptions) (int, bool) {
+	if toolAudioBudgetAppliedForItem(item) {
+		return 0, false
+	}
 	if limit, ok := historyTruncationTokenLimit(item); ok {
 		return limit, true
 	}
@@ -726,6 +1066,18 @@ func contentBlocksFromSessionItem(item *Item, role string, options *HistoryBuild
 			if item.Content[i].Detail != nil {
 				block["detail"] = *item.Content[i].Detail
 			}
+			// Rust's ResponseInputImage requires a detail, and an input_file
+			// without a file reference carries no content at all. A recorded
+			// TurnItem may omit both, so fill the default and drop the empty
+			// block instead of replaying an item the provider rejects.
+			if contentType == "input_image" || contentType == "input_file" {
+				if _, present := block["detail"]; !present {
+					block["detail"] = "high"
+				}
+			}
+			if len(block) == 1 && (contentType == "input_file" || contentType == "input_audio") {
+				continue
+			}
 			blocks = append(blocks, block)
 		}
 		return blocks
@@ -749,6 +1101,8 @@ func isLocalAudioContentType(value string) bool {
 }
 
 func localAudioHistoryBlocks(part ContentPart, options *HistoryBuildOptions) []map[string]any {
+	// Legacy fallback: user messages recorded before Rust #61962 (captured
+	// local attachments) still carry a path instead of an inline payload.
 	path := strings.TrimSpace(part.AudioURL)
 	resolved := path
 	if !filepath.IsAbs(resolved) && options != nil && strings.TrimSpace(options.CWD) != "" {
@@ -763,6 +1117,8 @@ func localAudioHistoryBlocks(part ContentPart, options *HistoryBuildOptions) []m
 }
 
 func localImageHistoryBlocks(part ContentPart, options *HistoryBuildOptions) []map[string]any {
+	// Legacy fallback: user messages recorded before Rust #61962 (captured
+	// local attachments) still carry a path instead of an inline payload.
 	path := strings.TrimSpace(part.ImageURL)
 	resolved := path
 	if !filepath.IsAbs(resolved) && options != nil && strings.TrimSpace(options.CWD) != "" {
@@ -833,12 +1189,16 @@ func historyContentType(value string, role string, imageURL string) string {
 // value is false when the value should pass through unchanged.
 func normalizedHistoryContentType(value string, role string) (string, bool) {
 	value = strings.TrimSpace(value)
-	switch value {
-	case "image", "inputImage", "input_image", "localImage", "local_image":
+	// Rust serializes typed ResponseItems, so conversation history normally
+	// already uses the Responses vocabulary. Go's rollout additionally stores
+	// the TUI TurnItem projection, whose blocks are spelled `Text`/`text`,
+	// `image` and `localImage`; folding case keeps that replay valid.
+	switch strings.ToLower(value) {
+	case "image", "inputimage", "input_image", "localimage", "local_image":
 		return "input_image", true
-	case "audio", "inputAudio", "input_audio", "localAudio", "local_audio":
+	case "audio", "inputaudio", "input_audio", "localaudio", "local_audio":
 		return "input_audio", true
-	case "text", "inputText", "outputText":
+	case "text", "inputtext", "outputtext":
 		return defaultContentTypeForRole(role), true
 	case "file":
 		return "input_file", true

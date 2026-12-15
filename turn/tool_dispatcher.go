@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,7 +29,11 @@ type ToolDispatcherOptions struct {
 	ThreadID                    string
 	TurnID                      string
 	ExecutedToolCalls           *ExecutedToolCallRecorder
-	ToolMode                    string
+	// OriginTracker receives the turn-wide input attribution. When nil the
+	// dispatcher owns a private tracker, so directly built dispatchers still
+	// accumulate attribution (Rust #65370).
+	OriginTracker *inputOriginTracker
+	ToolMode      string
 	// InjectResponseItems queues a response item as pending input for the
 	// running turn (Rust `Session::inject_if_running`). A yielded Code Mode cell
 	// outlives the exec call that started it, so a later notification is
@@ -63,6 +68,10 @@ type ToolDispatcherOptions struct {
 	// InvocationRegistry opts this turn into live tool-call lookup and unique
 	// active call IDs (Rust #57586). A nil registry leaves dispatch unchanged.
 	InvocationRegistry *agent.InvocationRegistry
+	// CheckWorkBudget refuses a tool handler once the shared rollout budget is
+	// exhausted (Rust Session::tool_start_denial, #61578/#61582). Refused calls
+	// publish an aborted output and never reach the handler.
+	CheckWorkBudget func() error
 }
 
 // Rust #44661 trace-safe milestones. They carry identifiers and tool names
@@ -90,7 +99,7 @@ func (d *ToolDispatcher) observeNonDispatchedItem(item *model.AgentItem) {
 // completeDirectCall attaches the prepared direct record to the invocation's own
 // output and releases the pending slot. Fatal errors release the slot without an
 // output, matching Rust's permit drop.
-func (d *ToolDispatcher) completeDirectCall(invocation *tool.Invocation, response *ToolResponseItem, resultMetadata any) {
+func (d *ToolDispatcher) completeDirectCall(invocation *tool.Invocation, response *ToolResponseItem, output *tool.Output) {
 	if d == nil || d.executedToolCalls == nil || invocation == nil {
 		return
 	}
@@ -103,16 +112,76 @@ func (d *ToolDispatcher) completeDirectCall(invocation *tool.Invocation, respons
 	if call != nil {
 		// Rust #46010 (parallel.rs): a late result's raw `_meta` is attached to
 		// the recorded call before the record reaches the invocation's output.
-		if resultMetadata != nil {
-			call.SetToolResultMetadata(model.NewToolResultMetadata(resultMetadata))
+		metadata := model.NewToolResultMetadata(outputToolResultMetadata(output))
+		// Rust #62392: an eligible connector result keeps a local body binding on
+		// the same record, so a follow-up request in this turn can attach the body.
+		if id, ok := d.captureConnectorResultBody(output); ok {
+			metadata = metadata.WithResultID(id)
 		}
-		if response != nil {
+		if metadata.HasObservation() {
+			call.SetToolResultMetadata(metadata)
+		}
+		if response != nil && call != nil {
 			d.executedToolCalls.AttachDirectCallToOutput(response, call, permit)
 		}
 	}
 	if permit != nil {
 		permit.Release()
 	}
+}
+
+// outputToolResultMetadata reports the raw `_meta` snapshot an output exposes.
+func outputToolResultMetadata(output *tool.Output) any {
+	if output == nil {
+		return nil
+	}
+	return output.ToolResultMetadata
+}
+
+// captureNestedConnectorResultBody retains the result body of a successful MCP
+// call made inside a Code Mode cell, paired with that child call's ID
+// (Rust start_mcp_result_capture with a nested call id, #62423).
+func (d *ToolDispatcher) captureNestedConnectorResultBody(invocation *tool.Invocation, output *tool.Output) (string, bool) {
+	if d == nil || d.executedToolCalls == nil || invocation == nil || output == nil {
+		return "", false
+	}
+	if output.ResultBodySource == nil || !output.Success {
+		return "", false
+	}
+	owner := d.executedToolCalls.ResultBodyOwnerForTurn(d.turnID)
+	if owner == "" {
+		return "", false
+	}
+	source := model.ToolResultBodySource{
+		Content:           output.ResultBodySource.Content,
+		StructuredContent: output.ResultBodySource.StructuredContent,
+		IsError:           output.ResultBodySource.IsError,
+	}
+	return d.executedToolCalls.CaptureNestedResultBody(d.turnID, owner, source, strings.TrimSpace(invocation.CallID))
+}
+
+// captureConnectorResultBody retains the result body of a successful direct MCP
+// call for the current turn (Rust capture_mcp_result, #62392). Code Mode calls
+// bind their bodies to the exec/wait output instead, so they are skipped here.
+func (d *ToolDispatcher) captureConnectorResultBody(output *tool.Output) (string, bool) {
+	if d == nil || d.executedToolCalls == nil || output == nil {
+		return "", false
+	}
+	if output.ResultBodySource == nil || !output.Success {
+		return "", false
+	}
+	// A body is only meaningful for the `_meta`-shaped Apps call that produced
+	// it: the recorder decides whether this turn keeps any.
+	source := model.ToolResultBodySource{
+		Content:           output.ResultBodySource.Content,
+		StructuredContent: output.ResultBodySource.StructuredContent,
+		IsError:           output.ResultBodySource.IsError,
+	}
+	owner := d.executedToolCalls.ResultBodyOwnerForTurn(d.turnID)
+	if owner == "" {
+		return "", false
+	}
+	return d.executedToolCalls.CaptureResultBody(d.turnID, owner, source)
 }
 
 // readinessFailureResult reports a readiness failure the model must see as the
@@ -167,7 +236,14 @@ type ToolDispatcher struct {
 	// stepAttribution is the settings captured for the current sampling step
 	// (Rust #45248). The agent loop writes it before that step's tool batch
 	// starts and the batch only reads it, so parallel calls share one value.
-	stepAttribution             *tool.StepAttribution
+	stepAttribution *tool.StepAttribution
+	// originTracker is the turn-wide attribution. The agent loop updates it as
+	// input is admitted and freezes it into stepInputOrigin for each sampling
+	// attempt, so unrelated steers cannot retarget an issued tool (Rust #65370).
+	originTracker *inputOriginTracker
+	// stepInputOrigin is the attribution frozen with the history the current
+	// sampling attempt sends (Rust #65370 `SamplingInput::capture`).
+	stepInputOrigin             tool.NativeRealtimeOrigin
 	onToolOutputExternalContext func(ctx context.Context, invocation *tool.Invocation, output *tool.Output)
 	tracer                      SpanTracer
 	clockMu                     sync.Mutex
@@ -188,6 +264,7 @@ type ToolDispatcher struct {
 	stepBatch          *tooltiming.Batch
 	stepGate           *tooltiming.Gate
 	invocationRegistry *agent.InvocationRegistry
+	checkWorkBudget    func() error
 }
 
 type ToolExecutionResult struct {
@@ -423,10 +500,15 @@ func NewToolDispatcher(options *ToolDispatcherOptions) *ToolDispatcher {
 	if now == nil {
 		now = time.Now
 	}
+	originTracker := options.OriginTracker
+	if originTracker == nil {
+		originTracker = &inputOriginTracker{}
+	}
 	return &ToolDispatcher{
 		router:                      options.Router,
 		hooks:                       options.Hooks,
 		now:                         now,
+		originTracker:               originTracker,
 		postToolInputItems:          options.PostToolInputItems,
 		onToolStarted:               options.OnToolStarted,
 		onToolCompleted:             options.OnToolCompleted,
@@ -445,6 +527,7 @@ func NewToolDispatcher(options *ToolDispatcherOptions) *ToolDispatcher {
 		criticalPathTiming:          options.CriticalPathTiming,
 		timingState:                 options.TimingState,
 		invocationRegistry:          options.InvocationRegistry,
+		checkWorkBudget:             options.CheckWorkBudget,
 	}
 }
 
@@ -689,7 +772,7 @@ func (d *ToolDispatcher) ExecuteToolItemsWithBatch(ctx context.Context, items []
 		}
 		d.addInvocationContext(invocation)
 		if d.executedToolCalls != nil {
-			d.executedToolCalls.RecordToolCall(invocation, d.toolMode)
+			d.executedToolCalls.RecordToolCallWithHooks(invocation, d.toolMode, d.hooks, d.router.HookTargetEnvironments(invocation))
 			if call, permit := d.executedToolCalls.PrepareDirectCall(invocation, d.toolMode); call != nil {
 				if d.preparedDirectCalls == nil {
 					d.preparedDirectCalls = map[*tool.Invocation]*model.ExecutedToolCall{}
@@ -709,7 +792,7 @@ func (d *ToolDispatcher) ExecuteToolItemsWithBatch(ctx context.Context, items []
 		guard := d.beginDirectTiming(invocations[0], startedAt)
 		if err := d.router.WaitUntilReady(ctx, invocations[0]); err != nil {
 			d.finishDirectTiming(guard, nil)
-			if result, ok := d.readinessFailureResult(invocations[0], err); ok {
+			if result, ok := d.readinessFailureResultForContext(ctx, invocations[0], err); ok {
 				d.releasePreparedDirectCalls()
 				return []ToolExecutionResult{*result}, nil
 			}
@@ -752,6 +835,26 @@ func (d *ToolDispatcher) addInvocationContext(invocation *tool.Invocation) {
 	}
 	invocation.Truncation = d.truncation
 	invocation.StepAttribution = d.stepAttribution
+	invocation.NativeRealtimeOrigin = d.stepInputOrigin
+}
+
+// RecordInputOrigin merges one committed input into the turn's attribution.
+// Mixed sources collapse to ambiguous, matching Rust's `InputOrigin::record`.
+func (d *ToolDispatcher) RecordInputOrigin(origin inputOrigin) {
+	if d == nil {
+		return
+	}
+	d.originTracker.record(origin)
+}
+
+// FreezeInputOrigin ties the next tool batch to the attribution captured with
+// the history this sampling attempt sends, mirroring Rust's
+// `SamplingInput::capture`.
+func (d *ToolDispatcher) FreezeInputOrigin() {
+	if d == nil {
+		return
+	}
+	d.stepInputOrigin = d.originTracker.forTools()
 }
 
 func (d *ToolDispatcher) executeToolInvocations(ctx context.Context, invocations []*tool.Invocation) ([]ToolExecutionResult, error) {
@@ -766,7 +869,7 @@ func (d *ToolDispatcher) executeToolInvocations(ctx context.Context, invocations
 		guard := d.beginDirectTiming(invocation, startedAt)
 		if err := d.router.WaitUntilReady(ctx, invocation); err != nil {
 			d.finishDirectTiming(guard, nil)
-			if result, ok := d.readinessFailureResult(invocation, err); ok {
+			if result, ok := d.readinessFailureResultForContext(ctx, invocation, err); ok {
 				readinessErrMu.Lock()
 				results[index] = *result
 				readinessErrMu.Unlock()
@@ -907,34 +1010,79 @@ func (d *ToolDispatcher) executeParallelToolInvocations(ctx context.Context, tim
 }
 
 // directPathSupported reports whether direct-tool timing can attribute this
-// invocation. Direct spawn and wait calls use this turn tool time; Code Mode and
+// invocation. Built-in exec and wait stages are timed like any other direct
+// call (Rust #66505); nested Code Mode calls run inside the outer stage, and
 // follow-up agent operations still lack runtime capture (Rust #59245).
 func (d *ToolDispatcher) directPathSupported(invocation *tool.Invocation) bool {
 	if invocation == nil {
 		return false
 	}
+	// A nested call can outlive the exec or wait stage that started it. Timing it
+	// would charge background work or count the outer stage twice.
 	if strings.TrimSpace(invocation.Source) == ToolTraceSourceCodeMode {
 		return false
 	}
 	name := invocation.ToolName
-	if name.Namespace == "" && (name.Name == tool.CodeModeExecToolName || name.Name == tool.CodeModeWaitToolName) {
-		return false
-	}
 	// Multi-agent tool namespaces can be overridden by the tool catalog.
 	switch name.Name {
 	case "send_input", "close_agent", "resume_agent",
-		"list_agents", "followup_task", "interrupt_agent", "send_message":
+		"list_agents", "followup_task", "interrupt_agent", "stop_agent", "send_message":
 		return false
 	}
 	return true
+}
+
+// toolPathIncompleteReason classifies a call whose timing cannot be attributed,
+// which marks the turn's critical path incomplete (Rust #66505
+// `tool_path_incomplete_reason`). An external tool that shadows a built-in name
+// is untrusted, so its timing is unclassified; the follow-up agent operations
+// are trusted but unsupported.
+func (d *ToolDispatcher) toolPathIncompleteReason(invocation *tool.Invocation) string {
+	if invocation == nil {
+		return CriticalPathReasonUnsupportedOperation
+	}
+	name := invocation.ToolName
+	trusted := d.toolIsBuiltin(name)
+	if name.Namespace == "" && (name.Name == tool.CodeModeExecToolName || name.Name == tool.CodeModeWaitToolName) {
+		if !trusted {
+			return CriticalPathReasonUnclassified
+		}
+		return ""
+	}
+	switch name.Name {
+	case "send_input", "close_agent", "resume_agent",
+		"list_agents", "followup_task", "interrupt_agent", "stop_agent", "send_message":
+		if trusted {
+			return CriticalPathReasonUnsupportedOperation
+		}
+		return CriticalPathReasonUnclassified
+	}
+	return ""
+}
+
+// toolIsBuiltin reports whether the registry resolves name to a first-party
+// tool. Data-driven tools marked ThirdParty can shadow a built-in name, and
+// their timing is never attributed to the built-in operation (Rust #66505
+// `RegisteredTool::is_trusted`).
+func (d *ToolDispatcher) toolIsBuiltin(name tool.ToolName) bool {
+	if d == nil || d.router == nil {
+		return false
+	}
+	spec, ok := d.router.Registry().Spec(name)
+	if !ok {
+		return false
+	}
+	return !spec.ThirdParty
 }
 
 func (d *ToolDispatcher) beginDirectTiming(invocation *tool.Invocation, startedAt time.Time) *tooltiming.ToolGuard {
 	if d == nil || !d.criticalPathTiming || d.timingState == nil {
 		return nil
 	}
+	if reason := d.toolPathIncompleteReason(invocation); reason != "" {
+		d.timingState.InvalidateCriticalPath(reason)
+	}
 	if !d.directPathSupported(invocation) {
-		d.timingState.InvalidateCriticalPath()
 		return nil
 	}
 	if d.stepBatch == nil {
@@ -991,6 +1139,7 @@ func (d *ToolDispatcher) rejectedInvocationResult(invocation *tool.Invocation, e
 		CallID:      invocation.CallID,
 		ToolName:    invocation.ToolName,
 		Success:     false,
+		Aborted:     true,
 		Body:        message,
 		CompletedAt: finishedAt,
 	}
@@ -1008,13 +1157,102 @@ func (d *ToolDispatcher) rejectedInvocationResult(invocation *tool.Invocation, e
 	return result
 }
 
+// abortedInvocationResult publishes a refused call as an aborted tool output
+// without starting its handler (Rust AbortedToolOutput, #61578).
+func (d *ToolDispatcher) abortedInvocationResult(invocation *tool.Invocation, message string) *ToolExecutionResult {
+	finishedAt := d.nowUTC()
+	output := &tool.Output{
+		CallID:      invocation.CallID,
+		ToolName:    invocation.ToolName,
+		Success:     false,
+		Body:        message,
+		CompletedAt: finishedAt,
+	}
+	result := &ToolExecutionResult{
+		Invocation:      invocation,
+		Output:          output,
+		Response:        ToolResponseFromOutput(invocation, output),
+		StartedAt:       finishedAt,
+		FinishedAt:      finishedAt,
+		HandlerExecuted: false,
+		Aborted:         true,
+	}
+	d.completeDirectCall(invocation, result.Response, nil)
+	if d.onToolCompleted != nil {
+		d.onToolCompleted(context.Background(), result)
+	}
+	return result
+}
+
+// AbortToolItems refuses every dispatchable call in a completed response before
+// its handler starts. It is used when the response's own usage exhausts the
+// shared rollout budget and the buffered calls must not run (Rust
+// responses.process_mode=after_complete_response, #61577).
+func (d *ToolDispatcher) AbortToolItems(items []model.AgentItem, message string) []ToolExecutionResult {
+	if d == nil || d.router == nil {
+		return nil
+	}
+	results := make([]ToolExecutionResult, 0, len(items))
+	for i := range items {
+		responseItem, ok := responseItemFromAgentItem(&items[i])
+		if !ok {
+			d.observeNonDispatchedItem(&items[i])
+			continue
+		}
+		invocation, ok, err := d.router.BuildToolCall(*responseItem)
+		if err != nil || !ok {
+			d.observeNonDispatchedItem(&items[i])
+			continue
+		}
+		d.addInvocationContext(invocation)
+		if d.executedToolCalls != nil {
+			d.executedToolCalls.RecordToolCallWithHooks(invocation, d.toolMode, d.hooks, d.router.HookTargetEnvironments(invocation))
+			if call, permit := d.executedToolCalls.PrepareDirectCall(invocation, d.toolMode); call != nil {
+				if d.preparedDirectCalls == nil {
+					d.preparedDirectCalls = map[*tool.Invocation]*model.ExecutedToolCall{}
+					d.permittedDirectCalls = map[*tool.Invocation]*ExecutedToolCallPermit{}
+				}
+				d.preparedDirectCalls[invocation] = call
+				d.permittedDirectCalls[invocation] = permit
+			}
+		}
+		results = append(results, *d.abortedInvocationResult(invocation, message))
+	}
+	return results
+}
+
+func (d *ToolDispatcher) readinessFailureResultForContext(ctx context.Context, invocation *tool.Invocation, err error) (*ToolExecutionResult, bool) {
+	if ctx.Value(itemBoundaryToolsKey{}) == true && errors.Is(err, context.Canceled) {
+		return d.abortedInvocationResult(invocation, "aborted before handler start: agent interrupted"), true
+	}
+	return d.readinessFailureResult(invocation, err)
+}
+
 func (d *ToolDispatcher) executeToolInvocation(ctx context.Context, invocation *tool.Invocation) (*ToolExecutionResult, error) {
+	result, err := d.executeToolInvocationInner(ctx, invocation)
+	if err != nil && ctx.Value(itemBoundaryToolsKey{}) == true && ctx.Err() != nil {
+		return d.abortedInvocationResult(invocation, "aborted: agent interrupted"), nil
+	}
+	return result, err
+}
+
+func (d *ToolDispatcher) executeToolInvocationInner(ctx context.Context, invocation *tool.Invocation) (*ToolExecutionResult, error) {
+	// Rust #61578/#61582 rechecks the shared budget before a handler starts,
+	// after readiness and admission have waited.
+	if d.checkWorkBudget != nil {
+		if err := d.checkWorkBudget(); err != nil {
+			return d.abortedInvocationResult(invocation, "aborted before handler start: rollout budget exhausted"), nil
+		}
+	}
 	reservation, reservationErr := d.reserveInvocation(invocation)
 	if reservationErr != nil {
 		return d.rejectedInvocationResult(invocation, reservationErr), nil
 	}
 	defer reservation.Release()
 	toolCtx, cancel := context.WithCancelCause(ctx)
+	// Rust StepContext::turn_cancellation: Code Mode cells detach from the step
+	// context, so the turn's own signal must travel as a value for nested calls.
+	toolCtx = tool.WithTurnCancellation(toolCtx, ctx.Done())
 	invocation.Cancel = cancel
 	defer func() {
 		invocation.Cancel = nil
@@ -1076,7 +1314,7 @@ func (d *ToolDispatcher) executeToolInvocation(ctx context.Context, invocation *
 		if d.emitCodeModeNestedLifecycle || d.executedToolCalls != nil || d.tracer != nil {
 			invocation.Context["code_mode_nested_tool_started"] = tool.CodeModeNestedToolStartedFunc(func(nestedCtx context.Context, nested *tool.Invocation, nestedStartedAt time.Time) {
 				if d.executedToolCalls != nil {
-					d.executedToolCalls.RecordToolCall(nested, d.toolMode)
+					d.executedToolCalls.RecordToolCallWithHooks(nested, d.toolMode, d.hooks, d.router.HookTargetEnvironments(nested))
 				}
 				// Rust #44661: the broker records nested receipt and dispatch
 				// before the dispatching turn is known, so the receipt omits
@@ -1108,8 +1346,20 @@ func (d *ToolDispatcher) executeToolInvocation(ctx context.Context, invocation *
 				// records the raw `_meta` the handler exposed, before any lifecycle
 				// reporting or the early return below.
 				if d.executedToolCalls != nil && nested != nil && nestedOutput != nil && nestedErr == nil {
-					if metadata := nestedOutput.ToolResultMetadata; metadata != nil {
-						d.executedToolCalls.RecordToolResultMetadata(nested, metadata)
+					// Rust #62423: a nested Apps call keeps its result body, paired
+					// with this child call's ID, and binds it to the cell row that
+					// reaches the originating exec/wait output.
+					metadata := model.NewToolResultMetadata(nestedOutput.ToolResultMetadata)
+					resultBodyID, captured := d.captureNestedConnectorResultBody(nested, nestedOutput)
+					if captured {
+						metadata = metadata.WithResultID(resultBodyID)
+					}
+					if metadata.HasObservation() && !d.executedToolCalls.BindToolResultMetadata(nested, metadata) {
+						// The row never took the observation, so release the body
+						// instead of retaining bytes nothing can address.
+						if captured {
+							d.executedToolCalls.ReleaseResultBody(resultBodyID)
+						}
 					}
 				}
 				if nested != nil && !toolCallErrorForModel(nestedErr).IsFatal() {
@@ -1231,15 +1481,20 @@ func (d *ToolDispatcher) executeToolInvocation(ctx context.Context, invocation *
 			}
 			telemetryTags[tool.RequestErrorCodeTelemetryTag] = code
 		}
-		message := callErr.ModelMessage()
-		body := message
-		if d.router.DeclaresOutputSchema(invocation.ToolName) {
-			encoded, err := json.Marshal(message)
-			if err != nil {
-				return nil, err
+		// Rust #62833: keep only the numeric JSON-RPC code for the MCP span.
+		if code, ok := toolRPCErrorCode(dispatchErr); ok {
+			if telemetryTags == nil {
+				telemetryTags = map[string]string{}
 			}
-			body = string(encoded)
+			telemetryTags[tool.RPCErrorCodeTelemetryTag] = strconv.FormatInt(code, 10)
 		}
+		message := callErr.ModelMessage()
+		// Rust `parallel.rs` `failure_response` renders every tool failure as
+		// plain `err.to_string()` text, including a tool whose spec declares an
+		// output schema: the schema constrains a successful body, never the
+		// model-facing error. JSON-encoding this message wrapped it in quotes,
+		// so the model saw `"agent ... not found"` as a quoted payload.
+		body := message
 		output = &tool.Output{
 			CallID:      invocation.CallID,
 			ToolName:    invocation.ToolName,
@@ -1251,6 +1506,12 @@ func (d *ToolDispatcher) executeToolInvocation(ctx context.Context, invocation *
 	}
 	if output == nil {
 		output = &tool.Output{CallID: invocation.CallID, ToolName: invocation.ToolName, Success: true, CompletedAt: d.nowUTC()}
+	}
+	// Rust ToolCallOutcome::Aborted: a handler can finish with an aborted output
+	// instead of a failed one (for example a write_stdin whose turn was
+	// cancelled while approval was pending, #65036).
+	if output.Aborted {
+		aborted = true
 	}
 	// Rust #51556: a finishes_on_cancellation handler whose call was cancelled
 	// reports an aborted outcome even when the handler returned its own terminal
@@ -1327,7 +1588,7 @@ func (d *ToolDispatcher) executeToolInvocation(ctx context.Context, invocation *
 		HandlerExecuted: handlerExecuted,
 		Aborted:         aborted,
 	}
-	d.completeDirectCall(invocation, result.Response, output.ToolResultMetadata)
+	d.completeDirectCall(invocation, result.Response, output)
 	if d.onToolCompleted != nil {
 		d.onToolCompleted(toolCtx, result)
 	}
@@ -1342,6 +1603,14 @@ func toolRequestErrorCode(err error) string {
 		return strings.TrimSpace(coder.RequestErrorCode())
 	}
 	return ""
+}
+
+func toolRPCErrorCode(err error) (int64, bool) {
+	var coder tool.RPCErrorCoder
+	if err == nil || !errors.As(err, &coder) {
+		return 0, false
+	}
+	return coder.RPCErrorCode()
 }
 
 func toolCallErrorForModel(err error) *tool.FunctionCallError {
@@ -1524,6 +1793,34 @@ type FunctionCallOutputContentItem struct {
 	// file references are preserved through tool output and never inlined.
 	FileID string  `json:"file_id,omitempty"`
 	Detail *string `json:"detail,omitempty"`
+}
+
+// MarshalJSON mirrors Rust's FunctionCallOutputContentItem enum, whose variants
+// serialize only their own fields. `InputText` has no `skip_serializing_if`, so
+// `text` is always present: an empty tool-output text must reach the provider as
+// {"type":"input_text","text":""}. Dropping the field left a payload-less part,
+// which a provider answers with HTTP 200 and a stream closed before
+// response.completed (sdktests command-empty-output, four recorded runs).
+func (i FunctionCallOutputContentItem) MarshalJSON() ([]byte, error) {
+	switch i.Type {
+	case "input_text":
+		return json.Marshal(struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}{Type: i.Type, Text: i.Text})
+	case "input_image":
+		// Rust flattens ImageReference into the item, so an inline image keeps its
+		// image_url and a file-backed image keeps its file_id; neither carries a
+		// text field.
+		return json.Marshal(struct {
+			Type     string  `json:"type"`
+			ImageURL string  `json:"image_url,omitempty"`
+			FileID   string  `json:"file_id,omitempty"`
+			Detail   *string `json:"detail,omitempty"`
+		}{Type: i.Type, ImageURL: i.ImageURL, FileID: i.FileID, Detail: i.Detail})
+	}
+	type wireItem FunctionCallOutputContentItem
+	return json.Marshal(wireItem(i))
 }
 
 func FunctionCallOutputContentItemsText(items []FunctionCallOutputContentItem) string {

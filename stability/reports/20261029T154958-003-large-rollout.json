@@ -1,0 +1,33 @@
+{
+  "name": "large-rollout",
+  "started_at": "2026-10-29T15:49:58.0035208+08:00",
+  "ended_at": "2026-10-29T15:49:58.0035208+08:00",
+  "env": {
+    "go_max_procs": "16",
+    "large_bytes": "1073741824",
+    "small_bytes": "16777216"
+  },
+  "checks": [
+    {
+      "name": "large.read_peak_heap",
+      "passed": true,
+      "detail": "peak=13471392 budget=268435456"
+    },
+    {
+      "name": "large.retained_bytes",
+      "passed": true,
+      "detail": "retained=8381388 budget=8388608"
+    },
+    {
+      "name": "large.items_retained",
+      "passed": true,
+      "detail": "items=528"
+    },
+    {
+      "name": "large.heap_decoupled_from_file_size",
+      "passed": true,
+      "detail": "large=13471392 small=16510120 limit=49797456"
+    }
+  ],
+  "passed": true
+}

@@ -1,0 +1,66 @@
+{
+  "name": "disk-wal-checkpoint",
+  "started_at": "2026-10-29T16:04:48.8278411+08:00",
+  "ended_at": "2026-10-29T16:04:48.8278411+08:00",
+  "env": {
+    "rows": "5000",
+    "wal_after_truncate": "0",
+    "wal_before": "7036992",
+    "wal_passive": "7036992"
+  },
+  "disk": [
+    {
+      "at": "2026-10-29T16:04:48.8101284+08:00",
+      "root": "C:\\Users\\huoga\\AppData\\Local\\Temp\\TestDiskWALCheckpoint3627704906\\001",
+      "total_bytes": 13967424,
+      "files": 3,
+      "wal_bytes": 7036992,
+      "shm_bytes": 32768,
+      "temp_files": 0,
+      "temp_bytes": 0
+    },
+    {
+      "at": "2026-10-29T16:04:48.8101284+08:00",
+      "root": "C:\\Users\\huoga\\AppData\\Local\\Temp\\TestDiskWALCheckpoint3627704906\\001",
+      "total_bytes": 13967424,
+      "files": 3,
+      "wal_bytes": 7036992,
+      "shm_bytes": 32768,
+      "temp_files": 0,
+      "temp_bytes": 0
+    },
+    {
+      "at": "2026-10-29T16:04:48.8111938+08:00",
+      "root": "C:\\Users\\huoga\\AppData\\Local\\Temp\\TestDiskWALCheckpoint3627704906\\001",
+      "total_bytes": 6930432,
+      "files": 3,
+      "wal_bytes": 0,
+      "shm_bytes": 32768,
+      "temp_files": 0,
+      "temp_bytes": 0
+    }
+  ],
+  "checks": [
+    {
+      "name": "disk.wal_bytes",
+      "passed": true,
+      "detail": "wal=0 budget=67108864"
+    },
+    {
+      "name": "disk.wal_truncated",
+      "passed": true,
+      "detail": "wal=0 after TRUNCATE checkpoint"
+    },
+    {
+      "name": "disk.wal_rows_survive_reopen",
+      "passed": true,
+      "detail": "rows=5000 want 5000"
+    },
+    {
+      "name": "disk.orphan_temp_files",
+      "passed": true,
+      "detail": "temp_files=0 budget=0"
+    }
+  ],
+  "passed": true
+}

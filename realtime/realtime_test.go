@@ -117,7 +117,8 @@ func TestStartParamsNormalizeDefaultsAndPrompt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("normalize: %v", err)
 	}
-	if config.Version != VersionV1 || config.Voice != VoiceCove || config.Model != "rt-model" || config.RealtimeSessionID != "thread-a" {
+	if config.Version != VersionV1 || config.Voice != VoiceCove || config.Model != "rt-model" ||
+		config.RealtimeSessionID == "" || config.RealtimeSessionID == "thread-a" {
 		t.Fatalf("defaults not applied: %+v", config)
 	}
 	if !config.PromptSet || config.Prompt != "" {
@@ -143,11 +144,14 @@ func TestStartParamsJSONMatchesRustOptionalAndRequiredFieldSemantics(t *testing.
 	for _, name := range []string{
 		"clientManagedHandoffs", "flushTranscriptTailOnSessionEnd", "codexResponsesAsItems",
 		"codexResponseItemPrefix", "codexResponseHandoffMode", "codexResponseHandoffChannelPrefixes",
-		"model", "includeStartupContext", "initialItems", "realtimeSessionId", "transport", "version", "voice",
+		"model", "includeStartupContext", "initialItems", "realtimeSessionId", "transport", "version",
 	} {
 		if field, ok := value[name]; !ok || field != nil {
 			t.Fatalf("%s = %#v, want explicit null in %s", name, field, encoded)
 		}
+	}
+	if _, ok := value["voice"]; ok {
+		t.Fatalf("retired voice field must be omitted: %s", encoded)
 	}
 	if _, ok := value["prompt"]; ok {
 		t.Fatalf("unset prompt must be omitted: %s", encoded)
@@ -816,10 +820,12 @@ func TestManagerRealWebsocketV3IsBidirectionalAndOrdered(t *testing.T) {
 	}()
 
 	handshakeInfo := <-handshakes
-	if handshakeInfo.path != "/v1/live" || !strings.Contains(handshakeInfo.query, "model=gpt-live-1-codex") {
+	if handshakeInfo.path != "/v1/live" || !strings.Contains(handshakeInfo.query, "model=gpt-live-1.1-codex") {
 		t.Fatalf("realtime URL = %s?%s", handshakeInfo.path, handshakeInfo.query)
 	}
-	if handshakeInfo.header.Get("Authorization") != "Bearer test" || handshakeInfo.header.Get("Openai-Alpha") != "quicksilver=v2" || handshakeInfo.header.Get("X-Session-Id") != "thread-v3" {
+	sessionHeader := handshakeInfo.header.Get("X-Session-Id")
+	if handshakeInfo.header.Get("Authorization") != "Bearer test" || handshakeInfo.header.Get("Openai-Alpha") != "quicksilver=v2" ||
+		sessionHeader == "" || sessionHeader == "thread-v3" {
 		t.Fatalf("realtime headers = %#v", handshakeInfo.header)
 	}
 	if handshakeInfo.update["type"] != "session.update" {
@@ -1198,7 +1204,7 @@ func TestStartParamsBackendReasoningStatusDefaultsFalseAndRoundTrips(t *testing.
 	}
 }
 
-// Rust #40321: frameless V3 sessions default to gpt-live-1-codex while an
+// Rust #40321: frameless V3 sessions default to gpt-live-1.1-codex while an
 // explicit per-session model still wins.
 func TestStartParamsNormalizedFramelessRealtimeModelLikeRust(t *testing.T) {
 	version := VersionV3
@@ -1207,8 +1213,8 @@ func TestStartParamsNormalizedFramelessRealtimeModelLikeRust(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Normalized() error = %v", err)
 	}
-	if config.Model != "gpt-live-1-codex" {
-		t.Fatalf("default frameless model = %q, want gpt-live-1-codex", config.Model)
+	if config.Model != "gpt-live-1.1-codex" {
+		t.Fatalf("default frameless model = %q, want gpt-live-1.1-codex", config.Model)
 	}
 	override := "session-override-model"
 	params.Model = &override

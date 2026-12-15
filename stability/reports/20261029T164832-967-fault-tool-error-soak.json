@@ -1,0 +1,41 @@
+{
+  "name": "fault-tool-error-soak",
+  "started_at": "2026-10-29T16:48:32.9671781+08:00",
+  "ended_at": "2026-10-29T16:48:32.9698884+08:00",
+  "env": {
+    "cycles": "300",
+    "elapsed": "525.5µs",
+    "failures": "200",
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows"
+  },
+  "metrics": {
+    "fault.tool.soak.elapsed_ms": 0,
+    "fault.tool.soak.goroutines_delta": 0,
+    "fault.tool.soak.retained_bytes": 0
+  },
+  "checks": [
+    {
+      "name": "fault.tool.soak.cycles",
+      "passed": true,
+      "detail": "calls=300 cycles=300"
+    },
+    {
+      "name": "fault.tool.soak.failures_bounded",
+      "passed": false,
+      "detail": "failures=200 cycles=300"
+    },
+    {
+      "name": "fault.tool.soak.goroutines",
+      "passed": true,
+      "detail": "+0 (budget +5)"
+    },
+    {
+      "name": "fault.tool.soak.retained_bytes",
+      "passed": true,
+      "detail": "retained=0 budget=8MiB"
+    }
+  ],
+  "passed": false
+}

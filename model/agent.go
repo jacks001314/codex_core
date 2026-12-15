@@ -9,7 +9,6 @@ import (
 	"codex_core/codexapi"
 	"codex_core/network"
 	"codex_core/protocol"
-	"codex_core/retainedctx"
 	"codex_core/sandbox"
 )
 
@@ -32,6 +31,11 @@ type AgentRequest struct {
 	// input so they follow the user message in the request.
 	PostPromptInputItems []any
 	Tools                []any
+	// GuardianReplayTool is the namespace declaration a Guardian review replays so
+	// OpenAI Responses can decrypt one historical encrypted MCP call (Rust #66308).
+	// Its presence forces the deferred-declaration layout and rejects providers
+	// other than OpenAI.
+	GuardianReplayTool map[string]any
 	// IncrementalTools reports an incremental-tool context window (Rust
 	// #59832 StepContext::incremental_tools_enabled). Regular OpenAI Responses
 	// fold their catalog into `additional_tools` history items once the window
@@ -47,7 +51,13 @@ type AgentRequest struct {
 	// image preparation ignores each image detail hint and applies the
 	// original-detail budget instead.
 	UnifiedImageBudget bool
-	ProviderID         string
+	// SafeImageDecoder mirrors the `safe_image_decoder` feature: request image
+	// preparation decodes and re-encodes images through the sanitizer.
+	SafeImageDecoder bool
+	ProviderID       string
+	// UserAgent overrides the transport default for this request. Interactive
+	// clients use it to preserve their process and terminal identity.
+	UserAgent string
 	// Endpoint selects the Responses-compatible backend route. The zero value
 	// is the standard /responses route; Guardian callers may opt into /guardian.
 	Endpoint ResponsesEndpoint
@@ -70,12 +80,17 @@ type AgentRequest struct {
 	// by a session startup or idle-history prewarm. Rust #48812 tags the
 	// websocket continuation of that request with after_prewarm.
 	PreviousResponseFromPrewarm bool
-	// PrewarmInputMode labels a Prewarm call as "base" (startup) or "history"
-	// (idle-thread warmup). It only affects prewarm telemetry (Rust #48812).
-	PrewarmInputMode  string
-	ParallelToolCalls bool
-	ReasoningEffort   string
-	ReasoningSummary  string
+	// PrewarmInputMode labels a Prewarm call as "base" (startup), "history"
+	// (idle-thread warmup, Rust #48812), or "restored_history" (cold-resume
+	// image warmup, Rust #61959). It only affects prewarm telemetry.
+	PrewarmInputMode string
+	// IncludeUsageAttribution keeps the backend's per-item usage attribution
+	// in the stream. Rust #63219 excludes it by default and retains it only for
+	// threads whose raw-event subscriptions need it for accounting.
+	IncludeUsageAttribution bool
+	ParallelToolCalls       bool
+	ReasoningEffort         string
+	ReasoningSummary        string
 	// DropReasoningEffortUpdates mirrors Rust ModelClient's request-time filter
 	// (#46530): when reasoning-effort updates are unsupported for the effective
 	// model or provider, saved configuration_update items are removed from the
@@ -104,18 +119,67 @@ type AgentRequest struct {
 	// snake_case, empty when the turn selected none). It reaches the request body
 	// only for a ChatGPT-authenticated account (Rust #44893 / for_auth).
 	CyberAccessProgram string
-	ClientMetadata     map[string]string
-	// MCPAttribution is the thread's cumulative MCP tools/call attribution
-	// snapshot (Rust CodexResponsesMetadata::mcp_attribution). It is body-only
-	// and reaches the request only when the resolved provider is granted
-	// internal metadata (Rust #47899).
-	MCPAttribution *retainedctx.McpAttribution
+	// RequestCountry is the trusted host country carried on Codex-backend
+	// Responses requests (Rust #61535). The zero value omits the field.
+	RequestCountry protocol.RequestCountry
+	// SamplingKind labels this generation's Pre/PostModelRequest hook pairs as
+	// ordinary sampling or foreground/background compaction (Rust #61562).
+	// Empty means sampling.
+	SamplingKind SamplingKind
+	// RequestID identifies one model generation across harness retries and
+	// model fallback (Rust #61587). The Responses runner generates one when
+	// empty so every attempt of this Run reports the same id.
+	RequestID string
+	// OnModelRequest observes each provider attempt's Pre/PostModelRequest
+	// lifecycle (Rust #61562). The Responses runner pairs the hooks per attempt;
+	// other runners leave it unused.
+	OnModelRequest ModelRequestHook
+	// OnInputPrepared observes the complete model-visible input immediately
+	// before the provider runner receives it. Hosts use it to durably record the
+	// first request's harness-authored prefix in the same order as Rust.
+	OnInputPrepared func(input []any) error
+	// modelRequestHooks carries the per-Run hook state shared by retries.
+	modelRequestHooks *modelRequestHooks
+	ClientMetadata    map[string]string
+	// RefreshClientMetadata lets a turn swap its workspace snapshot into the
+	// request metadata right before the WebSocket generation frame is built, after
+	// the handshake and the prewarm frame used the initial one (Rust #65158). It
+	// returns nil when the document needs no refresh.
+	RefreshClientMetadata func(map[string]string) map[string]string
+	// ToolResultsForInput selects the Apps result bodies for this request's
+	// physical input (Rust sampling_result_bodies, #62392). The runner calls it
+	// after the input layout, bounding and metadata scoping are final, and only
+	// for a first-party ChatGPT request against the Codex gateway that may carry
+	// internal metadata. It must return attachments whose indexes address that
+	// same slice.
+	// owner names the credential instance serving the request, so a captured
+	// body is only reused for the account and mode that captured it.
+	ToolResultsForInput func(input []any, owner string) []ToolResultAttachment
+	// ScopeToolResultsForInput projects executed-tool metadata for the request
+	// copy (Rust scope_request_metadata, #62392). The runner applies it to the
+	// physical input before encoding, so a connector-only projection never
+	// reaches persisted history. Nil leaves the metadata untouched.
+	ScopeToolResultsForInput func(input []any) []any
+	// ToolResults carries optional Apps result bodies for executed-tool rows in
+	// this request's input (Rust ResponsesOptions::tool_results, #62388). The
+	// bodies are spliced into the encoded request only for the resolved
+	// endpoint, stay out of diagnostics, and are dropped for a redirect that
+	// preserves the body. Codex's default request construction supplies none.
+	ToolResults []ToolResultAttachment
+	// OmitRequestBodyFromLogs suppresses the encoded JSON body in request
+	// diagnostics while keeping the wire payload and byte count unchanged
+	// (Rust #64003's EncodedJsonBody::omit_from_logs).
+	OmitRequestBodyFromLogs bool
 	// Trace is the W3C trace context of the request that started this turn
 	// (Rust's `request_trace`): the websocket payload carries it so the model
 	// call stays inside the caller's trace.
-	Trace                        *protocol.W3CTraceContext
-	AttestationProvider          codexapi.AttestationProvider
-	OutputSchema                 any
+	Trace               *protocol.W3CTraceContext
+	AttestationProvider codexapi.AttestationProvider
+	OutputSchema        any
+	// OutputSchemaStrict carries Rust's `output_schema_strict` (#63320): nil
+	// keeps the strict default, while a compaction on a basic session source
+	// sends the guardian verdict format non-strict.
+	OutputSchemaStrict           *bool
 	StreamHandler                ResponsesStreamHandler
 	DisableHostedImageGeneration bool
 	PermissionProfile            *sandbox.PermissionProfile
@@ -143,6 +207,11 @@ type AgentRequest struct {
 	// second) instead of abandoning the socket. The completed part keeps its
 	// usage accounting and the connection stays reusable.
 	InterruptOnCancel bool
+	// completionObserved, when set, reports that this attempt's stream parsed
+	// its `response.completed` event. It closes the race between a steer and a
+	// completion the producer already accepted (Rust #61958's consumer_dropped
+	// / settlement_started ordering).
+	completionObserved func()
 }
 
 type AgentUsage struct {

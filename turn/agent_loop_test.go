@@ -73,58 +73,6 @@ func TestAgentLoopCapturesSamplingCheckpointBeforeRequest(t *testing.T) {
 	}
 }
 
-func TestAgentLoopHoldsSearchReservationThroughEmittedTools(t *testing.T) {
-	agent := &fakeLoopAgent{}
-	registry := tool.NewRegistry()
-	if err := registry.Register(tool.NewExecutorFunc(tool.Spec{Name: tool.PlainName("echo")}, func(ctx context.Context, invocation *tool.Invocation) (*tool.Output, error) {
-		return &tool.Output{Success: true, Body: "tool result"}, nil
-	})); err != nil {
-		t.Fatalf("register echo: %v", err)
-	}
-	reserved, released := 0, 0
-	loop := NewAgentLoop(&AgentLoopOptions{Agent: agent, Dispatcher: NewToolDispatcher(&ToolDispatcherOptions{Router: tool.NewRouter(registry)}), MaxTurns: 3})
-	if _, err := loop.Run(context.Background(), &AgentLoopRequest{
-		Prompt: "run echo", Model: "gpt-test",
-		ReserveSearch: func() (func(), error) {
-			reserved++
-			return func() { released++ }, nil
-		},
-	}); err != nil {
-		t.Fatalf("Run() error = %v", err)
-	}
-	if reserved != 2 || released != 2 {
-		t.Fatalf("reservations = %d/%d, want 2/2 including the tool-owning step", reserved, released)
-	}
-}
-
-func TestAgentLoopRemovesNativeSearchWhenFallbackReservationLosesRace(t *testing.T) {
-	agent := &fakeLoopAgent{}
-	registry := tool.NewRegistry()
-	if err := registry.Register(tool.NewExecutorFunc(tool.Spec{Name: tool.PlainName("echo")}, func(ctx context.Context, invocation *tool.Invocation) (*tool.Output, error) {
-		return &tool.Output{Success: true, Body: "tool result"}, nil
-	})); err != nil {
-		t.Fatalf("register echo: %v", err)
-	}
-	loop := NewAgentLoop(&AgentLoopOptions{Agent: agent, Dispatcher: NewToolDispatcher(&ToolDispatcherOptions{Router: tool.NewRouter(registry)}), MaxTurns: 2})
-	if _, err := loop.Run(context.Background(), &AgentLoopRequest{
-		Prompt: "run echo", Model: "gpt-test",
-		Tools: []any{
-			map[string]any{"type": "web_search"},
-			map[string]any{"type": "namespace", "name": "web"},
-			map[string]any{"type": "function", "name": "echo"},
-		},
-		ReserveSearch: func() (func(), error) { return nil, ErrSearchReservationUnavailable },
-	}); err != nil {
-		t.Fatalf("Run() error = %v", err)
-	}
-	if len(agent.requests) == 0 || len(agent.requests[0].Tools) != 1 {
-		t.Fatalf("tools = %#v, want echo only", agent.requests)
-	}
-	if got := agent.requests[0].Tools[0].(map[string]any)["name"]; got != "echo" {
-		t.Fatalf("remaining tool = %#v", agent.requests[0].Tools[0])
-	}
-}
-
 func TestAgentLoopRunsToolsAndContinuesSampling(t *testing.T) {
 	agent := &fakeLoopAgent{}
 	executedToolCalls := NewExecutedToolCallRecorder()
@@ -210,6 +158,38 @@ func TestAgentLoopRunsToolsAndContinuesSampling(t *testing.T) {
 	}
 	if calls := item.ExecutedToolCalls(); len(calls) != 1 {
 		t.Fatalf("tool output executed metadata = %#v", calls)
+	}
+}
+
+func TestAgentLoopReturnsPartialResultWhenToolIsCancelled(t *testing.T) {
+	agent := &fakeLoopAgent{}
+	registry := tool.NewRegistry()
+	if err := registry.Register(tool.NewExecutorFunc(tool.Spec{Name: tool.PlainName("echo")}, func(context.Context, *tool.Invocation) (*tool.Output, error) {
+		return nil, context.Canceled
+	})); err != nil {
+		t.Fatalf("register echo: %v", err)
+	}
+	loop := NewAgentLoop(&AgentLoopOptions{
+		Agent:      agent,
+		Dispatcher: NewToolDispatcher(&ToolDispatcherOptions{Router: tool.NewRouter(registry)}),
+		MaxTurns:   3,
+	})
+
+	result, err := loop.Run(context.Background(), &AgentLoopRequest{Prompt: "run echo"})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v, want context.Canceled", err)
+	}
+	if result == nil || result.Response == nil || result.Response.ResponseID != "resp-tool" {
+		t.Fatalf("partial result = %#v, want completed model response", result)
+	}
+	if result.Usage.InputTokens != 5 || result.Usage.OutputTokens != 3 {
+		t.Fatalf("partial usage = %#v, want first response usage", result.Usage)
+	}
+	if len(result.ToolExecutions) != 1 || result.ToolExecutions[0].Response == nil {
+		t.Fatalf("partial tool executions = %#v, want aborted output", result.ToolExecutions)
+	}
+	if output := result.ToolExecutions[0].Response.Output.Text(); output != "aborted by user" {
+		t.Fatalf("aborted output = %q, want aborted by user", output)
 	}
 }
 
@@ -409,6 +389,49 @@ func TestAgentLoopMidTurnCompactionRollsOverLikeRust(t *testing.T) {
 	}
 	if len(agent.requests[1].InputItems) != 1 {
 		t.Fatalf("compacted input items = %#v", agent.requests[1].InputItems)
+	}
+}
+
+func TestAgentLoopMidTurnCompactionRequiresToolProgressBeforeRepeating(t *testing.T) {
+	agent := &toolPerStepLoopAgent{}
+	registry := tool.NewRegistry()
+	if err := registry.Register(tool.NewExecutorFunc(tool.Spec{Name: tool.PlainName("echo")}, func(context.Context, *tool.Invocation) (*tool.Output, error) {
+		return &tool.Output{Success: true, Body: "ok"}, nil
+	})); err != nil {
+		t.Fatalf("register echo: %v", err)
+	}
+	loop := NewAgentLoop(&AgentLoopOptions{
+		Agent:      agent,
+		Dispatcher: NewToolDispatcher(&ToolDispatcherOptions{Router: tool.NewRouter(registry)}),
+		MaxTurns:   3,
+	})
+	compactionCalls := 0
+	replacement := []any{map[string]any{
+		"type": "message", "role": "user",
+		"content": []map[string]any{{"type": "input_text", "text": "compacted context"}},
+	}}
+	result, err := loop.Run(context.Background(), &AgentLoopRequest{
+		Prompt: "run",
+		Model:  "gpt-test",
+		SamplingCompaction: func(*SamplingCompactionContext) (*SamplingCompactionResult, error) {
+			compactionCalls++
+			return &SamplingCompactionResult{Compacted: true, InputItems: replacement}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if compactionCalls != 1 {
+		t.Fatalf("compaction calls = %d, want 1 before post-compaction tool progress", compactionCalls)
+	}
+	if result.Compactions != 1 || len(result.ToolExecutions) != 1 {
+		t.Fatalf("result compactions/tools = %d/%d, want 1/1", result.Compactions, len(result.ToolExecutions))
+	}
+	if result.Response == nil || result.Response.Message != "done" {
+		t.Fatalf("final response = %#v, want done", result.Response)
+	}
+	if len(agent.requests) != 3 {
+		t.Fatalf("agent requests = %d, want compacted retry, tool follow-up, and final", len(agent.requests))
 	}
 }
 
@@ -679,6 +702,41 @@ func TestAgentLoopSamplingFollowUpAfterToolKeepsToolOutput(t *testing.T) {
 	}
 	if !foundOutput {
 		t.Fatalf("tool output missing: %#v", agent.requests[1].InputItems)
+	}
+}
+
+func TestAgentLoopCompletionHookContinuesAtTerminalBoundary(t *testing.T) {
+	agent := &followUpLoopAgent{}
+	loop := NewAgentLoop(&AgentLoopOptions{Agent: agent, MaxTurns: 3})
+	var active []bool
+	result, err := loop.Run(context.Background(), &AgentLoopRequest{
+		Prompt: "do work",
+		CompletionHook: func(_ context.Context, hookCtx *CompletionHookContext) (*CompletionHookResult, error) {
+			active = append(active, hookCtx.StopHookActive)
+			if len(active) == 1 {
+				return &CompletionHookResult{Continue: []any{map[string]any{
+					"type": "message",
+					"role": "user",
+					"content": []map[string]any{{
+						"type": "input_text",
+						"text": `<hook_prompt hook_run_id="stop:1:test">do more</hook_prompt>`,
+					}},
+				}}}, nil
+			}
+			return &CompletionHookResult{}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if result.Iterations != 2 || result.Response == nil || result.Response.Message != "done" {
+		t.Fatalf("result = %#v", result)
+	}
+	if len(active) != 2 || active[0] || !active[1] {
+		t.Fatalf("stop hook active values = %#v, want [false true]", active)
+	}
+	if len(agent.requests) != 2 || !resultInputItemsHaveText(agent.requests[1].InputItems, `<hook_prompt hook_run_id="stop:1:test">do more</hook_prompt>`) {
+		t.Fatalf("agent requests = %#v", agent.requests)
 	}
 }
 
@@ -1381,5 +1439,145 @@ func TestAgentLoopPromptCacheTTLOmittedWhenUnsetLikeRust(t *testing.T) {
 	}
 	if len(agent.requests) != 1 || agent.requests[0].PromptCacheTTL != "" {
 		t.Fatalf("requests = %#v, want omitted prompt cache TTL", agent.requests)
+	}
+}
+
+// workerStopLoopAgent answers the first request with a self-targeted
+// interrupt_agent call plus an optional send_message call, then finishes.
+type workerStopLoopAgent struct {
+	requests  []model.AgentRequest
+	sendFails bool
+}
+
+func (a *workerStopLoopAgent) Run(_ context.Context, request *model.AgentRequest) (*model.AgentResponse, error) {
+	a.requests = append(a.requests, *request)
+	if len(a.requests) > 1 {
+		return &model.AgentResponse{
+			ResponseID: "resp-done",
+			Message:    "done",
+			Items:      []model.AgentItem{{Type: "agent_message", Text: "done"}},
+		}, nil
+	}
+	items := []model.AgentItem{{
+		Type:      "function_call",
+		Name:      "interrupt_agent",
+		CallID:    "call-stop",
+		Arguments: `{"target":"self"}`,
+	}}
+	if a.sendFails {
+		items = append(items, model.AgentItem{
+			Type:      "function_call",
+			Name:      "send_message",
+			CallID:    "call-send",
+			Arguments: `{"target":"/root","message":"status"}`,
+		})
+	}
+	return &model.AgentResponse{ResponseID: "resp-tools", Items: items}, nil
+}
+
+// workerStopExecutor implements only the trusted-send observation the router
+// uses (Rust #65025's trusted `send_message` check).
+type workerStopExecutor struct {
+	name        string
+	trustedSend bool
+	failSend    bool
+}
+
+func (e *workerStopExecutor) Spec() tool.Spec { return tool.Spec{Name: tool.PlainName(e.name)} }
+
+func (e *workerStopExecutor) ObservesSendFailure() bool { return e.trustedSend }
+
+func (e *workerStopExecutor) Execute(ctx context.Context, _ *tool.Invocation) (*tool.Output, error) {
+	if e.trustedSend && e.failSend {
+		return nil, tool.RespondToModel("send failed")
+	}
+	return &tool.Output{Success: true, Body: "ok"}, nil
+}
+
+func newWorkerStopTestLoop(t *testing.T, agent *workerStopLoopAgent) *AgentLoop {
+	t.Helper()
+	registry := tool.NewRegistry()
+	stop := &workerStopExecutor{name: "interrupt_agent"}
+	send := &workerStopExecutor{name: "send_message", trustedSend: true, failSend: agent.sendFails}
+	if err := registry.Register(tool.NewExecutorFunc(tool.Spec{Name: tool.PlainName("interrupt_agent")}, func(ctx context.Context, invocation *tool.Invocation) (*tool.Output, error) {
+		if signal := tool.WorkerSelfStopFromContext(ctx); signal != nil {
+			signal.RequestStop()
+		} else {
+			return nil, tool.RespondToModel("an agent cannot interrupt itself")
+		}
+		return stop.Execute(ctx, invocation)
+	})); err != nil {
+		t.Fatalf("register interrupt_agent: %v", err)
+	}
+	if err := registry.Register(send); err != nil {
+		t.Fatalf("register send_message: %v", err)
+	}
+	return NewAgentLoop(&AgentLoopOptions{
+		Agent:      agent,
+		Dispatcher: NewToolDispatcher(&ToolDispatcherOptions{Router: tool.NewRouter(registry)}),
+		MaxTurns:   3,
+	})
+}
+
+// TestAgentLoopV3WorkerSelfStopSkipsFollowUpLikeRust mirrors Rust #65025: a V3
+// worker that interrupts itself finishes its tool batch and goes idle without
+// another sampling request.
+func TestAgentLoopV3WorkerSelfStopSkipsFollowUpLikeRust(t *testing.T) {
+	agent := &workerStopLoopAgent{}
+	result, err := newWorkerStopTestLoop(t, agent).Run(context.Background(), &AgentLoopRequest{
+		Prompt:         "send and stop",
+		Model:          "gpt-test",
+		ThreadID:       "worker",
+		TurnID:         "worker-turn",
+		WorkerSelfStop: true,
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if len(agent.requests) != 1 || result.Iterations != 1 {
+		t.Fatalf("requests = %d iterations = %d, want one sampling request", len(agent.requests), result.Iterations)
+	}
+	if len(result.ToolExecutions) != 1 {
+		t.Fatalf("tool executions = %#v, want the completed stop call", result.ToolExecutions)
+	}
+}
+
+// A failed trusted send in the same batch must keep the worker awake so the
+// model sees the error instead of going idle.
+func TestAgentLoopV3WorkerSelfStopSeesFailedSendLikeRust(t *testing.T) {
+	agent := &workerStopLoopAgent{sendFails: true}
+	result, err := newWorkerStopTestLoop(t, agent).Run(context.Background(), &AgentLoopRequest{
+		Prompt:         "send and stop",
+		Model:          "gpt-test",
+		ThreadID:       "worker",
+		TurnID:         "worker-turn",
+		WorkerSelfStop: true,
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if len(agent.requests) != 2 {
+		t.Fatalf("requests = %d, want the automatic follow-up", len(agent.requests))
+	}
+	if result.Response == nil || result.Response.Message != "done" {
+		t.Fatalf("result = %#v, want the follow-up answer", result)
+	}
+}
+
+// Without the per-attempt V3 signal, a self-targeted interrupt_agent call is an
+// ordinary tool failure and the loop keeps going.
+func TestAgentLoopWorkerSelfStopIsScopedToV3AttemptLikeRust(t *testing.T) {
+	agent := &workerStopLoopAgent{}
+	result, err := newWorkerStopTestLoop(t, agent).Run(context.Background(), &AgentLoopRequest{
+		Prompt:   "send and stop",
+		Model:    "gpt-test",
+		ThreadID: "worker",
+		TurnID:   "worker-turn",
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if len(agent.requests) != 2 || result.Response == nil || result.Response.Message != "done" {
+		t.Fatalf("requests = %d result = %#v, want the follow-up", len(agent.requests), result)
 	}
 }

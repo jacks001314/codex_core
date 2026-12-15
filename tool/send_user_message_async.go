@@ -3,7 +3,10 @@ package tool
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
+
+	codexctx "codex_core/context"
 )
 
 // DefaultSendUserMessageAsyncToolName is the tool key the app-server runtime
@@ -41,6 +44,10 @@ type SendUserMessageAsyncHandler struct {
 	// catalog (#41461). A non-nil value (including an empty string) replaces
 	// the built-in description; nil falls back to it.
 	Description *string
+	// Parameters overrides the bundled parameter schema from the model catalog
+	// (Rust #65401). A missing, invalid or non-object schema keeps the bundled
+	// one.
+	Parameters *string
 }
 
 // NewSendMessageToUserAsyncHandler returns the free-form async message
@@ -60,18 +67,46 @@ func (h *SendUserMessageAsyncHandler) Spec() Spec {
 	return Spec{
 		Name:        h.toolName(),
 		Description: sendUserMessageAsyncDescription(h.toolName(), h.Description),
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"message": map[string]any{
-					"type":        "string",
-					"description": "The concise question to send to the user.",
-				},
+		InputSchema: sendMessageToUserAsyncInputSchema(h.toolName(), h.Parameters),
+		Exposure:    ExposureDirectModelOnly,
+	}
+}
+
+// sendMessageToUserAsyncInputSchema uses the catalog schema when it parses into
+// an object schema, and keeps the bundled parameters otherwise (Rust #65401).
+func sendMessageToUserAsyncInputSchema(toolName ToolName, override *string) map[string]any {
+	if override != nil {
+		if schema, err := catalogParametersParse(*override); err == nil {
+			return schema
+		} else {
+			slog.Warn(
+				"Invalid catalog tool parameters; using bundled parameters",
+				"tool", toolName.Key(),
+				"reason", err,
+			)
+		}
+	}
+	return sendMessageToUserAsyncBundledSchema(toolName)
+}
+
+// sendMessageToUserAsyncBundledSchema mirrors the bundled parameters of the
+// handler a name came from. Rust #42354's freeform tool asks for a question or
+// an update; the legacy #41461 tool only asks questions.
+func sendMessageToUserAsyncBundledSchema(toolName ToolName) map[string]any {
+	messageDescription := "The concise question to send to the user."
+	if toolName == PlainName(DefaultSendMessageToUserAsyncToolName) {
+		messageDescription = "The concise question or update to send to the user."
+	}
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"message": map[string]any{
+				"type":        "string",
+				"description": messageDescription,
 			},
-			"required":             []string{"message"},
-			"additionalProperties": false,
 		},
-		Exposure: ExposureDirectModelOnly,
+		"required":             []string{"message"},
+		"additionalProperties": false,
 	}
 }
 
@@ -108,7 +143,7 @@ func (h *SendUserMessageAsyncHandler) Execute(ctx context.Context, invocation *I
 	if h.EmitAsyncMessage != nil {
 		h.EmitAsyncMessage(message)
 	}
-	return &Output{
+	output := &Output{
 		Success: true,
 		Body:    `{"accepted":true}`,
 		Data: map[string]any{
@@ -118,5 +153,14 @@ func (h *SendUserMessageAsyncHandler) Execute(ctx context.Context, invocation *I
 				"delivery": "async",
 			},
 		},
-	}, nil
+	}
+	// Rust #66314: a successful built-in delivery keeps the text the user saw so
+	// a later reply ("Yes") still has its question in the Guardian transcript.
+	// Only the free-form built-in is trusted for this; the legacy question tool
+	// and any external tool that reuses the name never record delivery evidence.
+	if h.toolName() == PlainName(DefaultSendMessageToUserAsyncToolName) {
+		bounded, _ := codexctx.GuardianTruncateText(message, guardianDeliveredAssistantMessageTokens)
+		output.DeliveredAssistantMessage = bounded
+	}
+	return output, nil
 }

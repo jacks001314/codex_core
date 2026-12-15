@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -111,6 +112,17 @@ type TurnUserInput struct {
 	Name     string  `json:"name,omitempty"`
 	Detail   *string `json:"detail,omitempty"`
 	MimeType string  `json:"mimeType,omitempty"`
+	// Local attachment payloads captured by the submitting host before the
+	// input enters a session queue (Rust #61962 ResolvedUserInput). Queued
+	// input can outlive its source files, so the model message renders from
+	// these payloads while Path keeps naming the original file for display,
+	// labels, and diagnostics. LocalMediaResolved distinguishes "not captured"
+	// from a captured empty payload.
+	LocalImageBytes    []byte `json:"-"`
+	LocalImageError    string `json:"-"`
+	LocalAudioURL      string `json:"-"`
+	LocalAudioError    string `json:"-"`
+	LocalMediaResolved bool   `json:"-"`
 }
 
 // TurnToolOutput carries a standalone named function-call output used to start
@@ -310,15 +322,38 @@ type TurnStartParams struct {
 	ToolOutput          *TurnToolOutput `json:"toolOutput,omitempty"`
 	Prompt              string          `json:"prompt,omitempty"`
 	ClientUserMessageID string          `json:"clientUserMessageId,omitempty"`
+	// ClientTurnID is the caller's opaque ID for the turn this submission starts
+	// (Rust #65369 `TurnStartOptions::client_turn_id`). Rust never puts it on the
+	// app-server wire: the queue extension carries it beside the queued input, so
+	// it stays host-only and reaches the turn through Request.InternalParams.
+	ClientTurnID string `json:"-"`
 	// UserItemUUID is the host-assigned UUID for this input's Responses item
 	// (Rust #57538 TurnInputRequest::user_item_uuid). It is never part of the
 	// app-server wire; in-process hosts set it directly.
 	UserItemUUID string `json:"-"`
+	// UsedDictation records the per-input provenance removed from Responses
+	// metadata before sampling (Rust #61215 codex_app_used_dictation).
+	UsedDictation *bool `json:"-"`
 	// UserInputExtensionData is host-only data delivered with this input's
 	// completion callback (Rust #59455). It never enters model input, the
 	// app-server wire, or persisted history.
-	UserInputExtensionData map[string]any    `json:"-"`
-	ResponsesAPIMetadata   map[string]string `json:"responsesapiClientMetadata,omitempty"`
+	UserInputExtensionData map[string]any `json:"-"`
+	// RealtimeHandoffProvenance is the host-only realtime provenance of the input
+	// this turn accepts (Rust #62251 CodexHarnessMetadata::realtime_handoff). It is
+	// persisted beside the model user message so a receipt can be derived later,
+	// and never crosses the app-server wire.
+	RealtimeHandoffProvenance map[string]any `json:"-"`
+	// MilestoneWatches is the host registration this turn binds to receive a
+	// critical-path snapshot at a selected milestone (Rust #65560
+	// TurnMilestoneWatches in the turn's extension data). It is single-use and
+	// host-only: it never enters model input, the app-server wire, or history.
+	MilestoneWatches *TurnMilestoneWatches `json:"-"`
+	// HookEncryptedContexts carries ciphertext a synchronous MCP SessionStart
+	// hook returned. Host-only: it reaches the model as standalone encrypted
+	// function_call_output items and never crosses the app-server wire
+	// (Rust #63474).
+	HookEncryptedContexts []HookEncryptedContext `json:"-"`
+	ResponsesAPIMetadata  map[string]string      `json:"responsesapiClientMetadata,omitempty"`
 	// ResponsesAPIMetadataPatch adds or overwrites individual client
 	// metadata entries without replacing the map. It is applied after
 	// ResponsesAPIMetadata when both are supplied (Rust #54053).
@@ -331,6 +366,12 @@ type TurnStartParams struct {
 	ApprovalsReviewer         *string           `json:"approvalsReviewer,omitempty"`
 	SandboxPolicy             any               `json:"sandboxPolicy,omitempty"`
 	Permissions               *string           `json:"permissions,omitempty"`
+	// InheritedPermissionProfileJSON carries an admitted live named selection,
+	// distinct from an explicit request override and the unnamed rollout base.
+	InheritedPermissionProfileJSON  string   `json:"-"`
+	InheritedPermissionProfileID    string   `json:"-"`
+	InheritedPermissionProfileCWD   string   `json:"-"`
+	InheritedPermissionProfileRoots []string `json:"-"`
 	// PersistedPermissionProfile is the unnamed runtime profile recovered from
 	// the thread-owned rollout snapshot. It is a fallback only: explicit
 	// permission overrides and managed requirements take priority, and it is
@@ -349,6 +390,9 @@ type TurnStartParams struct {
 	// thread's tier and is ignored when the request steers a turn (Rust
 	// TurnStartParams::service_tier_for_turn).
 	ServiceTierForTurn *string `json:"serviceTierForTurn,omitempty"`
+	// RequestCountry overrides the trusted host country for this turn's
+	// Codex-backend Responses requests ("XX" means explicitly unknown).
+	RequestCountry *string `json:"requestCountry,omitempty"`
 	// DirectOnlyToolNamespaces overrides the thread's direct-only Code Mode
 	// namespaces for the turn this request starts. A nil pointer inherits the
 	// thread configuration; a non-nil empty slice clears it for this turn.
@@ -375,7 +419,7 @@ type TurnStartParams struct {
 	Config                 map[string]any                    `json:"config,omitempty"`
 	BaseInstructions       *string                           `json:"baseInstructions,omitempty"`
 	DeveloperInstructions  *string                           `json:"developerInstructions,omitempty"`
-	AdditionalContext      map[string]AdditionalContextEntry `json:"additionalContext,omitempty"`
+	AdditionalContext      map[string]AdditionalContextEntry `json:"additionalContext"`
 	DynamicTools           []DynamicToolSpec                 `json:"dynamicTools,omitempty"`
 	ExperimentalRawEvents  bool                              `json:"-"`
 	// ParentTurnID is the turn that caused this new turn to start; RootTurnID
@@ -391,6 +435,11 @@ type TurnStartParams struct {
 	// wire (matching Rust, which never sends it in the Responses metadata).
 	InitiatingAgentPath  string `json:"-"`
 	AdditionalInputItems []any  `json:"-"`
+	// AgentCommunicationTriggerTurns mirrors Rust's per-communication
+	// `InterAgentCommunication::trigger_turn`. It is aligned with
+	// AdditionalInputItems, so the accepted agent mail is recorded with the
+	// same boundary flag Rust persists. Harness-owned, never serialized.
+	AgentCommunicationTriggerTurns []bool `json:"-"`
 	// AutomaticWake marks an internal turn started by queue-only inter-agent
 	// mail (Rust `TurnStartKind::Automatic`). The runtime revalidates the
 	// reservation after model discovery before any of its mail is consumed.
@@ -411,49 +460,36 @@ func (p *TurnStartParams) CloneDynamicTools() []DynamicToolSpec {
 }
 
 func (p *TurnStartParams) MarshalJSON() ([]byte, error) {
-	return json.Marshal(struct {
-		ThreadID            string              `json:"threadId"`
-		ClientUserMessageID string              `json:"clientUserMessageId,omitempty"`
-		Input               []TurnUserInput     `json:"input"`
-		ToolOutput          *TurnToolOutput     `json:"toolOutput,omitempty"`
-		TurnTrigger         string              `json:"turnTrigger,omitempty"`
-		ParentTurnID        string              `json:"parentTurnId,omitempty"`
-		RootTurnID          string              `json:"rootTurnId,omitempty"`
-		CWD                 string              `json:"cwd,omitempty"`
-		ApprovalPolicy      any                 `json:"approvalPolicy,omitempty"`
-		ApprovalsReviewer   *string             `json:"approvalsReviewer,omitempty"`
-		SandboxPolicy       any                 `json:"sandboxPolicy,omitempty"`
-		Model               string              `json:"model,omitempty"`
-		ServiceTier         *string             `json:"serviceTier,omitempty"`
-		PromptCacheTTL      *string             `json:"promptCacheTtl,omitempty"`
-		Effort              *string             `json:"effort,omitempty"`
-		Summary             *string             `json:"summary,omitempty"`
-		Personality         *string             `json:"personality,omitempty"`
-		OutputSchema        any                 `json:"outputSchema,omitempty"`
-		CollaborationMode   map[string]any      `json:"collaborationMode,omitempty"`
-		CyberAccessProgram  *CyberAccessProgram `json:"cyberAccessProgram,omitempty"`
-	}{
-		ThreadID:            p.ThreadID,
-		ClientUserMessageID: p.ClientUserMessageID,
-		Input:               userInputsForJSONWithPrompt(p.Input, p.Prompt),
-		ToolOutput:          p.ToolOutput,
-		TurnTrigger:         p.TurnTrigger,
-		ParentTurnID:        p.ParentTurnID,
-		RootTurnID:          p.RootTurnID,
-		CWD:                 p.CWD,
-		ApprovalPolicy:      p.ApprovalPolicy,
-		ApprovalsReviewer:   p.ApprovalsReviewer,
-		SandboxPolicy:       p.SandboxPolicy,
-		Model:               p.Model,
-		ServiceTier:         p.ServiceTier,
-		PromptCacheTTL:      p.PromptCacheTTL,
-		Effort:              p.Effort,
-		Summary:             p.Summary,
-		Personality:         p.Personality,
-		OutputSchema:        p.OutputSchema,
-		CollaborationMode:   p.CollaborationMode,
-		CyberAccessProgram:  p.CyberAccessProgram,
-	})
+	type turnStartParamsAlias TurnStartParams
+	copied := turnStartParamsAlias(*p)
+	// The host-side Prompt is a shorthand for an extra text input; the wire
+	// shape carries it inside `input` and omits the internal `prompt` field.
+	copied.Input = userInputsForJSONWithPrompt(p.Input, p.Prompt)
+	if copied.Input == nil {
+		copied.Input = []TurnUserInput{}
+	}
+	copied.Prompt = ""
+	encoded, err := json.Marshal(&copied)
+	if err != nil {
+		return nil, err
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &object); err != nil {
+		return nil, err
+	}
+	// These host-side/legacy fields are not part of the app-server turn/start
+	// wire even though they retain JSON tags for local callers.
+	for _, key := range []string{
+		"responsesapiClientMetadata", "responsesapiClientMetadataPatch",
+		"originator", "runtimeWorkspaceRoots", "multiAgentMode",
+	} {
+		delete(object, key)
+	}
+	if p.ServiceTierSet && p.ServiceTier == nil {
+		// ServiceTierSet distinguishes an omitted field from an explicit null.
+		object["serviceTier"] = json.RawMessage("null")
+	}
+	return json.Marshal(object)
 }
 
 func (p *TurnStartParams) UnmarshalJSON(data []byte) error {
@@ -504,6 +540,11 @@ func (p *TurnStartParams) Validate() error {
 	}
 	if err := validateTurnEnvironmentCWDs(p.Environments); err != nil {
 		return err
+	}
+	if p.RequestCountry != nil {
+		if _, err := protocol.ParseRequestCountry(*p.RequestCountry); err != nil {
+			return err
+		}
 	}
 	if p.ToolOutput != nil {
 		if strings.TrimSpace(p.ToolOutput.Name) == "" {
@@ -567,15 +608,11 @@ func validateRuntimeWorkspaceRoots(roots []string) error {
 	return nil
 }
 
+// isAbsoluteRuntimeWorkspaceRoot applies the host's path rules. Rust #62377
+// keeps the roots as native path strings on the wire and validates them on the
+// server, so a path from another platform is rejected here.
 func isAbsoluteRuntimeWorkspaceRoot(value string) bool {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return false
-	}
-	if strings.HasPrefix(value, "/") || strings.HasPrefix(value, `\`) {
-		return true
-	}
-	return len(value) >= 3 && asciiLetter(value[0]) && value[1] == ':' && (value[2] == '/' || value[2] == '\\')
+	return filepath.IsAbs(strings.TrimSpace(value))
 }
 
 func asciiLetter(value byte) bool {
@@ -592,11 +629,18 @@ type TurnSteerParams struct {
 	// UserItemUUID is the host-assigned UUID for this steer's Responses item
 	// (Rust #57538); it is never part of the app-server wire.
 	UserItemUUID string `json:"-"`
+	// UsedDictation records the steer's per-input provenance after the metadata
+	// key is removed before sampling (Rust #61215 codex_app_used_dictation).
+	UsedDictation *bool `json:"-"`
 	// UserInputExtensionData is host-only data delivered with this steer's
 	// user-message completion (Rust #59455). It is never model-visible or
 	// persisted.
-	UserInputExtensionData map[string]any    `json:"-"`
-	ResponsesAPIMetadata   map[string]string `json:"responsesapiClientMetadata,omitempty"`
+	UserInputExtensionData map[string]any `json:"-"`
+	// RealtimeHandoffProvenance is the host-only realtime provenance of the input
+	// this steer accepts (Rust #62251 CodexHarnessMetadata::realtime_handoff). It
+	// is persisted beside the model user message, never on the wire.
+	RealtimeHandoffProvenance map[string]any    `json:"-"`
+	ResponsesAPIMetadata      map[string]string `json:"responsesapiClientMetadata,omitempty"`
 	// ResponsesAPIMetadataPatch adds or overwrites individual client
 	// metadata entries without replacing the map. It is applied after
 	// ResponsesAPIMetadata when both are supplied (Rust #54053).
@@ -611,12 +655,16 @@ func (p *TurnSteerParams) MarshalJSON() ([]byte, error) {
 		Input               []TurnUserInput `json:"input"`
 		ExpectedTurnID      string          `json:"expectedTurnId"`
 		ApprovalsReviewer   *string         `json:"approvalsReviewer,omitempty"`
+		// Rust #62602 keeps Option semantics on the wire: null keeps the current
+		// context set, an empty map clears it.
+		AdditionalContext map[string]AdditionalContextEntry `json:"additionalContext"`
 	}{
 		ThreadID:            p.ThreadID,
 		ClientUserMessageID: p.ClientUserMessageID,
 		Input:               userInputsForJSONWithPrompt(p.Input, p.Prompt),
 		ExpectedTurnID:      p.ExpectedTurnID,
 		ApprovalsReviewer:   p.ApprovalsReviewer,
+		AdditionalContext:   p.AdditionalContext,
 	})
 }
 
@@ -700,6 +748,9 @@ type TurnSettingsUpdateParams struct {
 	// of the active turn without changing the thread's saved default selection.
 	// A non-nil empty slice explicitly selects no environments.
 	Environments []map[string]any `json:"environments,omitempty"`
+	// RequestCountry replaces the trusted host country for subsequent steps of
+	// this turn without changing the thread default ("XX" means unknown).
+	RequestCountry *string `json:"requestCountry,omitempty"`
 }
 
 func (p *TurnSettingsUpdateParams) MarshalJSON() ([]byte, error) {
@@ -761,8 +812,13 @@ func (p *TurnSettingsUpdateParams) Validate() error {
 	if strings.TrimSpace(p.TurnID) == "" {
 		return fmt.Errorf("%w: turnId is required", ErrInvalidTurnRequest)
 	}
-	if p.ApprovalsReviewer == nil && p.Model == nil && p.Effort == nil && p.Summary == nil && !p.ServiceTierSet && p.ServiceTier == nil && p.Environments == nil {
+	if p.ApprovalsReviewer == nil && p.Model == nil && p.Effort == nil && p.Summary == nil && !p.ServiceTierSet && p.ServiceTier == nil && p.Environments == nil && p.RequestCountry == nil {
 		return fmt.Errorf("%w: at least one turn setting update is required", ErrInvalidTurnRequest)
+	}
+	if p.RequestCountry != nil {
+		if _, err := protocol.ParseRequestCountry(*p.RequestCountry); err != nil {
+			return err
+		}
 	}
 	if err := validateTurnEnvironmentCWDs(p.Environments); err != nil {
 		return err
@@ -840,6 +896,18 @@ const (
 	AdditionalContextUntrusted   AdditionalContextKind = "untrusted"
 	AdditionalContextApplication AdditionalContextKind = "application"
 )
+
+// HookEncryptedContext is ciphertext a synchronous MCP SessionStart hook
+// returned as an encrypted tool output (Rust #63474). It is host-only: it never
+// crosses the app-server wire and is never rendered as text.
+type HookEncryptedContext struct {
+	// Name is the MCP tool that produced the ciphertext.
+	Name string
+	// Namespace is the tool's callable namespace, when known.
+	Namespace string
+	// Content is the opaque encrypted payload.
+	Content string
+}
 
 type AdditionalContextEntry struct {
 	Value string                `json:"value"`

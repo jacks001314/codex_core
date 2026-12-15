@@ -267,6 +267,17 @@ type Event struct {
 	// GuardianContextMode is host telemetry attribution, not part of the
 	// persisted or client-visible review event.
 	GuardianContextMode string `json:"-"`
+	// ClassifierTurnID is the Responses turn id this review's classification
+	// reserved (Rust #62125). Like GuardianContextMode it is host telemetry
+	// attribution, not part of the persisted or client-visible review event.
+	ClassifierTurnID string `json:"-"`
+	// ReviewedActionRootTurnID is the trusted causal root of the reviewed
+	// action (Rust #63837). It is host telemetry attribution only.
+	ReviewedActionRootTurnID *string `json:"-"`
+	// ReviewedActionTruncated records that the planned-action entry cap replaced
+	// this review's MCP arguments with a preview (Rust #65577). It is host
+	// telemetry attribution only.
+	ReviewedActionTruncated bool `json:"-"`
 }
 
 // GuardianReviewReason mirrors Rust's GuardianReviewReason
@@ -582,6 +593,65 @@ func (s *ReviewStore) SetGuardianContextMode(id string, mode string) bool {
 	return true
 }
 
+// SetClassifierTurnID records the classifier turn id of the request that
+// actually ran for this review. Rust #62125 reports it only once request
+// preparation succeeded, so the reviewer records it at dispatch time.
+func (s *ReviewStore) SetClassifierTurnID(id string, turnID string) bool {
+	if s == nil {
+		return false
+	}
+	turnID = strings.TrimSpace(turnID)
+	if turnID == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	event := s.events[id]
+	if event == nil {
+		return false
+	}
+	event.ClassifierTurnID = turnID
+	return true
+}
+
+// SetReviewedActionRootTurnID records the trusted causal root used by review
+// analytics. The stored event retains it across every terminal transition.
+func (s *ReviewStore) SetReviewedActionRootTurnID(id string, rootTurnID *string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	event := s.events[id]
+	if event == nil {
+		return false
+	}
+	if rootTurnID == nil || strings.TrimSpace(*rootTurnID) == "" {
+		event.ReviewedActionRootTurnID = nil
+		return true
+	}
+	value := strings.TrimSpace(*rootTurnID)
+	event.ReviewedActionRootTurnID = &value
+	return true
+}
+
+// SetReviewedActionTruncated records that the planned-action entry cap replaced
+// this review's MCP arguments with a preview (Rust #65577). The flag is sticky:
+// a later complete attempt never clears an earlier truncated one.
+func (s *ReviewStore) SetReviewedActionTruncated(id string, truncated bool) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	event := s.events[id]
+	if event == nil {
+		return false
+	}
+	event.ReviewedActionTruncated = event.ReviewedActionTruncated || truncated
+	return true
+}
+
 func (s *ReviewStore) Complete(id string, assessment Assessment) (*Event, error) {
 	s.mu.Lock()
 	event := s.events[id]
@@ -747,6 +817,8 @@ func BuildPrompt(action Action, transcript []string) (string, error) {
 
 // BuildPromptOptions controls optional Guardian prompt specialization.
 type BuildPromptOptions struct {
+	// EnclosingCall is optional, verified outer-call evidence for a nested review.
+	EnclosingCall *GuardianEnclosingCall
 	// Presentation selects the framing the reviewed consumer uses. The default
 	// is the full synchronous review.
 	Presentation ActionPresentation
@@ -782,6 +854,22 @@ type BuildPromptOptions struct {
 	// escalation to read (Rust's PermissionContextSection). A nil or empty
 	// context renders no section.
 	PermissionContext *PermissionContext
+	// PlannedActionEntryTokens is the elastic planned-action entry cap applied to
+	// a reviewed MCP action's JSON (Rust #65577
+	// PlannedAction::for_mcp). Zero leaves the whole action unbounded.
+	PlannedActionEntryTokens int
+	// PlannedActionTruncated receives whether the cap replaced the MCP arguments
+	// with a preview, so the caller can report the reviewed action as truncated.
+	PlannedActionTruncated *bool
+}
+
+// recordPlannedActionTruncated latches the planned-action truncation report for
+// one request preparation.
+func (o *BuildPromptOptions) recordPlannedActionTruncated(truncated bool) {
+	if o == nil || o.PlannedActionTruncated == nil || !truncated {
+		return
+	}
+	*o.PlannedActionTruncated = true
 }
 
 // GuardianPromptPart is one ordered piece of review input: a text block or a
@@ -939,7 +1027,10 @@ func BuildPromptPartsWithSectionCosts(
 	if len(options.RootUserAuthorization) > 0 {
 		messages := make([]RootMessage, 0, len(options.RootUserAuthorization))
 		for _, message := range options.RootUserAuthorization {
-			if strings.TrimSpace(message.Text) == "" {
+			// Host notices render fixed text with an empty Text field, so the
+			// rendered form decides whether evidence exists (Rust #59003 keeps
+			// its authorization warnings in both prompt presentations).
+			if message.Render() == "" {
 				continue
 			}
 			// The host resolves roles before composition so assistant context
@@ -1036,11 +1127,12 @@ func BuildPromptPartsWithSectionCosts(
 			addSection("retained_assistant_context", strings.Join(retainedSections.AssistantContext, ""))
 		}
 	}
-	actionPrompt, err := joinPlannedAction(action, options.Presentation)
+	actionPrompt, argumentsTruncated, err := joinPlannedAction(action, options.Presentation, options.PlannedActionEntryTokens)
 	if err != nil {
 		return nil, nil, err
 	}
-	addSection("planned_action", actionPrompt)
+	options.recordPlannedActionTruncated(argumentsTruncated)
+	addSection("planned_action", insertGuardianEnclosingCall(actionPrompt, guardianEnclosingCallText(action, options)))
 	if descriptions := renderGuardianToolDescriptions(action); descriptions != "" {
 		addSection("planned_action", descriptions)
 	}

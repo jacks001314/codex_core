@@ -10,9 +10,29 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"codex_core/tracehook"
 )
 
 const RemoteGlobalMarketplaceName = "openai-curated-remote"
+
+// Info-level recommendation spans (Rust #62326). Rust names the whole
+// recommendation load plus its two remote reads so a slow recommendation
+// endpoint is visible in the initial-context trace.
+const (
+	RecommendationsLoadSpanName         = "plugins.recommendations.load"
+	RecommendationsFetchCatalogSpanName = "plugins.recommendations.fetch_catalog"
+)
+
+// startRecommendationSpan opens one recommendation span under the span the
+// caller already carries, if any. A context without tracing stays unchanged.
+func startRecommendationSpan(ctx context.Context, name string) tracehook.Span {
+	parent := tracehook.SpanFromContext(ctx)
+	if parent == nil {
+		return nil
+	}
+	return parent.StartChildSpan(name, nil)
+}
 
 const suggestedPluginsTimeout = 5 * time.Second
 
@@ -22,6 +42,22 @@ type HTTPDoer interface {
 
 type SuggestedPluginProvider interface {
 	ListSuggestedPlugins(ctx context.Context) (*SuggestedPluginList, error)
+}
+
+// SuggestedPluginServiceScope identifies the plugin service endpoint and
+// account a recommendation catalog was fetched for (Rust #62610
+// PluginServiceScope). Invalidation compares this scope instead of polling the
+// endpoint for a tooling marker.
+type SuggestedPluginServiceScope struct {
+	ChatGPTBaseURL string
+	AccountID      string
+}
+
+// SuggestedPluginScopeProvider reports the service scope its recommendation
+// catalog belongs to. Providers without it are treated as unscoped, and an
+// invalidation for any scope refreshes them.
+type SuggestedPluginScopeProvider interface {
+	SuggestedPluginServiceScope() SuggestedPluginServiceScope
 }
 
 type SuggestedPluginList struct {
@@ -107,16 +143,36 @@ func (p *HTTPSuggestedPluginProvider) ListSuggestedPlugins(ctx context.Context) 
 	if p == nil {
 		return nil, fmt.Errorf("suggested plugin provider is nil")
 	}
-	token := strings.TrimSpace(p.AccessToken)
-	if token == "" {
-		return nil, fmt.Errorf("ChatGPT auth is required to load recommended plugins")
-	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	ctx, cancel := context.WithTimeout(ctx, suggestedPluginsTimeout)
 	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, suggestedPluginsURL(p.BaseURL), nil)
+	body, err := p.getSuggestedResource(ctx, suggestedPluginsURL(p.BaseURL))
+	if err != nil {
+		return nil, err
+	}
+	return decodeSuggestedPluginResponse(body)
+}
+
+// SuggestedPluginServiceScope reports the endpoint and account this provider
+// reads recommendations for (Rust #62610 plugin_service_scope).
+func (p *HTTPSuggestedPluginProvider) SuggestedPluginServiceScope() SuggestedPluginServiceScope {
+	if p == nil {
+		return SuggestedPluginServiceScope{}
+	}
+	return SuggestedPluginServiceScope{
+		ChatGPTBaseURL: strings.TrimRight(strings.TrimSpace(p.BaseURL), "/"),
+		AccountID:      strings.TrimSpace(p.AccountID),
+	}
+}
+
+func (p *HTTPSuggestedPluginProvider) getSuggestedResource(ctx context.Context, rawURL string) ([]byte, error) {
+	token := strings.TrimSpace(p.AccessToken)
+	if token == "" {
+		return nil, fmt.Errorf("ChatGPT auth is required to load recommended plugins")
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -141,7 +197,7 @@ func (p *HTTPSuggestedPluginProvider) ListSuggestedPlugins(ctx context.Context) 
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return nil, fmt.Errorf("recommended plugins request failed with status %d: %s", response.StatusCode, strings.TrimSpace(string(body)))
 	}
-	return decodeSuggestedPluginResponse(body)
+	return body, nil
 }
 
 func (s *PluginService) SetSuggestedPluginProviderWithKey(provider SuggestedPluginProvider, key string) {
@@ -155,12 +211,16 @@ func (s *PluginService) SetSuggestedPluginProviderWithKey(provider SuggestedPlug
 		s.suggestedProvider = nil
 		s.suggestedProviderKey = ""
 		s.suggestedCache = nil
+		s.suggestedCacheValid = false
+		s.suggestedCheckedAt = time.Time{}
 		s.suggestedGeneration++
 		s.suggestedFetch = nil
 		return
 	}
 	if s.suggestedProviderKey != key {
 		s.suggestedCache = nil
+		s.suggestedCacheValid = false
+		s.suggestedCheckedAt = time.Time{}
 		s.suggestedGeneration++
 		s.suggestedFetch = nil
 	}
@@ -174,12 +234,96 @@ func (s *PluginService) ClearRecommendedPluginsCache() {
 	}
 	s.mu.Lock()
 	s.suggestedCache = nil
+	s.suggestedCacheValid = false
+	s.suggestedCheckedAt = time.Time{}
 	s.suggestedGeneration++
 	s.suggestedFetch = nil
 	s.mu.Unlock()
 }
 
-func (s *PluginService) suggestedDiscoverableCandidates(ctx context.Context, details []PluginDetail) ([]DiscoverableInfo, bool) {
+// CurrentRecommendationScope reports the plugin service scope the configured
+// provider reads recommendations for.
+func (s *PluginService) CurrentRecommendationScope() (SuggestedPluginServiceScope, bool) {
+	if s == nil {
+		return SuggestedPluginServiceScope{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.currentRecommendationScopeLocked()
+}
+
+func (s *PluginService) currentRecommendationScopeLocked() (SuggestedPluginServiceScope, bool) {
+	if s.suggestedProvider == nil {
+		return SuggestedPluginServiceScope{}, false
+	}
+	scoped, ok := s.suggestedProvider.(SuggestedPluginScopeProvider)
+	if !ok {
+		return SuggestedPluginServiceScope{}, false
+	}
+	scope := scoped.SuggestedPluginServiceScope()
+	// Rust's plugin_service_scope normalizes the endpoint and account once, so
+	// invalidation compares canonical scopes.
+	return SuggestedPluginServiceScope{
+		ChatGPTBaseURL: strings.TrimRight(strings.TrimSpace(scope.ChatGPTBaseURL), "/"),
+		AccountID:      strings.TrimSpace(scope.AccountID),
+	}, true
+}
+
+// InvalidateRecommendations marks the cached recommendation catalog stale after
+// a known tooling change for the given plugin service endpoint and accounts
+// (Rust #62610 invalidate_recommendations_for_actors). Every product SKU for a
+// matching scope refreshes on its next lookup; the last successful catalog
+// keeps serving until then.
+func (s *PluginService) InvalidateRecommendations(chatGPTBaseURL string, accountIDs ...string) {
+	if s == nil {
+		return
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(chatGPTBaseURL), "/")
+	accounts := make(map[string]bool, len(accountIDs))
+	for _, accountID := range accountIDs {
+		if trimmed := strings.TrimSpace(accountID); trimmed != "" {
+			accounts[trimmed] = true
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.invalidateRecommendationsLocked(func(scope SuggestedPluginServiceScope) bool {
+		if scope.ChatGPTBaseURL != baseURL {
+			return false
+		}
+		return len(accounts) == 0 || accounts[scope.AccountID]
+	})
+}
+
+// invalidateCurrentRecommendations refreshes the configured scope after an
+// installed plugin inventory or enabled-state change.
+func (s *PluginService) invalidateCurrentRecommendations() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.invalidateRecommendationsLocked(nil)
+}
+
+// invalidateRecommendationsLocked keeps the last successful catalog as a
+// fallback, drops fetch validity so the next lookup refetches, and detaches an
+// in-flight fetch so its late completion cannot repopulate the cache.
+func (s *PluginService) invalidateRecommendationsLocked(match func(SuggestedPluginServiceScope) bool) {
+	if s.suggestedProvider == nil {
+		return
+	}
+	if match != nil {
+		if scope, ok := s.currentRecommendationScopeLocked(); ok && !match(scope) {
+			return
+		}
+	}
+	s.suggestedGeneration++
+	s.suggestedCacheValid = false
+	s.suggestedFetch = nil
+}
+
+func (s *PluginService) suggestedDiscoverableCandidates(ctx context.Context) ([]DiscoverableInfo, bool) {
 	if s == nil {
 		return nil, false
 	}
@@ -190,7 +334,7 @@ func (s *PluginService) suggestedDiscoverableCandidates(ctx context.Context, det
 	if !suggested.Enabled {
 		return nil, false
 	}
-	return discoverableCandidatesFromSuggested(suggested.Plugins, details), true
+	return discoverableCandidatesFromSuggested(suggested.Plugins), true
 }
 
 // PrewarmSuggestedPlugins fetches and publishes the recommendation catalog
@@ -204,9 +348,11 @@ func (s *PluginService) PrewarmSuggestedPlugins(ctx context.Context) {
 }
 
 // suggestedPluginList returns the published recommendation list or joins one
-// in-flight fetch. A fetch invalidated by ClearRecommendedPluginsCache or a
-// provider change returns its result to existing waiters without repopulating
-// the cache (Rust #41375).
+// in-flight fetch (Rust #62610). A catalog stays valid until a known tooling
+// change invalidates it, so lookups no longer poll the endpoint. Concurrent
+// lookups share one fetch, a failed refresh keeps the last successful catalog
+// and retries on the next lookup, and a fetch that completes after an
+// invalidation only answers its own waiters.
 func (s *PluginService) suggestedPluginList(ctx context.Context) (*SuggestedPluginList, error) {
 	if s == nil {
 		return nil, nil
@@ -217,14 +363,14 @@ func (s *PluginService) suggestedPluginList(ctx context.Context) (*SuggestedPlug
 	s.mu.Lock()
 	provider := s.suggestedProvider
 	providerKey := s.suggestedProviderKey
-	cached := cloneSuggestedPluginList(s.suggestedCache)
-	if cached != nil {
-		s.mu.Unlock()
-		return cached, nil
-	}
 	if provider == nil {
 		s.mu.Unlock()
 		return nil, nil
+	}
+	if s.suggestedCacheValid && s.suggestedCache != nil {
+		cached := cloneSuggestedPluginList(s.suggestedCache)
+		s.mu.Unlock()
+		return cached, nil
 	}
 	if fetch := s.suggestedFetch; fetch != nil {
 		s.mu.Unlock()
@@ -236,54 +382,60 @@ func (s *PluginService) suggestedPluginList(ctx context.Context) (*SuggestedPlug
 		}
 	}
 	fetch := &suggestedPluginFetch{done: make(chan struct{})}
+	// The invalidation keeps the previous catalog as the fallback for a failed
+	// refresh (Rust #62610 RecommendationCacheEntry::for_refresh).
+	fallback := cloneSuggestedPluginList(s.suggestedCache)
 	generation := s.suggestedGeneration
 	s.suggestedFetch = fetch
 	s.mu.Unlock()
 
+	catalogSpan := startRecommendationSpan(ctx, RecommendationsFetchCatalogSpanName)
 	fetched, err := provider.ListSuggestedPlugins(ctx)
+	if catalogSpan != nil {
+		catalogSpan.End()
+	}
+	if err == nil && fetched == nil {
+		// Rust RecommendedPluginsMode::Legacy is an endpoint that returned no
+		// recommendation catalog.
+		fetched = &SuggestedPluginList{}
+	}
+	if err != nil {
+		// Retry on the next lookup because the cache stays stale.
+		fetched = fallback
+		if fetched == nil {
+			fetched = &SuggestedPluginList{}
+		}
+	}
 	s.mu.Lock()
 	fetch.list = cloneSuggestedPluginList(fetched)
-	fetch.err = err
+	fetch.err = nil
 	if s.suggestedFetch == fetch {
 		s.suggestedFetch = nil
 	}
-	if err == nil && fetched != nil &&
-		s.suggestedGeneration == generation &&
+	if err == nil && s.suggestedGeneration == generation &&
+		s.suggestedProvider == provider &&
 		s.suggestedProviderKey == providerKey {
 		s.suggestedCache = cloneSuggestedPluginList(fetched)
+		s.suggestedCacheValid = true
+		s.suggestedCheckedAt = s.now()
 	}
 	close(fetch.done)
 	s.mu.Unlock()
-	return cloneSuggestedPluginList(fetched), err
+	return cloneSuggestedPluginList(fetched), nil
 }
 
-func discoverableCandidatesFromSuggested(plugins []SuggestedPlugin, details []PluginDetail) []DiscoverableInfo {
-	installedIDs := map[string]bool{}
-	installedRemoteIDs := map[string]bool{}
-	for _, detail := range details {
-		summary := detail.Summary
-		if !summary.Installed {
-			continue
-		}
-		for _, value := range []string{summary.ID, pluginID(summary.Name, summary.MarketplaceName)} {
-			if strings.TrimSpace(value) != "" {
-				installedIDs[strings.TrimSpace(value)] = true
-			}
-		}
-		if strings.TrimSpace(summary.RemotePluginID) != "" {
-			installedRemoteIDs[strings.TrimSpace(summary.RemotePluginID)] = true
-		}
-	}
+// discoverableCandidatesFromSuggested projects the endpoint's recommendation
+// list. Rust #61374 asks the endpoint for uninstalled plugins
+// (`includeInstalled=false`), so installed filtering happens server-side and
+// the client only removes tools the user disabled.
+func discoverableCandidatesFromSuggested(plugins []SuggestedPlugin) []DiscoverableInfo {
 	out := make([]DiscoverableInfo, 0, len(plugins))
 	for _, plugin := range plugins {
 		id := strings.TrimSpace(firstNonEmpty(plugin.ID, pluginID(plugin.Name, RemoteGlobalMarketplaceName)))
-		if id == "" || installedIDs[id] {
+		if id == "" {
 			continue
 		}
 		remoteID := strings.TrimSpace(plugin.RemotePluginID)
-		if remoteID != "" && installedRemoteIDs[remoteID] {
-			continue
-		}
 		name := strings.TrimSpace(firstNonEmpty(plugin.DisplayName, plugin.Name, id))
 		out = append(out, DiscoverableInfo{
 			ID:              id,
@@ -360,6 +512,8 @@ func suggestedPluginsURL(baseURL string) string {
 	}
 	query := parsed.Query()
 	query.Set("scope", "GLOBAL")
+	// Rust #61374: the endpoint owns installed-plugin filtering.
+	query.Set("includeInstalled", "false")
 	parsed.RawQuery = query.Encode()
 	return parsed.String()
 }

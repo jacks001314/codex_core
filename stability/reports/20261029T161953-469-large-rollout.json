@@ -1,0 +1,42 @@
+{
+  "name": "large-rollout",
+  "commit": "d2355ac5",
+  "started_at": "2026-10-29T16:19:53.4696891+08:00",
+  "ended_at": "2026-10-29T16:19:53.4696891+08:00",
+  "env": {
+    "go_max_procs": "16",
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows",
+    "large_bytes": "67108864",
+    "small_bytes": "16777216"
+  },
+  "metrics": {
+    "large.file_bytes": 67110091,
+    "large.read_peak_heap_bytes": 11767016,
+    "large.retained_bytes": 8376452
+  },
+  "checks": [
+    {
+      "name": "large.read_peak_heap",
+      "passed": true,
+      "detail": "peak=11767016 budget=268435456"
+    },
+    {
+      "name": "large.retained_bytes",
+      "passed": true,
+      "detail": "retained=8376452 budget=8388608"
+    },
+    {
+      "name": "large.items_retained",
+      "passed": true,
+      "detail": "items=523"
+    },
+    {
+      "name": "large.heap_decoupled_from_file_size",
+      "passed": true,
+      "detail": "large=11767016 small=14599704 limit=45976624"
+    }
+  ],
+  "passed": true
+}

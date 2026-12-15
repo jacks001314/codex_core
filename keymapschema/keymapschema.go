@@ -55,6 +55,8 @@ var ContextActions = map[string]map[string]struct{}{
 		"prompt_stack_back":         {},
 		"skip_question":             {},
 		"open_presets":              {},
+		"scroll_up":                 {},
+		"scroll_down":               {},
 	},
 	"composer": {
 		"submit":                  {},
@@ -62,6 +64,8 @@ var ContextActions = map[string]map[string]struct{}{
 		"toggle_shortcuts":        {},
 		"history_search_previous": {},
 		"history_search_next":     {},
+		"undo":                    {},
+		"redo":                    {},
 	},
 	"editor": {
 		"insert_newline":       {},
@@ -171,6 +175,7 @@ var ContextActions = map[string]map[string]struct{}{
 		"close":            {},
 		"close_transcript": {},
 		"find":             {},
+		"mark_markdown":    {},
 	},
 	"list": {
 		"move_up":     {},
@@ -185,6 +190,8 @@ var ContextActions = map[string]map[string]struct{}{
 		"cancel":      {},
 	},
 	"agents": {
+		"next_group":      {},
+		"previous_group":  {},
 		"resume":          {},
 		"search":          {},
 		"new_task":        {},

@@ -105,25 +105,35 @@ func IsDataURL(audioURL string) bool {
 // PrepareAudioURL validates and canonicalizes one audio data URL. On success it
 // returns the canonical `data:<mime>;base64,<payload>` form.
 func PrepareAudioURL(audioURL string) (string, error) {
+	mime, data, err := DecodeAudioURL(audioURL)
+	if err != nil {
+		return "", err
+	}
+	return AudioDataURL(mime, data), nil
+}
+
+// DecodeAudioURL validates one audio data URL and returns its canonical media
+// type with the decoded payload bytes (Rust `decode_audio`).
+func DecodeAudioURL(audioURL string) (string, []byte, error) {
 	if !IsDataURL(audioURL) {
-		return "", fmt.Errorf("%w: audio input must be a data URL", ErrInvalidDataURL)
+		return "", nil, fmt.Errorf("%w: audio input must be a data URL", ErrInvalidDataURL)
 	}
 	metadata, payload, ok := strings.Cut(audioURL, ",")
 	if !ok {
-		return "", fmt.Errorf("%w: missing payload separator", ErrInvalidDataURL)
+		return "", nil, fmt.Errorf("%w: missing payload separator", ErrInvalidDataURL)
 	}
 	if len(metadata) < len("data:") {
-		return "", fmt.Errorf("%w: missing data URL prefix", ErrInvalidDataURL)
+		return "", nil, fmt.Errorf("%w: missing data URL prefix", ErrInvalidDataURL)
 	}
 	metadata = metadata[len("data:"):]
 	parts := strings.Split(metadata, ";")
 	mime := strings.TrimSpace(parts[0])
 	if mime == "" {
-		return "", fmt.Errorf("%w: missing media type", ErrInvalidDataURL)
+		return "", nil, fmt.Errorf("%w: missing media type", ErrInvalidDataURL)
 	}
 	canonicalMIME, ok := CanonicalAudioMIME(mime)
 	if !ok {
-		return "", ErrUnsupportedFormat
+		return "", nil, ErrUnsupportedFormat
 	}
 	base64Encoded := false
 	for _, part := range parts[1:] {
@@ -132,22 +142,75 @@ func PrepareAudioURL(audioURL string) (string, error) {
 		}
 	}
 	if !base64Encoded {
-		return "", fmt.Errorf("%w: audio payload is not base64 encoded", ErrInvalidDataURL)
+		return "", nil, fmt.Errorf("%w: audio payload is not base64 encoded", ErrInvalidDataURL)
 	}
 	if len(payload) > maxPromptAudioBase64Bytes {
-		return "", fmt.Errorf("%w (%d bytes; max %d bytes)", ErrAudioTooLarge, len(payload), MaxPromptAudioInputBytes)
+		return "", nil, fmt.Errorf("%w (%d bytes; max %d bytes)", ErrAudioTooLarge, len(payload), MaxPromptAudioInputBytes)
 	}
 	decoded, err := base64.StdEncoding.DecodeString(payload)
 	if err != nil {
-		return "", fmt.Errorf("%w: invalid base64 payload", ErrInvalidDataURL)
+		return "", nil, fmt.Errorf("%w: invalid base64 payload", ErrInvalidDataURL)
 	}
 	if len(decoded) == 0 {
-		return "", fmt.Errorf("%w: audio payload is empty", ErrInvalidDataURL)
+		return "", nil, fmt.Errorf("%w: audio payload is empty", ErrInvalidDataURL)
 	}
 	if len(decoded) > MaxPromptAudioInputBytes {
-		return "", fmt.Errorf("%w (%d bytes; max %d bytes)", ErrAudioTooLarge, len(decoded), MaxPromptAudioInputBytes)
+		return "", nil, fmt.Errorf("%w (%d bytes; max %d bytes)", ErrAudioTooLarge, len(decoded), MaxPromptAudioInputBytes)
 	}
-	return "data:" + canonicalMIME + ";base64," + base64.StdEncoding.EncodeToString(decoded), nil
+	return canonicalMIME, decoded, nil
+}
+
+// PrepareAndMeasureInlineAudio validates the data URL and measures its decoded
+// duration in one pass, returning the canonical URL and its token estimate
+// (Rust `prepare_and_measure_inline_audio`).
+func PrepareAndMeasureInlineAudio(audioURL string) (string, int, error) {
+	prepared, err := PrepareInlineAudio(audioURL)
+	if err != nil {
+		return "", 0, err
+	}
+	return prepared.URL, prepared.TokenCount(), nil
+}
+
+// InlineAudio is one validated recording. The decoded bytes are kept so a
+// measurement and a later transcription share one decode (Rust `PreparedAudio`).
+type InlineAudio struct {
+	MIME string
+	Data []byte
+	// URL is the canonical `data:<mime>;base64,<payload>` form of Data.
+	URL string
+}
+
+// PrepareInlineAudio validates one inline recording and keeps its decoded
+// bytes (Rust `prepare_inline_audio`).
+func PrepareInlineAudio(audioURL string) (InlineAudio, error) {
+	mime, data, err := DecodeAudioURL(audioURL)
+	if err != nil {
+		return InlineAudio{}, err
+	}
+	return InlineAudio{MIME: mime, Data: data, URL: AudioDataURL(mime, data)}, nil
+}
+
+// TokenCount returns the recording's token charge, reusing the validated bytes.
+func (a InlineAudio) TokenCount() int {
+	return DecodedAudioTokenCount(a.MIME, a.Data, a.URL)
+}
+
+// AudioDataURL builds the canonical inline representation of decoded audio.
+func AudioDataURL(mime string, data []byte) string {
+	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
+}
+
+// DecodedAudioTokenCount charges decoded audio by container duration, falling
+// back to the canonical URL's byte approximation when the duration is unknown.
+func DecodedAudioTokenCount(mime string, data []byte, fallbackURL string) int {
+	if seconds, ok := durationForMIME(mime, data); ok {
+		tokens := seconds * tokensPerSecond
+		if tokens >= float64(maxInt) {
+			return maxInt
+		}
+		return int(ceil(tokens))
+	}
+	return approxTokenCount(fallbackURL)
 }
 
 // EstimateAudioTokenCount returns the model token estimate for an audio URL:
@@ -177,6 +240,29 @@ func EstimateAudioTokenCountUncached(audioURL string) int {
 		}
 	}
 	return estimate
+}
+
+// EstimateInlineAudioContextTokens mirrors Rust #66775's
+// `estimate_inline_audio_context_tokens`: an inline clip already in history is
+// charged by its decoded duration, and an unreadable clip is capped at one
+// full-length recording instead of its base64 size. Tool admission and replay
+// keep using EstimateAudioTokenCount's encoded-size fallback.
+func EstimateInlineAudioContextTokens(audioURL string) int {
+	if seconds, ok := DurationSeconds(audioURL); ok {
+		return tokensForDurationSeconds(seconds)
+	}
+	if approx := approxTokenCount(audioURL); approx < MaxFileAudioTokens {
+		return approx
+	}
+	return MaxFileAudioTokens
+}
+
+func tokensForDurationSeconds(seconds float64) int {
+	tokens := seconds * tokensPerSecond
+	if tokens >= float64(maxInt) {
+		return maxInt
+	}
+	return int(ceil(tokens))
 }
 
 const maxInt = int(^uint(0) >> 1)

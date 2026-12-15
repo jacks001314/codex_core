@@ -26,6 +26,9 @@ const (
 	PlanSelfServeBusinessUsageBased PlanType = "self_serve_business_usage_based"
 	PlanBusiness                    PlanType = "business"
 	PlanEnt26                       PlanType = "ent26"
+	PlanHcConsumption               PlanType = "hc_consumption"
+	PlanLaw                         PlanType = "law"
+	PlanFinServ                     PlanType = "finserv"
 	PlanEnterpriseCBPAutomation     PlanType = "enterprise_cbp_automation"
 	PlanEnterpriseCBPUsageBased     PlanType = "enterprise_cbp_usage_based"
 	PlanEnterprise                  PlanType = "enterprise"
@@ -38,11 +41,33 @@ const (
 
 func (p PlanType) IsBusinessLike() bool {
 	switch p {
-	case PlanBusiness, PlanEnt26, PlanEnterpriseCBPAutomation, PlanEnterpriseCBPUsageBased:
+	case PlanBusiness, PlanEnt26, PlanHcConsumption, PlanLaw, PlanFinServ,
+		PlanEnterpriseCBPAutomation, PlanEnterpriseCBPUsageBased:
 		return true
 	default:
 		return false
 	}
+}
+
+// HasNativeUSDThreadUsage reports whether the plan is billed directly in dollars,
+// so the server-reported USD amount describes its usage
+// (Rust PlanType::has_native_usd_thread_usage, #66340).
+func (p PlanType) HasNativeUSDThreadUsage() bool {
+	switch p {
+	case PlanEnt26, PlanHcConsumption, PlanLaw, PlanFinServ:
+		return true
+	default:
+		return false
+	}
+}
+
+// SupportsThreadUsage reports whether billing estimates describe the plan
+// (Rust PlanType::supports_thread_usage, #66340).
+func (p PlanType) SupportsThreadUsage() bool {
+	return p.HasNativeUSDThreadUsage() ||
+		p == PlanBusiness ||
+		p == PlanEnterpriseCBPUsageBased ||
+		p == PlanEnterpriseCBPAutomation
 }
 
 // IsEducationLike groups education plans by workspace capabilities without
@@ -395,6 +420,9 @@ type LoginAccountParams struct {
 	SecretAccessKey       string      `json:"secretAccessKey,omitempty"`
 	SessionToken          string      `json:"sessionToken,omitempty"`
 	Region                string      `json:"region,omitempty"`
+	// ProviderID selects Amazon Bedrock Mantle (amazonBedrock, the default) or
+	// Amazon Bedrock Runtime (amazonBedrockRuntime). Rust #62222.
+	ProviderID *string `json:"providerId,omitempty"`
 }
 
 func (p *LoginAccountParams) MarshalJSON() ([]byte, error) {
@@ -436,13 +464,15 @@ func (p *LoginAccountParams) MarshalJSON() ([]byte, error) {
 		})
 	case AccountAmazonBedrock:
 		return json.Marshal(struct {
-			Type   AccountType `json:"type"`
-			APIKey string      `json:"apiKey"`
-			Region string      `json:"region"`
+			Type       AccountType `json:"type"`
+			APIKey     string      `json:"apiKey"`
+			Region     string      `json:"region"`
+			ProviderID *string     `json:"providerId,omitempty"`
 		}{
-			Type:   AccountAmazonBedrock,
-			APIKey: p.APIKey,
-			Region: p.Region,
+			Type:       AccountAmazonBedrock,
+			APIKey:     p.APIKey,
+			Region:     p.Region,
+			ProviderID: cloneStringPtr(p.ProviderID),
 		})
 	case "amazonBedrockAccessKeys":
 		return json.Marshal(struct {
@@ -451,12 +481,14 @@ func (p *LoginAccountParams) MarshalJSON() ([]byte, error) {
 			SecretAccessKey string      `json:"secretAccessKey"`
 			SessionToken    string      `json:"sessionToken,omitempty"`
 			Region          string      `json:"region"`
+			ProviderID      *string     `json:"providerId,omitempty"`
 		}{
 			Type:            p.Type,
 			AccessKeyID:     p.AccessKeyID,
 			SecretAccessKey: p.SecretAccessKey,
 			SessionToken:    p.SessionToken,
 			Region:          p.Region,
+			ProviderID:      cloneStringPtr(p.ProviderID),
 		})
 	default:
 		type loginAccountParamsAlias LoginAccountParams
@@ -588,7 +620,24 @@ type GetAccountResponse struct {
 type AccountUpdatedNotification struct {
 	AuthMode *string   `json:"authMode"`
 	PlanType *PlanType `json:"planType"`
+	// Reason is set when initial routing discovery completes for the same
+	// authenticated owner (Rust #62145); login, logout and workspace switches
+	// serialize it as null.
+	Reason *AccountUpdateReason `json:"reason"`
 }
+
+// AccountUpdateReason mirrors Rust v2 AccountUpdateReason, the reason carried
+// by an account/updated notification.
+type AccountUpdateReason string
+
+const (
+	// AccountUpdateReasonWorkspaceRoutingReady marks the initial saved-workspace
+	// routing notification sent to a connection once discovery resolved for an
+	// unchanged authenticated owner.
+	AccountUpdateReasonWorkspaceRoutingReady AccountUpdateReason = "workspaceRoutingReady"
+	// AccountUpdateReasonUnknown is Rust's catch-all variant.
+	AccountUpdateReasonUnknown AccountUpdateReason = "unknown"
+)
 
 type GetAccountRateLimitsResponse struct {
 	RateLimits            RateLimitSnapshot             `json:"rateLimits"`
@@ -772,6 +821,24 @@ type GetAccountTokenUsageResponse struct {
 	ThreadUsage *ThreadUsage `json:"threadUsage,omitempty"`
 }
 
+// AccountVoiceSettingsReadResponse is the ChatGPT account-owned voice
+// preference and catalog returned by account/voiceSettings/read.
+type AccountVoiceSettingsReadResponse struct {
+	Selected string               `json:"selected"`
+	Voices   []AccountVoiceOption `json:"voices"`
+}
+
+type AccountVoiceOption struct {
+	Voice string `json:"voice"`
+	Name  string `json:"name"`
+}
+
+type AccountVoiceSettingsWriteParams struct {
+	Voice string `json:"voice"`
+}
+
+type AccountVoiceSettingsWriteResponse struct{}
+
 type AccountTokenUsageSummary struct {
 	LifetimeTokens        *int64 `json:"lifetimeTokens"`
 	PeakDailyTokens       *int64 `json:"peakDailyTokens"`
@@ -905,6 +972,12 @@ type SessionWorkspace struct {
 	Name      *string               `json:"name"`
 	ImageURL  *string               `json:"imageUrl"`
 	Kind      *SessionWorkspaceKind `json:"kind"`
+	// IsDeactivated, IsFedRAMPCompliantWorkspace, and CanAccessWithSession
+	// carry the membership policy accountSession/add and accountSession/switch
+	// enforce (Rust #67029).
+	IsDeactivated               bool  `json:"isDeactivated"`
+	IsFedRAMPCompliantWorkspace bool  `json:"isFedrampCompliantWorkspace"`
+	CanAccessWithSession        *bool `json:"canAccessWithSession"`
 }
 
 type Session struct {
@@ -948,12 +1021,23 @@ func (s *Session) MarshalJSON() ([]byte, error) {
 }
 
 type SessionsResponse struct {
-	ActiveSessionID *string   `json:"activeSessionId"`
-	Sessions        []Session `json:"sessions"`
+	// SupportsChatGPTAccountSwitching reports whether this server can keep a
+	// second ChatGPT login; older servers only switch workspaces within the
+	// active login (Rust #67029).
+	SupportsChatGPTAccountSwitching bool      `json:"supportsChatgptAccountSwitching"`
+	ActiveSessionID                 *string   `json:"activeSessionId"`
+	Sessions                        []Session `json:"sessions"`
 }
 
 type AccountSessionsAddParams struct {
 	SwitchToAddedAccount bool `json:"switchToAddedAccount"`
+}
+
+// AccountSessionsAddResponse is the pending browser authorization that adds an
+// independently managed ChatGPT login (Rust #67029).
+type AccountSessionsAddResponse struct {
+	LoginID string `json:"loginId"`
+	AuthURL string `json:"authUrl"`
 }
 
 type AccountSessionsListParams struct {
@@ -1052,11 +1136,13 @@ func (r *SessionsResponse) MarshalJSON() ([]byte, error) {
 		sessions = []Session{}
 	}
 	return json.Marshal(struct {
-		ActiveSessionID *string   `json:"activeSessionId"`
-		Sessions        []Session `json:"sessions"`
+		SupportsChatGPTAccountSwitching bool      `json:"supportsChatgptAccountSwitching"`
+		ActiveSessionID                 *string   `json:"activeSessionId"`
+		Sessions                        []Session `json:"sessions"`
 	}{
-		ActiveSessionID: r.ActiveSessionID,
-		Sessions:        sessions,
+		SupportsChatGPTAccountSwitching: r.SupportsChatGPTAccountSwitching,
+		ActiveSessionID:                 r.ActiveSessionID,
+		Sessions:                        sessions,
 	})
 }
 
@@ -1802,6 +1888,12 @@ func planFromString(value string) PlanType {
 		return PlanBusiness
 	case string(PlanEnt26):
 		return PlanEnt26
+	case string(PlanHcConsumption):
+		return PlanHcConsumption
+	case string(PlanLaw):
+		return PlanLaw
+	case string(PlanFinServ):
+		return PlanFinServ
 	case string(PlanEnterpriseCBPAutomation):
 		return PlanEnterpriseCBPAutomation
 	case string(PlanEnterpriseCBPUsageBased):

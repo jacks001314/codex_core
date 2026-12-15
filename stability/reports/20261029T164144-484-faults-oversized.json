@@ -1,0 +1,19 @@
+{
+  "name": "faults-oversized",
+  "commit": "34fcc28d",
+  "started_at": "2026-10-29T16:41:44.4848068+08:00",
+  "ended_at": "2026-10-29T16:41:52.1043471+08:00",
+  "env": {
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows"
+  },
+  "checks": [
+    {
+      "name": "fault.oversized.bounded",
+      "passed": true,
+      "detail": "heap grew 9466528 bytes for a 2097152 byte answer"
+    }
+  ],
+  "passed": true
+}

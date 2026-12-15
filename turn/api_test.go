@@ -3,6 +3,7 @@ package turn
 import (
 	"encoding/json"
 	"errors"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -415,11 +416,25 @@ func TestTurnStartRejectsRelativeRuntimeWorkspaceRoots(t *testing.T) {
 		t.Fatalf("Start() error = %v, want runtimeWorkspaceRoots invalid turn request", err)
 	}
 
+	absolute := t.TempDir()
 	if _, err := service.Start(&TurnStartParams{
 		ThreadID:              "thread-2",
-		RuntimeWorkspaceRoots: []string{"/repo", `D:\repo`},
+		RuntimeWorkspaceRoots: []string{absolute},
 	}); err != nil {
-		t.Fatalf("Start() absolute roots error = %v", err)
+		t.Fatalf("Start() absolute root error = %v", err)
+	}
+
+	// Rust #62377 validates roots on the server host. A path from another
+	// platform is absolute there but relative here.
+	foreign := `D:\repo`
+	if runtime.GOOS == "windows" {
+		foreign = "/repo"
+	}
+	if _, err := service.Start(&TurnStartParams{
+		ThreadID:              "thread-3",
+		RuntimeWorkspaceRoots: []string{foreign},
+	}); !errors.Is(err, ErrInvalidTurnRequest) {
+		t.Fatalf("Start() foreign root error = %v, want ErrInvalidTurnRequest", err)
 	}
 }
 
@@ -531,10 +546,15 @@ func TestTurnParamsMarshalRustStableRequestShape(t *testing.T) {
 	if err := json.Unmarshal(data, &steerPayload); err != nil {
 		t.Fatalf("Unmarshal steer error = %v", err)
 	}
-	for _, legacyKey := range []string{"prompt", "responsesapiClientMetadata", "additionalContext"} {
+	for _, legacyKey := range []string{"prompt", "responsesapiClientMetadata"} {
 		if _, ok := steerPayload[legacyKey]; ok {
 			t.Fatalf("steer payload leaked %q: %#v", legacyKey, steerPayload)
 		}
+	}
+	// Rust #62602: the context update keeps Option semantics on the wire so a
+	// supplied map replaces the set and null keeps it.
+	if context, ok := steerPayload["additionalContext"].(map[string]any); !ok || context["ctx"] == nil {
+		t.Fatalf("steer payload additionalContext = %#v", steerPayload["additionalContext"])
 	}
 	inputs, ok = steerPayload["input"].([]any)
 	if !ok || len(inputs) != 1 || inputs[0].(map[string]any)["text"] != "steer prompt" {

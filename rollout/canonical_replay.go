@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"codex_core/codexapi"
 	"codex_core/session"
 	"codex_core/utils"
 )
@@ -1453,7 +1454,7 @@ func (w *canonicalReplayWriter) replayEvent(entry canonicalReplayLine) error {
 			return err
 		}
 		w.reasoning = nil
-		item, buildErr := canonicalAgentMessageItem(entry.payload, w.itemID())
+		item, buildErr := canonicalAgentMessageItem(entry.payload, w.itemID)
 		if buildErr != nil {
 			return buildErr
 		}
@@ -2396,6 +2397,8 @@ func canonicalImageGenerationFailure(value json.RawMessage) ([]byte, bool) {
 }
 
 // canonicalImageGenerationInputImages replays the camelCase input image list.
+// Each path is legacy path text (Rust #66311 LegacyAppPathString), not an
+// AbsolutePathBuf: it is preserved as written on the source computer.
 func canonicalImageGenerationInputImages(value json.RawMessage) ([]byte, bool) {
 	var entries []json.RawMessage
 	if err := json.Unmarshal(value, &entries); err != nil {
@@ -2407,7 +2410,10 @@ func canonicalImageGenerationInputImages(value json.RawMessage) ([]byte, bool) {
 		if err != nil {
 			return nil, false
 		}
-		path, ok := canonicalAbsolutePath(fields["path"])
+		// Rust #66311 keeps `inputImages[].path` as a LegacyAppPathString, so the
+		// source computer's spelling replays verbatim: history written on another
+		// host still decodes here, without absolute-path or separator checks.
+		path, ok := canonicalStrictString(fields["path"])
 		if !ok {
 			return nil, false
 		}
@@ -2509,6 +2515,18 @@ func (w *canonicalReplayWriter) writeImageGeneration(entry canonicalReplayLine) 
 		_ = out.field("generationId", text)
 	} else {
 		_ = out.rawField("generationId", []byte("null"))
+	}
+	// Rust #62871: a legacy record's metadata is re-encoded through
+	// `ImageGenerationItem`, so malformed or non-object values are dropped and
+	// empty metadata is omitted while the image itself is kept.
+	if raw, present := fields["image_metadata"]; present && !canonicalRawIsNull(raw) {
+		if metadata := codexapi.ParseStoredImageMetadataJSON(raw); len(metadata) > 0 {
+			encoded, err := json.Marshal(metadata)
+			if err != nil {
+				return err
+			}
+			_ = out.rawField("imageMetadata", encoded)
+		}
 	}
 	turnID, err := w.ensureTurn(entry.timestamp, entry.sourceIndex)
 	if err != nil {
@@ -2653,7 +2671,7 @@ func canonicalTaskStartedPayload(source json.RawMessage) ([]byte, error) {
 	if err := out.field("turn_id", canonicalRawString(source, "turn_id")); err != nil {
 		return nil, err
 	}
-	for _, key := range []string{"root_turn_id", "trace_id", "started_at"} {
+	for _, key := range []string{"root_turn_id", "client_turn_id", "trace_id", "started_at"} {
 		if value, ok := fields[key]; ok && !canonicalRawIsNull(value) {
 			if err := out.rawField(key, value); err != nil {
 				return nil, err
@@ -2694,6 +2712,11 @@ func canonicalTaskCompletePayload(source json.RawMessage) ([]byte, error) {
 	if err := out.field("turn_id", canonicalRawString(source, "turn_id")); err != nil {
 		return nil, err
 	}
+	if value, ok := fields["client_turn_id"]; ok && !canonicalRawIsNull(value) {
+		if err := out.rawField("client_turn_id", value); err != nil {
+			return nil, err
+		}
+	}
 	if value, ok := fields["last_agent_message"]; ok {
 		if err := out.rawField("last_agent_message", value); err != nil {
 			return nil, err
@@ -2722,6 +2745,11 @@ func canonicalTurnAbortedPayload(source json.RawMessage, turnID string) ([]byte,
 	}
 	if turnID != "" {
 		if err := out.field("turn_id", turnID); err != nil {
+			return nil, err
+		}
+	}
+	if value, ok := fields["client_turn_id"]; ok && !canonicalRawIsNull(value) {
+		if err := out.rawField("client_turn_id", value); err != nil {
 			return nil, err
 		}
 	}
@@ -2818,11 +2846,29 @@ func canonicalContentArray(entries [][]byte) []byte {
 	return buffer.Bytes()
 }
 
-// canonicalAgentMessageItem builds TurnItem::AgentMessage.
-func canonicalAgentMessageItem(source json.RawMessage, itemID string) ([]byte, error) {
+// canonicalAgentMessageItem builds TurnItem::AgentMessage. A legacy event's
+// moderation decision keeps its stored verdict and display instruction, and
+// its item id names the migrated answer instead of a synthesized one
+// (Rust #60172).
+func canonicalAgentMessageItem(source json.RawMessage, nextItemID func() string) ([]byte, error) {
 	fields, err := canonicalRawFields(source)
 	if err != nil {
 		return nil, err
+	}
+	itemID := ""
+	moderation, hasModeration := canonicalLegacyAgentMessageModeration(fields["moderation"])
+	if hasModeration {
+		if stored, err := canonicalRawFields(fields["moderation"]); err == nil {
+			if id, ok := canonicalStrictString(stored["item_id"]); ok {
+				itemID = strings.TrimSpace(id)
+			}
+		}
+	}
+	if itemID == "" {
+		if nextItemID == nil {
+			return nil, fmt.Errorf("missing item id generator")
+		}
+		itemID = nextItemID()
 	}
 	content := newCanonicalJSONObject()
 	if err := content.field("type", "Text"); err != nil {
@@ -2841,6 +2887,11 @@ func canonicalAgentMessageItem(source json.RawMessage, itemID string) ([]byte, e
 	if err := out.field("content", []json.RawMessage{json.RawMessage(content.finish())}); err != nil {
 		return nil, err
 	}
+	if hasModeration {
+		if err := out.rawField("moderation", moderation); err != nil {
+			return nil, err
+		}
+	}
 	for _, key := range []string{"phase", "memory_citation", "delivery", "questions"} {
 		if value, ok := fields[key]; ok && !canonicalRawIsNull(value) {
 			if err := out.rawField(key, value); err != nil {
@@ -2849,6 +2900,35 @@ func canonicalAgentMessageItem(source json.RawMessage, itemID string) ([]byte, e
 		}
 	}
 	return out.finish(), nil
+}
+
+// canonicalLegacyAgentMessageModeration converts a legacy event's moderation
+// decision into the stored AgentMessageModeration: the verdict keeps the
+// moderated flag, and a display instruction is carried only when the
+// decision recorded one (Rust #60172 stores the nullable display by
+// omitting it).
+func canonicalLegacyAgentMessageModeration(raw json.RawMessage) (json.RawMessage, bool) {
+	if len(raw) == 0 || canonicalRawIsNull(raw) {
+		return nil, false
+	}
+	fields, err := canonicalRawFields(raw)
+	if err != nil {
+		return nil, false
+	}
+	moderated := json.RawMessage("false")
+	if value, ok := fields["moderated"]; ok && !canonicalRawIsNull(value) {
+		moderated = value
+	}
+	out := newCanonicalJSONObject()
+	if err := out.rawField("moderated", moderated); err != nil {
+		return nil, false
+	}
+	if value, ok := fields["display"]; ok && !canonicalRawIsNull(value) {
+		if err := out.rawField("display", value); err != nil {
+			return nil, false
+		}
+	}
+	return out.finish(), true
 }
 
 // canonicalReasoningItem builds TurnItem::Reasoning from the accumulated

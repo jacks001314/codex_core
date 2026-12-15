@@ -210,6 +210,7 @@ var contextualDeveloperPrefixes = []string{
 	"<managed_developer_instructions>",
 	"<persistent_mode>",
 	"<apps_instructions>",
+	"<catalog_apps_instructions>",
 	"<collaboration_mode>",
 	"<multi_agent_role>",
 	"<multi_agent_mode>",
@@ -240,6 +241,9 @@ func IsContextualUserMessageContent(message []ContentItem) bool {
 // message wrapped in any of these is hidden runtime context, not user
 // authorization.
 var contextualUserMarkedFragments = [][2]string{
+	// Rust UserInstructions::type_markers (core/src/context/user_instructions.rs):
+	// the "# AGENTS.md instructions for ..." block is hidden runtime context.
+	{"# AGENTS.md instructions", "</INSTRUCTIONS>"},
 	{"<user_instructions>", "</user_instructions>"},
 	{"<environment_context>", "</environment_context>"},
 	{"<agent_message_board_notification>", "</agent_message_board_notification>"},
@@ -250,8 +254,10 @@ var contextualUserMarkedFragments = [][2]string{
 	{"<recommended_plugins>", "</recommended_plugins>"},
 }
 
-// contextualUserWarningPrefixes are the legacy warning bodies Rust still
-// recognizes as injected context.
+// contextualUserWarningPrefixes are two of the three legacy warning bodies Rust
+// still recognizes as injected context. Rust #66635 folded the three separate
+// legacy fragment types into one `is_legacy_warning` matcher without changing
+// the rules: older rollouts stored these harness warnings as user messages.
 var contextualUserWarningPrefixes = []string{
 	"Warning: The maximum number of unified exec processes you can keep open is",
 	"Warning: Your account was flagged for potentially high-risk cyber activity",

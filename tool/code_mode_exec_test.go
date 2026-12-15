@@ -580,6 +580,11 @@ func TestCodeModeExecForwardsMCPStructuredImageAndAudioContent(t *testing.T) {
 	if items[3]["audio_url"] != "data:audio/wav;base64,YXVkaW8=" {
 		t.Fatalf("audio item = %#v", items[3])
 	}
+	// Rust CodeModeToolOutput::output_budget_applied is always true, so a
+	// file-backed clip keeps the producer's limit through storage repair.
+	if !output.OutputBudgetApplied {
+		t.Fatal("code mode output budget not marked applied")
+	}
 }
 
 func TestCodeModeExecTimers(t *testing.T) {
@@ -880,6 +885,28 @@ func TestCodeModeRemoteFailureNeverFallsBackInProcess(t *testing.T) {
 	})
 	if err == nil || output != nil || !strings.Contains(err.Error(), "code-mode remote host unavailable: remote unavailable") || remote.executeCalls != 1 {
 		t.Fatalf("output = %#v error = %v execute calls = %d", output, err, remote.executeCalls)
+	}
+}
+
+func TestCodeModeRemoteCancellationPreservesContextError(t *testing.T) {
+	registry := NewRegistry()
+	remote := &recordingCodeModeRemoteSession{err: context.Canceled}
+	exec, wait := NewCodeModeExecutorsWithProvider(registry, &recordingCodeModeRemoteProvider{session: remote}, false)
+
+	output, err := exec.Execute(context.Background(), &Invocation{
+		CallID:  "remote-cancel",
+		Payload: Payload{Kind: PayloadCustom, Input: `text("never")`},
+	})
+	if output != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("exec output = %#v, error = %v, want context.Canceled", output, err)
+	}
+
+	output, err = wait.Execute(context.Background(), &Invocation{
+		CallID:  "remote-wait-cancel",
+		Payload: Payload{Kind: PayloadFunction, Arguments: `{"cell_id":"remote-cell"}`},
+	})
+	if output != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("wait output = %#v, error = %v, want context.Canceled", output, err)
 	}
 }
 

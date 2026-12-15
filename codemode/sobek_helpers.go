@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"codex_core/tool"
 	"github.com/grafana/sobek"
 )
 
@@ -183,6 +184,12 @@ const sobekSettledHelpers = `
 })();
 `
 
+// dedupeMCPTextFallback delegates to the shared rule so the in-process and
+// host code-mode engines print the same JSON (Rust #63540).
+func dedupeMCPTextFallback(exported any) (any, bool) {
+	return tool.DedupeMCPTextFallback(exported)
+}
+
 func renderSobekText(value sobek.Value, state *sobekExecutionState) (string, bool) {
 	if !state.active() {
 		return "", false
@@ -199,6 +206,15 @@ func renderSobekText(value sobek.Value, state *sobekExecutionState) (string, boo
 	exported := value.Export()
 	if !state.active() {
 		return "", false
+	}
+	if state.mcpResultDedup {
+		// Rust #63540 consults the value's private marker first: an MCP-shaped
+		// object the script built is ordinary JSON and prints in full.
+		if object, marked := value.(*sobek.Object); marked && state.markedMCPResult(object) {
+			if deduped, ok := dedupeMCPTextFallback(exported); ok {
+				exported = deduped
+			}
+		}
 	}
 	encoded, err := json.Marshal(exported)
 	if err == nil {

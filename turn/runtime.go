@@ -12,15 +12,9 @@ import (
 	"codex_core/codemode"
 	"codex_core/codexapi"
 	"codex_core/model"
-	"codex_core/retainedctx"
 	"codex_core/tool"
 	"codex_core/utils"
 )
-
-// ErrSearchReservationUnavailable tells the sampling loop that a prepared
-// native fallback lost its provider race. The step continues without native
-// search declarations instead of failing the turn or allowing provider mixing.
-var ErrSearchReservationUnavailable = errors.New("native search reservation is unavailable")
 
 type RuntimeOptions struct {
 	Agent  model.AgentRunner
@@ -29,6 +23,10 @@ type RuntimeOptions struct {
 	// before each sampling request (Rust #51868). Transport retries inside the
 	// model client do not produce another sample.
 	ToolRegistrationMetrics ToolRegistrationMetricSink
+	// TurnMetrics receives the per-sampling-request timings, including the
+	// pre-sampling overhead (Rust #64799 records both through the turn's
+	// `SessionTelemetry`). telemetry.TurnMetricSink satisfies it.
+	TurnMetrics SamplingDurationMetricSink
 	// ToolMetadataMetrics receives the `codex.tool_metadata.shed_bytes`
 	// histogram from retention and outgoing-message budgets (Rust #47758).
 	ToolMetadataMetrics model.ToolMetadataMetricSink
@@ -50,6 +48,19 @@ type RuntimeOptions struct {
 	// UnifiedImageBudgetForModel refreshes the mode above when a
 	// step switches models.
 	UnifiedImageBudgetForModel func(model string) bool
+	// CodeModeAllToolsSchema mirrors Rust #64939/#65564's catalog format: the
+	// model metadata override when present, otherwise the runtime feature. It
+	// selects the `{ name, description, signature }` ALL_TOOLS entries.
+	CodeModeAllToolsSchema bool
+	// CodeModeAllToolsSchemaForModel refreshes the format above when a step
+	// switches models, like UnifiedImageBudgetForModel.
+	CodeModeAllToolsSchemaForModel func(model string) bool
+	// IncludeUsageAttribution keeps per-item usage attribution for threads
+	// whose raw-event subscriptions need it (Rust #63219).
+	IncludeUsageAttribution bool
+	// SafeImageDecoder mirrors the safe_image_decoder feature: request image
+	// preparation decodes and re-encodes images through the sanitizer.
+	SafeImageDecoder bool
 	// CodeModeDefaultExecYieldTime substitutes
 	// {{ default_exec_yield_time_ms }} in catalog exec text.
 	CodeModeDefaultExecYieldTime time.Duration
@@ -121,10 +132,6 @@ type RuntimeOptions struct {
 	// active call IDs (Rust #57586 HostToolInvocationLookup). A nil registry
 	// leaves dispatch unchanged.
 	InvocationRegistry *agent.InvocationRegistry
-	// SearchReservation holds a fallback provider claim across the sampling
-	// request and the tool calls it emits. The returned release is a no-op when
-	// native search actually ran, making that provider ownership durable.
-	SearchReservation func() (func(), error)
 }
 
 // StepToolPlan is one sampling step's rebuilt tool plan (Rust's per-step
@@ -141,6 +148,7 @@ type Runtime struct {
 	agent                        model.AgentRunner
 	router                       *tool.Router
 	toolRegistrationMetrics      ToolRegistrationMetricSink
+	turnMetrics                  SamplingDurationMetricSink
 	turnMetadataIncludesToolInfo bool
 	hooks                        tool.HookRunner
 	steerMailbox                 *SteerMailbox
@@ -160,19 +168,26 @@ type Runtime struct {
 	codeModeDefaultExecYieldTime time.Duration
 	unifiedImageBudget           bool
 	unifiedImageBudgetFor        func(model string) bool
+	codeModeAllToolsSchema       bool
+	codeModeAllToolsSchemaFor    func(model string) bool
+	safeImageDecoder             bool
+	includeUsageAttribution      bool
 	dynamicToolMu                sync.Mutex
-	dynamicToolCaller            DynamicToolCaller
-	dynamicToolThreadID          string
-	dynamicToolTurnID            string
-	dynamicToolNames             map[string]tool.ToolName
-	dynamicToolStepRefresh       bool
-	multiAgentOverridesForModel  func(model string)
-	stepToolSurface              func(model string)
-	stepToolPlan                 func(model string) (*StepToolPlan, error)
-	stepToolPlanModel            string
-	dynamicToolCatalog           []DynamicToolSpec
-	invocationRegistry           *agent.InvocationRegistry
-	searchReservation            func() (func(), error)
+	// originTrackerMu guards the lazily created turn-wide input attribution, which
+	// app-server transcript input can update while the turn runs (Rust #65370).
+	originTrackerMu             sync.Mutex
+	originTracker               *inputOriginTracker
+	dynamicToolCaller           DynamicToolCaller
+	dynamicToolThreadID         string
+	dynamicToolTurnID           string
+	dynamicToolNames            map[string]tool.ToolName
+	dynamicToolStepRefresh      bool
+	multiAgentOverridesForModel func(model string)
+	stepToolSurface             func(model string)
+	stepToolPlan                func(model string) (*StepToolPlan, error)
+	stepToolPlanModel           string
+	dynamicToolCatalog          []DynamicToolSpec
+	invocationRegistry          *agent.InvocationRegistry
 }
 
 // ExposesTool reports whether this turn's tool router advertises the named
@@ -231,6 +246,10 @@ func NewRuntime(options *RuntimeOptions) *Runtime {
 		codeModeDefaultExecYieldTime: options.CodeModeDefaultExecYieldTime,
 		unifiedImageBudget:           options.UnifiedImageBudget,
 		unifiedImageBudgetFor:        options.UnifiedImageBudgetForModel,
+		codeModeAllToolsSchema:       options.CodeModeAllToolsSchema,
+		codeModeAllToolsSchemaFor:    options.CodeModeAllToolsSchemaForModel,
+		safeImageDecoder:             options.SafeImageDecoder,
+		includeUsageAttribution:      options.IncludeUsageAttribution,
 		dynamicToolCaller:            options.DynamicToolCaller,
 		dynamicToolThreadID:          strings.TrimSpace(options.DynamicToolThreadID),
 		dynamicToolTurnID:            strings.TrimSpace(options.DynamicToolTurnID),
@@ -241,7 +260,6 @@ func NewRuntime(options *RuntimeOptions) *Runtime {
 		stepToolPlan:                 options.StepToolPlan,
 		dynamicToolCatalog:           append([]DynamicToolSpec(nil), options.DynamicTools...),
 		invocationRegistry:           options.InvocationRegistry,
-		searchReservation:            options.SearchReservation,
 	}
 }
 
@@ -406,6 +424,15 @@ func (r *Runtime) PrepareToolMode(requestedToolMode string, disableCodeModeFallb
 	return effectiveToolMode, r.router.TakeCodeModeUnavailableWarning(effectiveToolMode)
 }
 
+// drainSteerIfBudgetAllows keeps queued input pending once the shared rollout
+// budget is exhausted (Rust #61583 can_receive_turn_input).
+func drainSteerIfBudgetAllows(mailbox *SteerMailbox, request *AgentLoopRequest) *SteerDrainResult {
+	if request != nil && request.CheckWorkBudget != nil && request.CheckWorkBudget() != nil {
+		return nil
+	}
+	return drainSteer(mailbox, request)
+}
+
 func (r *Runtime) Run(ctx context.Context, request *AgentLoopRequest) (*AgentLoopResult, error) {
 	if r == nil || r.agent == nil {
 		return nil, errors.New("turn runtime agent is nil")
@@ -414,13 +441,28 @@ func (r *Runtime) Run(ctx context.Context, request *AgentLoopRequest) (*AgentLoo
 		return nil, model.ErrInvalidAgentRequest
 	}
 	var executedToolCalls *ExecutedToolCallRecorder
-	if request.ExecutedToolCallMetadataEnabled {
+	// Rust #62392: passthrough alone keeps the recorder alive and scopes its
+	// request metadata to the rows carrying a captured result body.
+	if request.ExecutedToolCallMetadataEnabled || request.ConnectorResultBodyPassthroughEnabled {
 		executedToolCalls = r.executedToolCalls
+	}
+	if r.router == nil && request.SamplingInterrupt != nil {
+		loopRequest := *request
+		loopRequest.Tools = MergeHostedTools(MergeHostedTools(request.Tools, r.hostedTools), request.HostedTools)
+		loopRequest.UnifiedImageBudget = r.unifiedImageBudget
+		loopRequest.SafeImageDecoder = r.safeImageDecoder
+		loopRequest.IncludeUsageAttribution = r.includeUsageAttribution
+		return NewAgentLoop(&AgentLoopOptions{
+			Agent: r.agent, SteerMailbox: r.steerMailbox, Now: r.now,
+			ExecutedToolCalls: executedToolCalls, ToolRegistrationMetrics: r.toolRegistrationMetrics,
+			TurnMetrics: r.turnMetrics,
+			MaxTurns:    r.maxTurns, DeferMailboxPreemption: r.deferMailboxPreemption,
+		}).Run(ctx, &loopRequest)
 	}
 	if r.router == nil {
 		inputItems := append([]any(nil), request.InputItems...)
 		clientMetadata := cloneStringMap(request.ClientMetadata)
-		if steer := drainSteer(r.steerMailbox, request); steer != nil {
+		if steer := drainSteerIfBudgetAllows(r.steerMailbox, request); steer != nil {
 			if len(steer.InputItems) > 0 {
 				inputItems = append(inputItems, steer.InputItems...)
 			}
@@ -442,7 +484,12 @@ func (r *Runtime) Run(ctx context.Context, request *AgentLoopRequest) (*AgentLoo
 			StripDirectCallMetadata(inputItems)
 		}
 		tools := MergeHostedTools(MergeHostedTools(request.Tools, r.hostedTools), request.HostedTools)
-		sampling := timing.BeginSampling(r.now())
+		if request.CheckWorkBudget != nil {
+			if err := request.CheckWorkBudget(); err != nil {
+				return nil, err
+			}
+		}
+		sampling := timing.BeginSampling(r.now(), r.turnMetrics)
 		// Rust #50964: the sampling request compares its full model-visible tool
 		// list against the retained one and counts a change on the turn profile.
 		if tracker, ok := r.agent.(model.InferenceToolTracker); ok && tracker.InferenceToolsChanged(request.ThreadID, tools) {
@@ -453,20 +500,6 @@ func (r *Runtime) Run(ctx context.Context, request *AgentLoopRequest) (*AgentLoo
 			instructions = request.InstructionsProvider()
 		}
 		recordToolRegistrationMetrics(r.toolRegistrationMetrics, tool.RegistrationCounts{}, request.ToolMode, request.IncrementalTools)
-		var releaseSearch func()
-		if r.searchReservation != nil {
-			release, reserveErr := r.searchReservation()
-			if errors.Is(reserveErr, ErrSearchReservationUnavailable) {
-				tools = withoutModelWebSearchTools(tools)
-			} else if reserveErr != nil {
-				return nil, reserveErr
-			} else {
-				releaseSearch = release
-			}
-		}
-		if releaseSearch != nil {
-			defer releaseSearch()
-		}
 		response, err := r.agent.Run(ctx, &model.AgentRequest{
 			Prompt:                       request.Prompt,
 			Instructions:                 instructions,
@@ -487,6 +520,8 @@ func (r *Runtime) Run(ctx context.Context, request *AgentLoopRequest) (*AgentLoo
 			ReasoningEffort:              request.ReasoningEffort,
 			ReasoningSummary:             request.ReasoningSummary,
 			UnifiedImageBudget:           r.unifiedImageBudget,
+			SafeImageDecoder:             r.safeImageDecoder,
+			IncludeUsageAttribution:      r.includeUsageAttribution,
 			DropReasoningEffortUpdates:   request.DropReasoningEffortUpdates,
 			ConcurrentReasoningSummaries: request.ConcurrentReasoningSummaries,
 			ModelVerbosity:               request.ModelVerbosity,
@@ -498,7 +533,6 @@ func (r *Runtime) Run(ctx context.Context, request *AgentLoopRequest) (*AgentLoo
 			PromptCacheTTL:               request.PromptCacheTTL,
 			CyberAccessProgram:           request.CyberAccessProgram,
 			ClientMetadata:               cloneStringMap(clientMetadata),
-			MCPAttribution:               r.mcpAttributionSnapshot(),
 			Trace:                        request.Trace,
 			AttestationProvider:          request.AttestationProvider,
 			OutputSchema:                 request.OutputSchema,
@@ -509,6 +543,7 @@ func (r *Runtime) Run(ctx context.Context, request *AgentLoopRequest) (*AgentLoo
 					executedToolCalls.InvalidateWireInventoryLoss(original, bounded)
 				}
 			},
+			OnInputPrepared: request.OnInputPrepared,
 		})
 		sampling.CloseAt(r.now())
 		if err != nil {
@@ -537,6 +572,7 @@ func (r *Runtime) Run(ctx context.Context, request *AgentLoopRequest) (*AgentLoo
 		return &AgentLoopResult{Response: response, Responses: []*model.AgentResponse{response}, InputItems: resultInputItems, InitialInputCount: len(request.InputItems), Usage: response.Usage, Iterations: 1, TimingProfile: &profile}, nil
 	}
 	loopRequest := *request
+	loopRequest.SafeImageDecoder = r.safeImageDecoder
 	if loopRequest.CriticalPathTiming && loopRequest.Timing == nil {
 		loopRequest.Timing = NewTimingState()
 	}
@@ -589,7 +625,10 @@ func (r *Runtime) Run(ctx context.Context, request *AgentLoopRequest) (*AgentLoo
 	loopRequest.Tools = MergeHostedTools(MergeHostedTools(loopRequest.Tools, r.hostedTools), request.HostedTools)
 	loopRequest.Tools = filterAllowedHostedTools(loopRequest.Tools, r.allowedTools)
 	loopRequest.InterruptOnCancel = r.interruptOnCancel
-	loopRequest.ReserveSearch = r.searchReservation
+	// Rust #65370: the turn's accepted input classifies the origin its tool calls
+	// report; later raw steers and transcript input update the same record.
+	originTracker := r.turnInputOrigin()
+	originTracker.reset(turnStartInputOrigin(request.TurnTrigger, request.RealtimeHandoffProvenance))
 	dispatcher = NewToolDispatcher(&ToolDispatcherOptions{
 		Router:                      r.router,
 		Hooks:                       r.hooks,
@@ -603,6 +642,7 @@ func (r *Runtime) Run(ctx context.Context, request *AgentLoopRequest) (*AgentLoo
 		ThreadID:                    request.ThreadID,
 		TurnID:                      request.TurnID,
 		ExecutedToolCalls:           executedToolCalls,
+		OriginTracker:               originTracker,
 		ToolMode:                    firstNonEmpty(r.router.ToolMode(), loopRequest.ToolMode),
 		InstantInterrupt:            r.instantInterrupt,
 		Truncation:                  r.truncationPolicy(loopRequest.Model),
@@ -612,13 +652,14 @@ func (r *Runtime) Run(ctx context.Context, request *AgentLoopRequest) (*AgentLoo
 		CriticalPathTiming:          loopRequest.CriticalPathTiming,
 		TimingState:                 loopRequest.Timing,
 		InvocationRegistry:          r.invocationRegistry,
+		CheckWorkBudget:             loopRequest.CheckWorkBudget,
 	})
 	return NewAgentLoop(&AgentLoopOptions{
 		Agent:                   r.agent,
 		SteerMailbox:            r.steerMailbox,
 		ExecutedToolCalls:       executedToolCalls,
-		MCPAttribution:          r.executedToolCalls,
 		ToolRegistrationMetrics: r.toolRegistrationMetrics,
+		TurnMetrics:             r.turnMetrics,
 		ToolRegistrationCounts:  r.toolRegistrationCounts,
 		Dispatcher:              dispatcher,
 		MaxTurns:                r.maxTurns,
@@ -627,49 +668,9 @@ func (r *Runtime) Run(ctx context.Context, request *AgentLoopRequest) (*AgentLoo
 	}).Run(ctx, &loopRequest)
 }
 
-func withoutModelWebSearchTools(tools []any) []any {
-	out := make([]any, 0, len(tools))
-	for _, value := range tools {
-		toolMap, ok := value.(map[string]any)
-		if !ok {
-			out = append(out, value)
-			continue
-		}
-		toolType := strings.ToLower(strings.TrimSpace(hostedToolString(toolMap["type"])))
-		if toolType == HostedWebSearchToolType {
-			continue
-		}
-		if toolType == "namespace" && strings.EqualFold(strings.TrimSpace(hostedToolString(toolMap["name"])), WebSearchNamespace) {
-			continue
-		}
-		if toolType == "additional_tools" {
-			if definitions, ok := toolMap["tools"].([]any); ok {
-				copy := cloneHostedToolMap(toolMap)
-				copy["tools"] = withoutModelWebSearchTools(definitions)
-				out = append(out, copy)
-				continue
-			}
-		}
-		out = append(out, value)
-	}
-	return out
-}
-
 // ToolNamespacesInfo returns the finalized tool inventory of the router that
 // issued the current step (Rust `StepContext::tool_router`). Remote compaction
 // reports it separately so its metadata matches the issuing request (#45248).
-// mcpAttributionSnapshot reports the thread's cumulative MCP attribution for a
-// sampling request (Rust `ExecutedToolCalls::mcp_attribution_snapshot`). Unlike
-// executed-tool-call capture the recorder is never feature-gated; only the
-// provider's internal-metadata grant decides whether the document is sent.
-func (r *Runtime) mcpAttributionSnapshot() *retainedctx.McpAttribution {
-	if r == nil || r.executedToolCalls == nil {
-		return nil
-	}
-	snapshot := r.executedToolCalls.McpAttributionSnapshot()
-	return &snapshot
-}
-
 func (r *Runtime) ToolNamespacesInfo() tool.ToolNamespacesInfo {
 	if r == nil || r.router == nil {
 		return nil
@@ -744,12 +745,55 @@ func (r *Runtime) modelVisibleSpecsForRequest(effectiveToolMode string) []tool.S
 		visibleSpecs = directModeVisibleSpecs(visibleSpecs, r.router.CodeModeToolSpecs())
 	} else if effectiveToolMode == model.ToolModeCodeModeOnly && codemode.HasExecTool(visibleSpecs) {
 		visibleSpecs = codeModeOnlyVisibleSpecs(visibleSpecs)
-		visibleSpecs = codeModeOnlyExecPromptSpecsWithOptions(visibleSpecs, r.router.CodeModeToolSpecs(), r.indirectDescriptionPrefixes, r.codeModeMessages, r.codeModeDefaultExecYieldTime, r.unifiedImageBudget)
+		visibleSpecs = codeModeOnlyExecPromptSpecsWithFormat(visibleSpecs, r.router.CodeModeToolSpecs(), r.indirectDescriptionPrefixes, r.codeModeMessages, r.codeModeDefaultExecYieldTime, r.unifiedImageBudget, r.codeModeCatalogFormat())
+	} else if effectiveToolMode == model.ToolModeCodeMode && codemode.HasExecTool(visibleSpecs) {
+		// Rust #65223: mixed mode describes the exec-only tools too. They are
+		// callable from scripts but carry no direct declaration of their own.
+		visibleSpecs = codeModeExecPromptSpecsWithOptions(visibleSpecs, r.router.CodeModeToolSpecs(), r.indirectDescriptionPrefixes, r.codeModeMessages, r.codeModeDefaultExecYieldTime, r.unifiedImageBudget, false, r.codeModeCatalogFormat())
 	}
 	if codemode.HasExecTool(visibleSpecs) {
 		visibleSpecs = augmentCodeModeWinnerSpecs(visibleSpecs, r.router.CodeModeToolSpecs())
 	}
-	return visibleSpecs
+	return filterAllowedToolSpecs(visibleSpecs, r.allowedTools)
+}
+
+// filterAllowedToolSpecs applies an explicit thread or turn allowlist after
+// the tool mode has resolved the visible surface (Rust #45711 restricts the
+// finalized tool plan, so direct-mode promotion still sees the code-mode
+// executors rather than a registry that was already pruned).
+func filterAllowedToolSpecs(specs []tool.Spec, allowed *[]string) []tool.Spec {
+	if allowed == nil {
+		return specs
+	}
+	if len(*allowed) == 0 {
+		return nil
+	}
+	out := make([]tool.Spec, 0, len(specs))
+	for _, spec := range specs {
+		if toolSpecAllowed(spec.Name, *allowed) {
+			out = append(out, spec)
+		}
+	}
+	return out
+}
+
+func toolSpecAllowed(name tool.ToolName, allowed []string) bool {
+	for _, entry := range allowed {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if entry == name.Key() || entry == name.Name {
+			return true
+		}
+		if (name.Namespace == "" || name.Namespace == "functions") && entry == "functions."+name.Name {
+			return true
+		}
+		if name.Namespace != "" && entry == name.Namespace {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Runtime) applyCodeModeMessagesForModel(modelID string) {
@@ -766,6 +810,21 @@ func (r *Runtime) applyCodeModeMessagesForModel(modelID string) {
 			r.router.SetCodeModeMessages(messages)
 		}
 	}
+	if r.codeModeAllToolsSchemaFor != nil {
+		r.codeModeAllToolsSchema = r.codeModeAllToolsSchemaFor(modelID)
+		if r.router != nil {
+			r.router.SetCodeModeToolCatalogFormat(r.codeModeCatalogFormat(), codemode.RenderSignatureForSpec, codemode.AugmentDescriptionForSpec)
+		}
+	}
+}
+
+// codeModeCatalogFormat maps the resolved structured-ALL_TOOLS setting onto the
+// Code Mode catalog format (Rust #64939/#65564).
+func (r *Runtime) codeModeCatalogFormat() codemode.ToolCatalogFormat {
+	if r == nil || !r.codeModeAllToolsSchema {
+		return codemode.ToolCatalogFormatLegacy
+	}
+	return codemode.ToolCatalogFormatStructured
 }
 
 // effectiveToolModeForRequest mirrors PrepareToolMode's code-mode downgrade
@@ -815,6 +874,41 @@ func (r *Runtime) ModelVisibleToolDefinitionsWithoutThirdParty(toolMode string, 
 	return model.ResponsesToolsFromSpecs(kept)
 }
 
+// IncrementalExecDefinitions returns the independently diffable Code Mode Only
+// catalog paired with the exact functions.exec declaration visible this turn.
+func (r *Runtime) IncrementalExecDefinitions(toolMode string, disableCodeModeFallback bool) *codemode.ExecDefinitions {
+	if r == nil || r.router == nil {
+		return nil
+	}
+	effective := r.effectiveToolModeForRequest(toolMode, disableCodeModeFallback)
+	if effective != model.ToolModeCodeModeOnly {
+		return nil
+	}
+	visible := r.modelVisibleSpecsForRequest(effective)
+	execDescription := ""
+	for _, spec := range visible {
+		if codemode.IsPublicToolName(spec.Name) {
+			execDescription = spec.Description
+			break
+		}
+	}
+	if execDescription == "" {
+		return &codemode.ExecDefinitions{}
+	}
+	enabled, _, namespaces := codeModeExecDefinitionInputs(r.router.CodeModeToolSpecs(), true)
+	if r.indirectDescriptionPrefixes != nil {
+		if prefix := r.indirectDescriptionPrefixes.PrefixForNamespace("functions"); prefix != "" {
+			namespaces[""] = codemode.NamespaceDescription{Name: "functions", Description: prefix}
+		}
+	}
+	return codemode.CollectExecDefinitions(
+		codemode.CollectPromptDefinitions(enabled),
+		namespaces,
+		execDescription,
+		r.codeModeCatalogFormat(),
+	)
+}
+
 // truncationPolicy resolves the effective model's output-truncation policy for
 // the turn's tool calls (Rust `ToolCall::truncation_policy`).
 func (r *Runtime) truncationPolicy(modelID string) *utils.TruncationPolicy {
@@ -834,6 +928,29 @@ func (r *Runtime) toolOutputExternalContextHandler(threadID string) func(ctx con
 	return func(ctx context.Context, invocation *tool.Invocation, output *tool.Output) {
 		r.onToolOutputExternalContext(ctx, threadID, invocation)
 	}
+}
+
+// turnInputOrigin returns the turn-wide input attribution, creating it on first
+// use. Rust keeps this record on the turn context so input committed between
+// model attempts reaches the next attempt (Rust #65370).
+func (r *Runtime) turnInputOrigin() *inputOriginTracker {
+	r.originTrackerMu.Lock()
+	defer r.originTrackerMu.Unlock()
+	if r.originTracker == nil {
+		r.originTracker = &inputOriginTracker{}
+	}
+	return r.originTracker
+}
+
+// RecordTranscriptInputOrigin records realtime transcript input committed while
+// the turn runs (Rust #65370). Transcript input alone never authorizes a tool: a
+// bare id still leaves the attribution ambiguous, and only a matching accepted
+// handoff names the media call.
+func (r *Runtime) RecordTranscriptInputOrigin(mediaCallID string) {
+	if r == nil {
+		return
+	}
+	r.turnInputOrigin().record(transcriptInputOrigin(tool.VoiceRealtimeOrigin(mediaCallID)))
 }
 
 func directModeVisibleSpecs(visibleSpecs []tool.Spec, codeModeSpecs []tool.Spec) []tool.Spec {
@@ -890,16 +1007,68 @@ func codeModeOnlyVisibleSpecs(specs []tool.Spec) []tool.Spec {
 }
 
 func codeModeOnlyExecPromptSpecs(visibleSpecs []tool.Spec, nestedSpecs []tool.Spec, indirectPrefixes *tool.IndirectNamespacePrefixes) []tool.Spec {
-	return codeModeOnlyExecPromptSpecsWithOptions(visibleSpecs, nestedSpecs, indirectPrefixes, nil, 0, false)
+	return codeModeOnlyExecPromptSpecsWithFormat(visibleSpecs, nestedSpecs, indirectPrefixes, nil, 0, false, codemode.ToolCatalogFormatLegacy)
 }
 
 func codeModeOnlyExecPromptSpecsWithOptions(visibleSpecs []tool.Spec, nestedSpecs []tool.Spec, indirectPrefixes *tool.IndirectNamespacePrefixes, messages *model.CodeModeToolMessages, defaultYieldTime time.Duration, imageDetailHidden bool) []tool.Spec {
+	return codeModeOnlyExecPromptSpecsWithFormat(visibleSpecs, nestedSpecs, indirectPrefixes, messages, defaultYieldTime, imageDetailHidden, codemode.ToolCatalogFormatLegacy)
+}
+
+// codeModeOnlyExecPromptSpecsWithFormat renders the Code Mode Only `exec`
+// description with Rust #64939's catalog format.
+func codeModeOnlyExecPromptSpecsWithFormat(visibleSpecs []tool.Spec, nestedSpecs []tool.Spec, indirectPrefixes *tool.IndirectNamespacePrefixes, messages *model.CodeModeToolMessages, defaultYieldTime time.Duration, imageDetailHidden bool, catalogFormat codemode.ToolCatalogFormat) []tool.Spec {
+	return codeModeExecPromptSpecsWithOptions(visibleSpecs, nestedSpecs, indirectPrefixes, messages, defaultYieldTime, imageDetailHidden, true, catalogFormat)
+}
+
+// codeModeExecPromptSpecsWithOptions renders the `exec` description for either
+// Code Mode variant. In mixed mode only tools without a direct declaration are
+// listed, because the direct tools carry their own (Rust #65223).
+func codeModeExecPromptSpecsWithOptions(visibleSpecs []tool.Spec, nestedSpecs []tool.Spec, indirectPrefixes *tool.IndirectNamespacePrefixes, messages *model.CodeModeToolMessages, defaultYieldTime time.Duration, imageDetailHidden bool, codeModeOnly bool, catalogFormat codemode.ToolCatalogFormat) []tool.Spec {
+	enabledSpecs, deferredToolsAvailable, namespaces := codeModeExecDefinitionInputs(nestedSpecs, codeModeOnly)
+	if indirectPrefixes != nil {
+		if prefix := indirectPrefixes.PrefixForNamespace("functions"); prefix != "" {
+			namespaces[""] = codemode.NamespaceDescription{Name: "functions", Description: prefix}
+		}
+	}
+	defaultYieldMS := int(defaultYieldTime / time.Millisecond)
+	if defaultYieldMS <= 0 {
+		defaultYieldMS = 10000
+	}
+	description := codemode.BuildExecToolDescriptionWithCatalogFormat(
+		codemode.CollectPromptDefinitions(enabledSpecs),
+		// Deferred tools need an execution route, but the prompt only describes
+		// how to discover them (Rust #68023).
+		nil,
+		namespaces,
+		codeModeOnly,
+		deferredToolsAvailable,
+		messages,
+		defaultYieldMS,
+		imageDetailHidden,
+		containsCodeModeToolSearch(nestedSpecs),
+		catalogFormat,
+	)
+	out := append([]tool.Spec(nil), visibleSpecs...)
+	for index := range out {
+		if codemode.IsPublicToolName(out[index].Name) && out[index].Freeform != nil {
+			out[index].Description = description
+			break
+		}
+	}
+	return out
+}
+
+func codeModeExecDefinitionInputs(nestedSpecs []tool.Spec, codeModeOnly bool) ([]tool.Spec, bool, map[string]codemode.NamespaceDescription) {
 	enabledSpecs := make([]tool.Spec, 0, len(nestedSpecs))
-	deferredSpecs := make([]tool.Spec, 0)
+	deferredToolsAvailable := false
 	namespaces := map[string]codemode.NamespaceDescription{}
 	for _, spec := range nestedSpecs {
 		if tool.IsDeferred(spec.Exposure) {
-			deferredSpecs = append(deferredSpecs, spec)
+			deferredToolsAvailable = true
+			continue
+		}
+		if !codeModeOnly && tool.IsModelVisible(spec.Exposure) {
+			// Direct tools carry their own JavaScript declarations in mixed mode.
 			continue
 		}
 		enabledSpecs = append(enabledSpecs, spec)
@@ -913,33 +1082,20 @@ func codeModeOnlyExecPromptSpecsWithOptions(visibleSpecs []tool.Spec, nestedSpec
 			namespaces[namespace] = codemode.NamespaceDescription{Name: namespace, Description: description}
 		}
 	}
-	if indirectPrefixes != nil {
-		if prefix := indirectPrefixes.PrefixForNamespace("functions"); prefix != "" {
-			namespaces[""] = codemode.NamespaceDescription{Name: "functions", Description: prefix}
+	return enabledSpecs, deferredToolsAvailable, namespaces
+}
+
+// containsCodeModeToolSearch reports whether any nested tool renders as the Code
+// Mode tool-search tool. Rust resolves its deferred-tool discovery mode from every
+// nested spec, so mixed mode keeps the search guidance even when the tool itself
+// is directly declared (Rust #65223).
+func containsCodeModeToolSearch(nestedSpecs []tool.Spec) bool {
+	for _, spec := range nestedSpecs {
+		if codemode.NameForToolName(spec.Name) == tool.ToolSearchName {
+			return true
 		}
 	}
-	defaultYieldMS := int(defaultYieldTime / time.Millisecond)
-	if defaultYieldMS <= 0 {
-		defaultYieldMS = 10000
-	}
-	description := codemode.BuildExecToolDescriptionWithVisibility(
-		codemode.CollectPromptDefinitions(enabledSpecs),
-		codemode.CollectPromptDefinitions(deferredSpecs),
-		namespaces,
-		true,
-		len(deferredSpecs) > 0,
-		messages,
-		defaultYieldMS,
-		imageDetailHidden,
-	)
-	out := append([]tool.Spec(nil), visibleSpecs...)
-	for index := range out {
-		if codemode.IsPublicToolName(out[index].Name) && out[index].Freeform != nil {
-			out[index].Description = description
-			break
-		}
-	}
-	return out
+	return false
 }
 
 func codeModeClientMetadataForRequest(metadata map[string]string, router *tool.Router) map[string]string {

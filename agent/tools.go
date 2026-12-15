@@ -72,8 +72,11 @@ type SpawnAgentArgs struct {
 	AgentType       *string `json:"agent_type,omitempty"`
 	Model           *string `json:"model,omitempty"`
 	ReasoningEffort *string `json:"reasoning_effort,omitempty"`
-	ForkContext     bool    `json:"fork_context,omitempty"`
-	ForkTurns       *string `json:"fork_turns,omitempty"`
+	// ServiceTier selects the child's tier for this spawn only (Rust #63376).
+	// It is honored only when the exposing config enables the argument.
+	ServiceTier *string `json:"service_tier,omitempty"`
+	ForkContext bool    `json:"fork_context,omitempty"`
+	ForkTurns   *string `json:"fork_turns,omitempty"`
 
 	ResolvedRole          string   `json:"-"`
 	NicknameCandidates    []string `json:"-"`
@@ -293,6 +296,10 @@ type MultiAgentToolExecutor struct {
 	controller       ToolController
 	exposure         tool.Exposure
 	spawnDescription string
+	// exposeServiceTier adds the optional `service_tier` spawn argument
+	// (Rust #63376). Off unless `multi_agent_v2.expose_spawn_agent_service_tier`
+	// is enabled.
+	exposeServiceTier bool
 }
 
 func NewMultiAgentToolExecutor(kind MultiAgentToolKind, controller ToolController) *MultiAgentToolExecutor {
@@ -317,13 +324,24 @@ type MultiAgentHandlerOptions struct {
 	DisableWaitAgent bool
 	// DisableDirectMessage omits the V2 send_message/followup_task tools
 	// (Rust #47540 `features.multi_agent_v2.disable_direct_message`).
-	DisableDirectMessage      bool
+	DisableDirectMessage bool
+	// DisableDelegation omits spawn_agent from a V3 tree whose model does not
+	// allow delegation. The worker still reports results with send_message and
+	// releases its slot with stop_agent (Rust #65076 model_allows_delegation).
+	DisableDelegation bool
+	// CatalogMultiAgentVersion is the multi-agent version the active model
+	// catalog declares. V3 selects its own tool descriptions unless the catalog
+	// declares V3 and supplies an override (Rust #65076).
+	CatalogMultiAgentVersion  MultiAgentVersion
 	WaitDefault               time.Duration
 	WaitMin                   time.Duration
 	WaitMax                   time.Duration
 	WaitConfigured            bool
 	HideSpawnMetadata         bool
 	ExposeSpawnModelOverrides bool
+	// ExposeSpawnServiceTier exposes the optional `service_tier` spawn argument
+	// (Rust #63376 `multi_agent_v2.expose_spawn_agent_service_tier`).
+	ExposeSpawnServiceTier bool
 	// ToolOverrides carries the catalog's per-tool Multi-Agent V2 overrides
 	// (Rust ModelMessages::multi_agent_tool_*, #46505), keyed by the tool's
 	// stable name (`spawn_agent`, `send_message`, `followup_task`, `wait_agent`,
@@ -336,6 +354,13 @@ type MultiAgentHandlerOptions struct {
 	// GuardianNativeMultiAgentReview opts state-changing MAv2 calls into
 	// synchronous Guardian review (Rust #57451).
 	GuardianNativeMultiAgentReview bool
+	// WakeOnAgentMessages describes the V2 send_message wake behavior when the
+	// wake_on_agent_messages feature is enabled (Rust #67139).
+	WakeOnAgentMessages bool
+	// ListAgentModels, when set, supplies the `list_agent_models` output
+	// (Rust #66478). The caller provides it only when the model-catalog lookup
+	// feature is enabled, because the catalog lives outside this package.
+	ListAgentModels func() string
 }
 
 // MultiAgentToolOverride carries one Multi-Agent V2 tool's catalog overrides:
@@ -388,6 +413,7 @@ var MultiAgentV2ToolNames = []string{
 	"followup_task",
 	"wait_agent",
 	"interrupt_agent",
+	"stop_agent",
 	"list_agents",
 }
 
@@ -404,12 +430,19 @@ func RegisterMultiAgentHandlersWithOptions(registry *tool.Registry, options *Mul
 	if options == nil {
 		options = &MultiAgentHandlerOptions{}
 	}
-	if options.Version == VersionV2 {
+	if options.Version.UsesV2Runtime() {
 		return registerMultiAgentV2Handlers(registry, options)
 	}
 	controller := options.Controller
 	if len(options.Roles) > 0 || options.Defaults != (SpawnDefaults{}) {
 		controller = NewRoleAwareToolController(controller, options.Roles, options.Defaults)
+	}
+	// Rust #66478 registers the plain `list_agent_models` tool for a V1 tree
+	// whenever the catalog lookup feature is enabled.
+	if options.ListAgentModels != nil {
+		if err := registry.Register(&listAgentModelsExecutor{listing: options.ListAgentModels}); err != nil {
+			return err
+		}
 	}
 	for _, kind := range []MultiAgentToolKind{MultiAgentToolSpawn, MultiAgentToolSend, MultiAgentToolWait, MultiAgentToolResume, MultiAgentToolClose} {
 		if kind == MultiAgentToolWait && options.DisableWaitAgent {
@@ -417,6 +450,7 @@ func RegisterMultiAgentHandlersWithOptions(registry *tool.Registry, options *Mul
 		}
 		executor := NewMultiAgentToolExecutor(kind, controller)
 		executor.exposure = options.Exposure
+		executor.exposeServiceTier = options.ExposeSpawnServiceTier
 		if kind == MultiAgentToolSpawn && len(options.Roles) > 0 {
 			executor.spawnDescription = NewRoleResolver(map[string]RoleConfig{}).SpawnToolDescription(options.Roles)
 		}
@@ -429,6 +463,11 @@ func RegisterMultiAgentHandlersWithOptions(registry *tool.Registry, options *Mul
 
 func (e *MultiAgentToolExecutor) Spec() tool.Spec {
 	spec := multiAgentToolSpec(e.kind)
+	if e.kind == MultiAgentToolSpawn && e.exposeServiceTier {
+		if properties, ok := spec.InputSchema["properties"].(map[string]any); ok {
+			properties["service_tier"] = spawnServiceTierSchema()
+		}
+	}
 	if e.kind == MultiAgentToolSpawn && strings.TrimSpace(e.spawnDescription) != "" {
 		spec.Description += "\n\n" + e.spawnDescription
 	}
@@ -607,6 +646,14 @@ func multiAgentToolSpec(kind MultiAgentToolKind) tool.Spec {
 		return spec
 	}
 	return spec
+}
+
+// spawnServiceTierSchema mirrors Rust #63376 `spawn_service_tier_schema`.
+func spawnServiceTierSchema() map[string]any {
+	return map[string]any{
+		"type":        "string",
+		"description": "Service tier override for this agent. Use `default` or a tier supported by its model. Omit unless explicitly requested.",
+	}
 }
 
 func multiAgentObjectSchema(properties map[string]any, required []string) map[string]any {

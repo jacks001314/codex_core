@@ -1,0 +1,24 @@
+{
+  "name": "faults-cancel",
+  "commit": "d2355ac5",
+  "started_at": "2026-10-29T16:19:55.8812316+08:00",
+  "ended_at": "2026-10-29T16:19:56.0400402+08:00",
+  "env": {
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows"
+  },
+  "checks": [
+    {
+      "name": "fault.cancel.returns",
+      "passed": true,
+      "detail": "context canceled"
+    },
+    {
+      "name": "fault.cancel.no_goroutine_leak",
+      "passed": true,
+      "detail": "baseline=3"
+    }
+  ],
+  "passed": true
+}

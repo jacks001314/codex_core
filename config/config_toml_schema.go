@@ -36,6 +36,8 @@ const (
 	configKindU32
 	configKindU64
 	configKindI32
+	// configKindU16 is a `u16`; a literal above 65535 is `invalid value`.
+	configKindU16
 	// configKindNonZeroUsize and configKindNonZeroU64 are NonZeroUsize and
 	// NonZeroU64, which reject zero as `invalid value`.
 	configKindNonZeroUsize
@@ -53,6 +55,9 @@ const (
 	// configKindUntaggedStruct is an untagged enum of a boolean and a struct,
 	// like `tools.web_search`.
 	configKindUntaggedStruct
+	// configKindStatusLineSelection is `Default` or an exact {server, tool}
+	// table (Rust StatusLineSelection).
+	configKindStatusLineSelection
 )
 
 // configFieldKind is the deserializer shape of one config.toml field: the kind
@@ -91,6 +96,13 @@ type configFieldKind struct {
 	// nonzeroU16 lets an untagged enum accept 1..=65535 and sequences of it,
 	// the shape of MicrophoneChannels.
 	nonzeroU16 bool
+	// minimum rejects an integer below minimumValue and prints
+	// minimumMessage instead of serde's generic range wording. It mirrors a
+	// field-level deserialize_with validator such as
+	// `tui.max_conversation_width` (Rust #65216).
+	minimum        bool
+	minimumValue   int64
+	minimumMessage string
 	// pathName overrides the last segment of the field's reported path, the way
 	// a `#[serde(alias)]` still reports the canonical field name.
 	pathName string
@@ -201,41 +213,44 @@ var configShellEnvironmentPolicyFields = map[string]configFieldKind{
 // in through `#[serde(flatten)]`, which is why their failures are reported
 // against `tui` itself.
 var configTuiFields = map[string]configFieldKind{
-	"animations":                      {kind: configKindBool},
-	"screen_reader_detection_done":    {kind: configKindBool},
-	"effects":                         {kind: configKindStruct, expected: "TuiEffects", fields: configTuiEffectsFields},
-	"rendering":                       {kind: configKindStruct, expected: "TuiRendering", fields: configTuiRenderingFields},
-	"show_tooltips":                   {kind: configKindBool},
-	"show_server_version_notice":      {kind: configKindBool},
-	"auto_recap":                      {kind: configKindBool},
-	"disable_paste_burst":             {kind: configKindBool},
-	"vim_mode_default":                {kind: configKindBool},
-	"question_esc_back":               {kind: configKindBool},
-	"raw_output_mode":                 {kind: configKindBool},
-	"fullscreen_transcript":           {kind: configKindBool},
-	"collapse_turn_details":           {kind: configKindBool},
-	"mouse_scroll_speed":              {kind: configKindFloat, expected: "f64"},
-	"sidebar_width_percent":           {kind: configKindInteger, expected: "u8"},
-	"copy_on_select":                  {kind: configKindEnum, variants: []string{"auto", "always", "never"}},
-	"copy_on_select_clear_selection":  {kind: configKindBool},
-	"right_click_paste":               {kind: configKindEnum, variants: []string{"auto", "on", "off"}},
-	"alternate_screen":                {kind: configKindEnum, variants: []string{"auto", "always", "never"}},
-	"status_line":                     {kind: configKindStringSequence},
-	"status_line_use_colors":          {kind: configKindBool},
-	"terminal_title":                  {kind: configKindStringSequence},
-	"theme":                           {kind: configKindString},
-	"pet":                             {kind: configKindString},
-	"pet_anchor":                      {kind: configKindEnum, variants: []string{"composer", "screen-bottom"}},
-	"session_picker_view":             {kind: configKindEnum, variants: []string{"comfortable", "dense"}},
-	"agents_overview_grouping":        {kind: configKindEnum, variants: []string{"project", "status", "model"}},
-	"resume_cwd":                      {kind: configKindEnum, variants: []string{"current", "session"}},
-	"keymap":                          {kind: configKindStruct, expected: "TuiKeymap", fields: configTuiKeymapFields},
-	"presets":                         {kind: configKindStructMap, expected: "QuickDial", fields: configQuickDialFields, required: []string{"input"}},
-	"model_availability_nux":          {kind: configKindStruct, expected: "ModelAvailabilityNuxConfig"},
-	"terminal_resize_reflow_max_rows": {kind: configKindUsize, expected: "usize"},
-	"notifications":                   {kind: configKindUntaggedEnum, expected: "Notifications", allowBool: true, flattenPath: true},
-	"notification_method":             {kind: configKindEnum, variants: []string{"auto", "osc9", "osc777", "bel"}, stringOrMap: true, flattenPath: true},
-	"notification_condition":          {kind: configKindEnum, variants: []string{"unfocused", "always"}, stringOrMap: true, flattenPath: true},
+	"animations":                          {kind: configKindBool},
+	"screen_reader_detection_done":        {kind: configKindBool},
+	"effects":                             {kind: configKindStruct, expected: "TuiEffects", fields: configTuiEffectsFields},
+	"rendering":                           {kind: configKindStruct, expected: "TuiRendering", fields: configTuiRenderingFields},
+	"show_tooltips":                       {kind: configKindBool},
+	"show_server_version_notice":          {kind: configKindBool},
+	"auto_recap":                          {kind: configKindBool},
+	"disable_paste_burst":                 {kind: configKindBool},
+	"vim_mode_default":                    {kind: configKindBool},
+	"question_esc_back":                   {kind: configKindBool},
+	"raw_output_mode":                     {kind: configKindBool},
+	"fullscreen_transcript":               {kind: configKindBool},
+	"collapse_turn_details":               {kind: configKindBool},
+	"close_command_center_on_chat_switch": {kind: configKindBool},
+	"mouse_scroll_speed":                  {kind: configKindFloat, expected: "f64"},
+	"sidebar_width_percent":               {kind: configKindInteger, expected: "u8"},
+	"max_conversation_width":              {kind: configKindU16, expected: "u16", minimum: true, minimumValue: 20, minimumMessage: "tui.max_conversation_width must be at least 20 columns"},
+	"copy_on_select":                      {kind: configKindEnum, variants: []string{"auto", "always", "never"}},
+	"copy_on_select_clear_selection":      {kind: configKindBool},
+	"right_click_paste":                   {kind: configKindEnum, variants: []string{"auto", "on", "off"}},
+	"alternate_screen":                    {kind: configKindEnum, variants: []string{"auto", "always", "never"}},
+	"status_line":                         {kind: configKindStringSequence},
+	"status_line_provider":                {kind: configKindStatusLineSelection, expected: "StatusLineSelection"},
+	"status_line_use_colors":              {kind: configKindBool},
+	"terminal_title":                      {kind: configKindStringSequence},
+	"theme":                               {kind: configKindString},
+	"pet":                                 {kind: configKindString},
+	"pet_anchor":                          {kind: configKindEnum, variants: []string{"composer", "screen-bottom"}},
+	"session_picker_view":                 {kind: configKindEnum, variants: []string{"comfortable", "dense"}},
+	"agents_overview_grouping":            {kind: configKindEnum, variants: []string{"project", "status", "model"}},
+	"resume_cwd":                          {kind: configKindEnum, variants: []string{"current", "session"}},
+	"keymap":                              {kind: configKindStruct, expected: "TuiKeymap", fields: configTuiKeymapFields},
+	"presets":                             {kind: configKindStructMap, expected: "QuickDial", fields: configQuickDialFields, required: []string{"input"}},
+	"model_availability_nux":              {kind: configKindStruct, expected: "ModelAvailabilityNuxConfig"},
+	"terminal_resize_reflow_max_rows":     {kind: configKindUsize, expected: "usize"},
+	"notifications":                       {kind: configKindUntaggedEnum, expected: "Notifications", allowBool: true, flattenPath: true},
+	"notification_method":                 {kind: configKindEnum, variants: []string{"auto", "osc9", "osc777", "bel"}, stringOrMap: true, flattenPath: true},
+	"notification_condition":              {kind: configKindEnum, variants: []string{"unfocused", "always"}, stringOrMap: true, flattenPath: true},
 }
 
 // configTuiEffectsFields is TuiEffects: six boolean toggles.
@@ -297,6 +312,7 @@ var configTomlFields = map[string]configFieldKind{
 	"check_for_update_on_startup":      {kind: configKindBool},
 	"cli_auth_credentials_store":       {kind: configKindEnum, variants: []string{"file", "keyring", "auto", "ephemeral"}},
 	"cloud":                            {kind: configKindStruct, expected: "CloudToml", fields: configCloudFields},
+	"code_mode":                        {kind: configKindStruct, expected: "CodeModeToml", fields: configCodeModeFields},
 	"compact_prompt":                   {kind: configKindString},
 	"computer_use":                     {kind: configKindStruct, expected: "ComputerUseConfigToml", fields: configComputerUseFields},
 	"daybreak":                         {kind: configKindBool},
@@ -333,11 +349,11 @@ var configTomlFields = map[string]configFieldKind{
 	"js_repl_node_module_dirs":                   {kind: configKindSequence},
 	"js_repl_node_path":                          {kind: configKindPathString},
 	"log_dir":                                    {kind: configKindPathString},
-	"marketplaces":                               {kind: configKindMap},
+	"marketplaces":                               {kind: configKindStructMap, expected: "MarketplaceConfig", fields: configMarketplaceFields},
 	"mcp_enterprise_managed_auth":                {kind: configKindStruct, expected: "McpEnterpriseManagedAuthConfig", fields: configMcpEnterpriseManagedAuthFields, required: []string{"idp"}},
 	"mcp_oauth_callback_port":                    {kind: configKindInteger, expected: "u16"},
 	"mcp_oauth_callback_url":                     {kind: configKindString},
-	"mcp_oauth_credentials_store":                {kind: configKindEnum, variants: []string{"auto", "file", "keyring"}},
+	"mcp_oauth_credentials_store":                {kind: configKindEnum, variants: []string{"auto", "file", "keyring", "disabled"}},
 	"mcp_optional_startup_grace_ms":              {kind: configKindInteger, expected: "u64"},
 	"mcp_servers":                                {kind: configKindMap},
 	"memories":                                   {kind: configKindStruct, expected: "MemoriesToml", fields: configMemoriesFields},
@@ -370,8 +386,10 @@ var configTomlFields = map[string]configFieldKind{
 	"project_doc_fallback_filenames":             {kind: configKindSequence},
 	"project_doc_max_bytes":                      {kind: configKindInteger, expected: "usize"},
 	"realtime":                                   {kind: configKindStruct, expected: "RealtimeToml", fields: configRealtimeFields},
+	"responses":                                  {kind: configKindStruct, expected: "ResponsesToml", fields: configResponsesFields},
 	"responses_api_metadata":                     {kind: configKindMap},
 	"review_model":                               {kind: configKindString},
+	"rollout_trace":                              {kind: configKindStruct, expected: "RolloutTraceToml", fields: configRolloutTraceFields},
 	"sandbox_mode":                               {kind: configKindEnum, variants: []string{"read-only", "workspace-write", "danger-full-access"}},
 	"sandbox_workspace_write":                    {kind: configKindStruct, expected: "SandboxWorkspaceWrite", fields: configSandboxWorkspaceWriteFields},
 	"service_tier":                               {kind: configKindString},

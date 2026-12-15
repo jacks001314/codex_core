@@ -47,6 +47,20 @@ func TestBuildCommandRunPlanRejectsSandboxedProfilesWithoutBackend(t *testing.T)
 		}
 		return
 	}
+	if runtime.GOOS == "darwin" {
+		// macOS enforces the profile through sandbox-exec, so the plan carries a
+		// wrapped Seatbelt command instead of an unsupported reason.
+		if plan.RequiresPlatformSandbox || plan.SandboxType != SandboxTypeMacosSeatbelt {
+			t.Fatalf("darwin plan = %+v", plan)
+		}
+		if len(plan.Command) == 0 || plan.Command[0] != macOSSeatbeltExecutable {
+			t.Fatalf("darwin command = %#v, want the Seatbelt launcher", plan.Command)
+		}
+		if plan.UnsupportedReason != "" {
+			t.Fatalf("darwin unsupported reason = %q, want none", plan.UnsupportedReason)
+		}
+		return
+	}
 	if !plan.RequiresPlatformSandbox || !strings.Contains(plan.UnsupportedReason, `permission profile ":workspace"`) {
 		t.Fatalf("plan = %+v", plan)
 	}
@@ -133,6 +147,20 @@ func TestBuildCommandRunPlanAppliesSandboxStateReadableRootsAsReadOnly(t *testin
 		}
 		return
 	}
+	if runtime.GOOS == "darwin" {
+		// The Seatbelt launcher receives the readable roots as read-only policy
+		// entries; the sandbox state CWD still decides the working directory.
+		if plan.RequiresPlatformSandbox || plan.SandboxType != SandboxTypeMacosSeatbelt {
+			t.Fatalf("darwin plan = %+v", plan)
+		}
+		if len(plan.Command) == 0 || plan.Command[0] != macOSSeatbeltExecutable {
+			t.Fatalf("darwin command = %#v, want the Seatbelt launcher", plan.Command)
+		}
+		if plan.UnsupportedReason != "" {
+			t.Fatalf("darwin unsupported reason = %q, want none", plan.UnsupportedReason)
+		}
+		return
+	}
 	if !plan.RequiresPlatformSandbox || !strings.Contains(plan.UnsupportedReason, "sandbox state") {
 		t.Fatalf("non-linux plan = %+v", plan)
 	}
@@ -200,6 +228,29 @@ func TestBuildCommandRunPlanCanonicalProfileWinsOverStaleJSONLikeRust(t *testing
 	}
 	if plan.PermissionProfile == nil || !plan.PermissionProfile.HasDenyReadEntries() || !plan.PermissionProfile.AllowsNetwork() {
 		t.Fatalf("plan profile = %#v", plan.PermissionProfile)
+	}
+}
+
+func TestRuntimePermissionProfileJSONUsesRustTaggedPathShapes(t *testing.T) {
+	readOnly, err := RuntimePermissionProfileJSON(ReadOnlyPermissionProfile())
+	if err != nil {
+		t.Fatalf("RuntimePermissionProfileJSON(read-only) error = %v", err)
+	}
+	wantReadOnly := `{"type":"managed","file_system":{"type":"restricted","entries":[{"path":{"type":"special","value":{"kind":"root"}},"access":"read"}]},"network":"restricted"}`
+	if readOnly != wantReadOnly {
+		t.Fatalf("read-only profile = %s, want %s", readOnly, wantReadOnly)
+	}
+
+	profile, err := ParseRuntimePermissionProfileJSON(`{"type":"managed","file_system":{"type":"restricted","entries":[{"path":{"type":"special","value":{"kind":"root"}},"access":"read"},{"path":{"type":"glob_pattern","pattern":"**/*.env"},"access":"deny"}]},"network":"restricted"}`)
+	if err != nil {
+		t.Fatalf("ParseRuntimePermissionProfileJSON() error = %v", err)
+	}
+	encoded, err := RuntimePermissionProfileJSON(*profile)
+	if err != nil {
+		t.Fatalf("RuntimePermissionProfileJSON() error = %v", err)
+	}
+	if strings.Contains(encoded, `"path":""`) || strings.Contains(encoded, `"pattern":""`) || strings.Contains(encoded, `"subpath":null`) {
+		t.Fatalf("tagged path leaked inactive variant fields: %s", encoded)
 	}
 }
 

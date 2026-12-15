@@ -36,6 +36,7 @@ type Spec struct {
 }
 
 var Registry = []Spec{
+	{Key: "catalog_apps_instructions", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	// Rust (codex-rs/features/src/lib.rs #45766): preview five-hour and weekly
 	// allowance history for consumer accounts in /analytics.
 	{
@@ -44,6 +45,10 @@ var Registry = []Spec{
 		ExperimentalName:            "Analytics plan history",
 		ExperimentalMenuDescription: "Preview five-hour and weekly allowance history for consumer accounts in /analytics.",
 	},
+	// Rust #63780/#64001: fetching Statsig decisions is an opt-in,
+	// under-development capability. Release builds may bundle the public client
+	// SDK key; empty-key local builds remain inert even when this is enabled.
+	{Key: "statsig_gates", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	// Rust #59447 restores the flag to stable/default-on: eligible interactive
 	// launches auto-start the shared daemon unless this setting or --no-daemon
 	// disables it.
@@ -59,6 +64,10 @@ var Registry = []Spec{
 	{Key: "undo", Stage: StageRemoved},
 	{Key: "shell_tool", Stage: StageStable, DefaultEnabled: true},
 	{Key: "secret_auth_storage", Stage: StageStable, DefaultEnabled: runtime.GOOS == "windows"},
+	// Rust #67029: allow managing multiple saved ChatGPT logins. Under
+	// development and off by default; the app-server binds the credential-store
+	// policy to this key.
+	{Key: "chatgpt_account_switching", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	// Rust (codex-rs/features/src/lib.rs d8d7ca73f8 #38625): unified exec is
 	// enabled by default on every platform, including Windows.
 	{Key: "unified_exec", Stage: StageStable, DefaultEnabled: true},
@@ -71,8 +80,20 @@ var Registry = []Spec{
 	{Key: "shell_snapshot", Stage: StageStable, DefaultEnabled: true},
 	{Key: "shell_snapshot_v2", Stage: StageUnderDevelopment},
 	{Key: "deferred_executor", Stage: StageUnderDevelopment},
+	// Rust #64164: summarize repeated generated metadata read rules across
+	// workspace-write paths. Under development and off by default.
+	{Key: "compact_filesystem_context", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	// Rust (codex-rs/features/src/lib.rs #61494): describe each selected
+	// environment's filesystem and permissions separately. Under development
+	// and off by default.
+	{Key: "per_environment_context", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	{Key: "js_repl", Stage: StageRemoved},
 	{Key: "executed_tool_call_metadata", Stage: StageUnderDevelopment},
+	// Rust #62392: capture eligible direct ChatGPT Apps result bodies and pass
+	// them through to the ChatGPT Responses endpoint for the originating turn.
+	// Off by default; enabling it alone scopes executed-tool metadata to calls
+	// with a captured result body.
+	{Key: "connector_tool_result_passthrough", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	// Rust (codex-rs/features/src/lib.rs) defines code_mode with
 	// default_enabled: false. An unset model tool_mode therefore resolves to
 	// direct mode unless code_mode is explicitly enabled; models that require
@@ -86,18 +107,29 @@ var Registry = []Spec{
 	// Removed compatibility flag (Rust #57462): Code Mode always places each
 	// tool description before its namespace description.
 	{Key: "code_mode_tool_description_first", Stage: StageRemoved, DefaultEnabled: false},
+	// Rust #64939: expose each nested tool's TypeScript signature as a separate
+	// ALL_TOOLS field instead of only inside its description. Under development
+	// and off by default; model metadata may override it (Rust #65564).
+	{Key: "code_mode_all_tools_schema", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	// Rust #65597: preserve sibling constraints when rendering composed JSON
+	// Schemas in Code Mode signatures. Under development and off by default, so
+	// the legacy rendering stays active unless this is enabled.
+	{Key: "code_mode_schema_composition", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	{Key: "code_mode_only", Stage: StageUnderDevelopment},
 	{Key: "js_repl_tools_only", Stage: StageRemoved},
 	{Key: "terminal_resize_reflow", Stage: StageRemoved, DefaultEnabled: true},
 	{Key: "web_search_request", Stage: StageDeprecated},
 	{Key: "web_search_cached", Stage: StageDeprecated},
 	{Key: "standalone_web_search", Stage: StageUnderDevelopment},
-	// Rust #59033: the host may authorize MCP search independently of native
-	// search through per-turn policy. Under development and off by default.
-	{Key: "hosted_search_policy", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	// Rust #62894: an opt-in default switches the native search mode to
+	// indexed. Stable and off by default.
+	{Key: "web_search_indexed_default", Stage: StageStable, DefaultEnabled: false},
 	{Key: "search_tool", Stage: StageRemoved},
 	{Key: "codex_git_commit", Stage: StageRemoved},
 	{Key: "runtime_metrics", Stage: StageUnderDevelopment},
+	// Rust (codex-rs/features/src/lib.rs #65120): record why an MCP runtime
+	// refreshed. Under development and off by default.
+	{Key: "mcp_refresh_reason_telemetry", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	// Rust (codex-rs/features/src/lib.rs #57201): capture internal direct-tool
 	// dependency paths for turn attribution. Under development and off by
 	// default.
@@ -178,9 +210,10 @@ var Registry = []Spec{
 	// temporary tree-scoped HTTP MCP message board instead of requiring plugin
 	// or endpoint configuration. It takes precedence over agent_message_board.
 	{Key: "agent_message_board_mcp", Stage: StageUnderDevelopment, DefaultEnabled: false},
-	// Rust (codex-rs/features/src/lib.rs #58992): show the parent conversation
-	// beside its side conversation in the TUI when the terminal is wide enough.
-	{Key: "tui_workspace", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	// Rust (codex-rs/features/src/lib.rs #58992, #61352): show the parent
+	// conversation beside its side conversation in the TUI when the terminal is
+	// wide enough. Stable and enabled by default.
+	{Key: "tui_workspace", Stage: StageStable, DefaultEnabled: true},
 	{Key: "enable_fanout", Stage: StageRemoved},
 	{Key: "apps", Stage: StageStable, DefaultEnabled: true},
 	{Key: "enable_mcp_apps", Stage: StageUnderDevelopment},
@@ -188,10 +221,16 @@ var Registry = []Spec{
 	// Rust (codex-rs/features/src/lib.rs #57210): try protocol discovery before
 	// initializing eligible local stdio servers, and share those connections
 	// across chats when they negotiate MCP 2026-07-28 (#57211).
-	{Key: "mcp_connection_sharing", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	// Rust #62552: local stdio discovery is stable and on by default, so eligible
+	// local helpers are probed with `server/discover` before the legacy handshake.
+	{Key: "mcp_connection_sharing", Stage: StageStable, DefaultEnabled: true},
+	// Rust (codex-rs/features/src/lib.rs #61444, #63821): use the app server's
+	// process-local launch directories for shared REPL stdio servers. Stable and
+	// enabled by default.
+	{Key: "mcp_shared_repl_cwd", Stage: StageStable, DefaultEnabled: true},
 	// Rust (codex-rs/features/src/lib.rs #60039): defer optional stdio server
 	// startup in regular chats when a warm tool catalog already covers them.
-	{Key: "mcp_lazy_stdio_startup", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	{Key: "mcp_lazy_stdio_startup", Stage: StageStable, DefaultEnabled: true},
 	// Rust (codex-rs/features/src/lib.rs eb680c0558 #44318): hosted Codex Apps
 	// get an independent MCP protocol opt-in.
 	{Key: "codex_apps_mcp_2026_07_28", Stage: StageUnderDevelopment, DefaultEnabled: false},
@@ -217,19 +256,19 @@ var Registry = []Spec{
 	// world-state entries by default; promoted to stable and enabled by
 	// default.
 	{Key: "deferred_tool_world_state", Stage: StageStable, DefaultEnabled: true},
-	// Rust (codex-rs/features/src/lib.rs #59633): expose retained command
-	// sessions in incremental world state (under development, disabled).
-	{Key: "command_sessions_world_state", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	// Rust #65680: list only namespace names in the deferred tools hint, inside
+	// a 1 KiB budget instead of the 4 KiB descriptions hint.
+	{Key: "omit_tool_namespace_descriptions", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	// Rust #65746: retained command sessions are published by default, but the
+	// world-state updates can be disabled independently of unified exec.
+	{Key: "command_sessions_world_state", Stage: StageStable, DefaultEnabled: true},
 	// Rust (codex-rs/features/src/lib.rs #50464): track top-level tool
 	// definitions in world state and emit incremental context updates.
-	// Rust #59633: publish retained unified-exec sessions through incremental
-	// world state so a dropped command handle stays discoverable. Under
-	// development and off by default.
-	{Key: "command_sessions_world_state", Stage: StageUnderDevelopment},
 	{Key: "incremental_tools", Stage: StageStable, DefaultEnabled: true},
-	// Rust #59832: publish incremental tool declarations on regular Amazon
-	// Bedrock Responses requests, independently of the Responses Lite flag.
-	{Key: "incremental_tools_legacy", Stage: StageStable, DefaultEnabled: false},
+	// Rust #59832/#61426: publish incremental tool declarations on regular Amazon
+	// Bedrock Responses requests by default, independently of the Responses Lite
+	// flag; `incremental_tools_legacy = false` still opts out.
+	{Key: "incremental_tools_legacy", Stage: StageStable, DefaultEnabled: true},
 	// Rust #60848: the same declarations on regular Google Cloud Vertex AI
 	// Responses requests ship enabled by default and toggle separately from
 	// the Bedrock flag.
@@ -255,6 +294,10 @@ var Registry = []Spec{
 	{Key: "tool_suggest", Stage: StageStable, DefaultEnabled: true},
 	{Key: "recommended_plugins", Stage: StageStable, DefaultEnabled: false},
 	{Key: "plugins", Stage: StageStable, DefaultEnabled: true},
+	// Rust #65371: clients use `pets` to decide whether to offer pets at all;
+	// custom pet creation additionally requires `pets_creation`.
+	{Key: "pets", Stage: StageStable, DefaultEnabled: true},
+	{Key: "pets_creation", Stage: StageStable, DefaultEnabled: true},
 	{Key: "simplified_selection_hints", Stage: StageUnderDevelopment},
 	{Key: "powershell_shell_version", Stage: StageUnderDevelopment},
 	{Key: "executor_capability_discovery", Stage: StageUnderDevelopment},
@@ -263,6 +306,9 @@ var Registry = []Spec{
 	{Key: "in_app_chat", Stage: StageStable, DefaultEnabled: true},
 	{Key: "in_app_dictation", Stage: StageStable, DefaultEnabled: true},
 	{Key: "in_app_updates", Stage: StageStable, DefaultEnabled: true},
+	// Rust #62690: allow automatic and explicit daemon updates. A managed
+	// requirements-only gate; user config cannot set it.
+	{Key: "daemon_updates", Stage: StageStable, DefaultEnabled: true},
 	{Key: "browser_use", Stage: StageStable, DefaultEnabled: true},
 	{Key: "browser_use_full_cdp_access", Stage: StageStable, DefaultEnabled: true},
 	{Key: "browser_use_external", Stage: StageStable, DefaultEnabled: true},
@@ -282,14 +328,20 @@ var Registry = []Spec{
 	{Key: "image_generation_animation", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	{Key: "view_image", Stage: StageStable, DefaultEnabled: true},
 	{Key: "image_resize_notice", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	{Key: "safe_image_decoder", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	// Rust #61394: prepare fresh function and custom tool audio through this
+	// host's attachment store before persistence. Disabled by default.
+	{Key: "file_backed_tool_audio", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	// Rust #59282: unified image preparation is stable and enabled by default
 	// for models that support original image detail or Responses Lite.
 	{Key: "unified_image_budget", Stage: StageStable, DefaultEnabled: true},
 	{Key: "resize_all_images", Stage: StageRemoved, DefaultEnabled: true},
 	{Key: "item_ids", Stage: StageRemoved, DefaultEnabled: true},
-	{Key: "concurrent_reasoning_summaries", Stage: StageUnderDevelopment},
+	{Key: "concurrent_reasoning_summaries", Stage: StageStable, DefaultEnabled: true},
 	{Key: "skill_mcp_dependency_install", Stage: StageStable, DefaultEnabled: true},
-	{Key: "skill_search", Stage: StageStable, DefaultEnabled: true},
+	// Rust #63993 removed the shadow skill-ranking experiment but keeps
+	// skill_search as an ignored compatibility key.
+	{Key: "skill_search", Stage: StageRemoved, DefaultEnabled: false},
 	{Key: "skill_env_var_dependency_prompt", Stage: StageRemoved},
 	{Key: "mentions_v2", Stage: StageStable, DefaultEnabled: true},
 	{Key: "steer", Stage: StageRemoved, DefaultEnabled: true},
@@ -305,6 +357,9 @@ var Registry = []Spec{
 	// free-form send_message_to_user_async tool without model catalog support.
 	{Key: "send_message_to_user_async", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	{Key: "guardian_approval", Stage: StageStable, DefaultEnabled: true},
+	// Rust #66512: capture speech from local recordings for automatic approval
+	// reviews. Under development and off by default.
+	{Key: "guardian_audio_transcription", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	// Rust (codex-rs/features/src/lib.rs #59238): include standalone
 	// additional-context tool outputs in Guardian review history.
 	{Key: "guardian_include_additional_context", Stage: StageStable, DefaultEnabled: true},
@@ -335,6 +390,9 @@ var Registry = []Spec{
 	// Rust (codex-rs/features/src/lib.rs #56459): enable Guardian V3
 	// integrations. Under development and off by default.
 	{Key: "guardianv3", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	// Rust #63949: opt-in shadow intake for Guardian V3. Under development and
+	// off by default.
+	{Key: "guardianv3.shadow_enabled", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	{Key: "goals", Stage: StageStable, DefaultEnabled: true},
 	{Key: "token_budget", Stage: StageUnderDevelopment},
 	{Key: "rollout_budget", Stage: StageUnderDevelopment},
@@ -343,6 +401,12 @@ var Registry = []Spec{
 	// default (#56163).
 	{Key: "reasoning_effort_override", Stage: StageStable, DefaultEnabled: true},
 	{Key: "current_time_reminder", Stage: StageUnderDevelopment},
+	// Rust (codex-rs/features/src/lib.rs #66580): make the current-time tool
+	// discoverable on demand in Code Mode instead of listing it up front.
+	{Key: "defer_current_time_tool", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	// Rust (codex-rs/features/src/lib.rs #61897): compute the model-visible
+	// environment date in UTC and render it as <current_date_utc>.
+	{Key: "utc_environment_date", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	// Rust (codex-rs/features/src/lib.rs #45825): report failed clock reads to
 	// the model without failing the turn.
 	{Key: "nonfatal_clock_read_errors", Stage: StageUnderDevelopment, DefaultEnabled: false},
@@ -402,23 +466,41 @@ var Registry = []Spec{
 	// user-message format.
 	{Key: "untrusted_as_tool_output", Stage: StageStable, DefaultEnabled: true},
 	{Key: "code_mode_prewarm", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	// Rust (codex-rs/features/src/lib.rs #61959): warm the persisted history,
+	// including its file images, before the first generation on cold resume.
+	// Under development and disabled by default.
+	{Key: "restored_history_prewarm", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	{Key: "skip_host_skill_discovery", Stage: StageUnderDevelopment, DefaultEnabled: false},
-	// Rust (codex-rs/features/src/lib.rs #57500/#57262): omit descriptions from
-	// model-visible skill catalogs, and publish incremental skill catalogs.
-	{Key: "omit_skill_descriptions", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	// Rust #65812: model-visible skill catalogs omit descriptions by default;
+	// users can opt back in with features.omit_skill_descriptions = false.
+	{Key: "omit_skill_descriptions", Stage: StageStable, DefaultEnabled: true},
+	// Rust #65791: shorten reconstructible host skill locators to their root
+	// alias. Under development and disabled by default.
+	{Key: "compress_skill_paths", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	{Key: "skill_catalog_deltas", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	// Rust #65757: native goal tools are discovered through tool_search when
+	// the active model and tool policy support it.
+	{Key: "defer_goal_tools", Stage: StageStable, DefaultEnabled: true},
 	{Key: "in_app_local_automation", Stage: StageStable, DefaultEnabled: true},
 	// Rust (codex-rs/features/src/lib.rs #56033): the Bedrock setup wizard is
 	// stable and enabled by default for eligible onboarding; users can still
 	// opt out with features.bedrock_setup_wizard = false.
 	{Key: "bedrock_setup_wizard", Stage: StageStable, DefaultEnabled: true},
-	// Rust #57857 (codex-rs/features/src/lib.rs): the Google Cloud Vertex AI
-	// setup wizard is stable but disabled by default; users opt in with
-	// features.gcp_setup_wizard = true.
-	{Key: "gcp_setup_wizard", Stage: StageStable, DefaultEnabled: false},
-	// Rust #57970 (codex-rs/features/src/lib.rs): the shared UI tree renderer for
-	// the status line is under development and disabled by default.
-	{Key: "tui_extensions_statusline", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	// Rust #64795 (codex-rs/features/src/lib.rs): the Google Cloud Vertex AI
+	// setup wizard is stable and enabled by default for eligible onboarding;
+	// users can still opt out with features.gcp_setup_wizard = false.
+	{Key: "gcp_setup_wizard", Stage: StageStable, DefaultEnabled: true},
+	// Rust #60027 (codex-rs/features/src/lib.rs): enables experimental MCP
+	// status line providers. Configured status lines and their picker previews
+	// always stay on the native renderer, so this flag no longer changes them.
+	// Rust #62387 exposes it from /experimental as "Custom status line".
+	{
+		Key:                         "tui_extensions_statusline",
+		Stage:                       StageExperimental,
+		ExperimentalName:            "Custom status line",
+		ExperimentalMenuDescription: "Restart the TUI, then use /statusline.",
+		ExperimentalAnnouncement:    "",
+	},
 	{Key: "step_model_switching", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	// Rust (codex-rs/features/src/lib.rs 307ce6cda9): write_stdin_approval
 	// added; compaction_image_budget promoted to stable/default-on (sync28).
@@ -452,6 +534,14 @@ var Registry = []Spec{
 	// Rust (codex-rs/features/src/lib.rs 4d15794336 #51209): ranked tool
 	// discovery for JavaScript code mode.
 	{Key: "code_mode_tool_search", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	// Rust (codex-rs/features/src/lib.rs 96681d86f0 #63540): omit an MCP
+	// text fallback that duplicates structuredContent when Code Mode prints
+	// the original result. Under development and off by default.
+	{Key: "code_mode_mcp_result_dedup", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	// Rust (codex-rs/features/src/lib.rs 8e757686c1 #63594): let code mode
+	// discover the image generation tool through ALL_TOOLS while the initial
+	// model request omits its definition. Under development and off by default.
+	{Key: "defer_image_generation", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	// Rust (codex-rs/features/src/lib.rs 58ae3ba611 #50687): keep third-party
 	// tools deferred in strict Code Mode Only.
 	{Key: "code_mode_only_strict_3p_tools", Stage: StageUnderDevelopment, DefaultEnabled: false},
@@ -464,9 +554,16 @@ var Registry = []Spec{
 	// Rust (codex-rs/features/src/lib.rs 7c35e1551f #49406): explicit cyber
 	// access programs with OpenAI API keys.
 	{Key: "api_key_cyber_access_programs", Stage: StageStable, DefaultEnabled: true},
-	// Rust (codex-rs/features/src/lib.rs 2e5fea64ee #49560): opt-in model
-	// catalog in multi-agent context.
-	{Key: "model_catalog_in_context", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	// Rust (codex-rs/features/src/lib.rs 2e5fea64ee #49560): model catalog in
+	// multi-agent context. Rust b19ad2ae45 (#66478) made this stable and on by
+	// default together with the two keys below.
+	{Key: "model_catalog_in_context", Stage: StageStable, DefaultEnabled: true},
+	// Rust (codex-rs/features/src/lib.rs b19ad2ae45 #66478): let the model call
+	// `list_agent_models` instead of reading the catalog from the prompt.
+	{Key: "model_catalog_lookup", Stage: StageStable, DefaultEnabled: true},
+	// Rust (codex-rs/features/src/lib.rs b19ad2ae45 #66478): keep the full
+	// catalog out of the prompt world state now that lookup is the default.
+	{Key: "hide_model_catalog_in_context", Stage: StageStable, DefaultEnabled: true},
 	// Rust (codex-rs/features/src/lib.rs 3bbf8ec3a1 #49784): requirements gate
 	// for the browser annotation API.
 	{Key: "browser_annotation_api", Stage: StageStable, DefaultEnabled: true},
@@ -479,6 +576,13 @@ var Registry = []Spec{
 	// Rust (codex-rs/features/src/lib.rs a5ef02e561 #57441): preserve native
 	// MAv2 tool calls in synchronous Guardian history.
 	{Key: "guardian_native_multi_agent_history", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	// Rust #63649: frame pending native agent tool calls as Guardian actions.
+	// The Go Guardian carrier already implements the behavior; retain the
+	// under-development, default-off configuration key for surface parity.
+	{Key: "guardian_native_action_framing", Stage: StageRemoved},
+	// Rust (codex-rs/features/src/lib.rs 59ac39addb): pass nested approval
+	// context to Guardian reviews.
+	{Key: "guardian_nested_approval_context", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	// Rust (codex-rs/features/src/lib.rs 41ed72c32b #49036): opt-in
 	// conversation history retrieval for Guardian reviews.
 	{Key: "guardian_conversation_history_tools", Stage: StageUnderDevelopment, DefaultEnabled: false},
@@ -497,10 +601,16 @@ var Registry = []Spec{
 	{Key: "async_compaction", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	// Rust #59598: restrict background compaction to root sessions.
 	{Key: "async_compaction_root_only", Stage: StageUnderDevelopment, DefaultEnabled: false},
-	// Rust #59973 (247934cfe5): gRPC over stdio is the default transport for the
-	// process-owned code-mode host; stdio stays reachable through an explicit
-	// `features.code_mode_host_grpc = false` opt-out.
-	{Key: "code_mode_host_grpc", Stage: StageStable, DefaultEnabled: true},
+	// Rust #62271 (29cb67623c): local realtime frame history is gated on
+	// paginated storage and stays off until that path is enabled.
+	{Key: "realtime_frames_local", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	// Rust #62690 (0f3a4756f9): administrators can turn Codex daemon updates
+	// off; the setting is on by default.
+	{Key: "daemon_updates", Stage: StageStable, DefaultEnabled: true},
+	// Rust #62476 (336dc645fb) removed the legacy framed stdio protocol: every
+	// process-owned code-mode host connection now uses gRPC over stdio, and this
+	// setting is deprecated and ignored.
+	{Key: "code_mode_host_grpc", Stage: StageRemoved, DefaultEnabled: false},
 	// Rust (codex-rs/features/src/lib.rs #58159): let the process-owned
 	// code-mode host apply output budgets before sending results to Core.
 	// Rust #59973 (247934cfe5): the host applies its own output budget before
@@ -515,10 +625,10 @@ var Registry = []Spec{
 	// is stable and on by default.
 	{Key: "retain_client_tool_outputs", Stage: StageStable, DefaultEnabled: true},
 	{Key: "subagent_default_context_limits", Stage: StageUnderDevelopment, DefaultEnabled: false},
-	// Rust (codex-rs/features/src/lib.rs 2497eab251 #60009): the TUI sign-in
-	// wizard that creates and selects custom gateway providers. Stable and
-	// off by default, matching the Rust spec.
-	{Key: "gateway_setup_wizard", Stage: StageStable, DefaultEnabled: false},
+	// Rust #64791 (codex-rs/features/src/lib.rs): the TUI sign-in wizard that
+	// creates and selects custom gateway providers is stable and enabled by
+	// default; users can still opt out with features.gateway_setup_wizard = false.
+	{Key: "gateway_setup_wizard", Stage: StageStable, DefaultEnabled: true},
 }
 
 func preventIdleSleepStage() Stage {

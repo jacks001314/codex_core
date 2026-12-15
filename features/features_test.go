@@ -20,6 +20,22 @@ func TestKnownFeature(t *testing.T) {
 	}
 }
 
+// TestPetsFeaturesRegisteredLikeRust pins Rust #65371: `pets` and
+// `pets_creation` are stable features enabled by default.
+func TestPetsFeaturesRegisteredLikeRust(t *testing.T) {
+	for _, key := range []string{"pets", "pets_creation"} {
+		if !Known(key) {
+			t.Fatalf("%s should be known", key)
+		}
+		if got := StageFor(key); got != StageStable {
+			t.Fatalf("StageFor(%s) = %q, want %q", key, got, StageStable)
+		}
+		if !Defaults()[key] {
+			t.Fatalf("%s default = false, want true", key)
+		}
+	}
+}
+
 // TestGuardianV3FeatureRegisteredLikeRust pins Rust #56459: guardianv3 is an
 // under-development, default-disabled feature.
 func TestGuardianV3FeatureRegisteredLikeRust(t *testing.T) {
@@ -32,6 +48,43 @@ func TestGuardianV3FeatureRegisteredLikeRust(t *testing.T) {
 	}
 	if Defaults()[key] {
 		t.Fatalf("%s default = true, want false", key)
+	}
+}
+
+// TestGuardianV3ShadowFeatureRegisteredLikeRust pins Rust #63949: Guardian V3
+// shadow intake is an under-development, default-disabled feature.
+func TestGuardianV3ShadowFeatureRegisteredLikeRust(t *testing.T) {
+	const key = "guardianv3.shadow_enabled"
+	if !Known(key) {
+		t.Fatalf("%s should be known", key)
+	}
+	if got := StageFor(key); got != StageUnderDevelopment {
+		t.Fatalf("StageFor(%s) = %q, want %q", key, got, StageUnderDevelopment)
+	}
+	if Defaults()[key] {
+		t.Fatalf("%s default = true, want false", key)
+	}
+}
+
+// TestSkillSearchRemovedCompatibilityLikeRust pins Rust #63993: the shadow
+// ranking experiment was removed, while both true and false skill_search
+// overrides remain accepted as ignored compatibility settings.
+func TestSkillSearchRemovedCompatibilityLikeRust(t *testing.T) {
+	const key = "skill_search"
+	if !Known(key) {
+		t.Fatalf("%s must stay a known removed compatibility flag", key)
+	}
+	if got := StageFor(key); got != StageRemoved {
+		t.Fatalf("StageFor(%s) = %q, want %q", key, got, StageRemoved)
+	}
+	if Defaults()[key] {
+		t.Fatalf("%s default = true, want false", key)
+	}
+	for _, enabled := range []bool{false, true} {
+		settings, usages := ResolveSettings(map[string]any{key: enabled})
+		if len(settings) != 0 || len(usages) != 0 {
+			t.Fatalf("ResolveSettings(%s=%v) = settings %#v usages %#v, want ignored", key, enabled, settings, usages)
+		}
 	}
 }
 
@@ -77,6 +130,23 @@ func TestAnalyticsPlanHistoryExperimentalLikeRust(t *testing.T) {
 	}
 	if spec.DefaultEnabled || Defaults()[key] {
 		t.Fatalf("%s must stay disabled by default", key)
+	}
+}
+
+func TestStatsigGatesFeatureIsOptInLikeRust(t *testing.T) {
+	const key = "statsig_gates"
+	var spec Spec
+	for _, candidate := range Registry {
+		if candidate.Key == key {
+			spec = candidate
+			break
+		}
+	}
+	if spec.Key == "" {
+		t.Fatalf("feature %q is not registered", key)
+	}
+	if spec.Stage != StageUnderDevelopment || spec.DefaultEnabled {
+		t.Fatalf("feature %q = %#v, want under-development and disabled", key, spec)
 	}
 }
 
@@ -566,5 +636,30 @@ func TestUnifiedImageBudgetIsStableAndOnByDefaultLikeRust(t *testing.T) {
 	settings, _ := ResolveSettings(map[string]any{key: false})
 	if enabled, ok := settings[key]; !ok || enabled {
 		t.Fatalf("ResolveSettings(%s=false) = %#v, want explicit false", key, settings)
+	}
+}
+
+// TestDeferredGoalAndSkillCatalogDefaultsLikeRust mirrors Rust #65757 and
+// #65812: both model-facing catalog reductions are stable and on by default,
+// while explicit false values still opt out.
+func TestDeferredGoalAndSkillCatalogDefaultsLikeRust(t *testing.T) {
+	for _, key := range []string{"defer_goal_tools", "omit_skill_descriptions"} {
+		var spec *Spec
+		for index := range Registry {
+			if Registry[index].Key == key {
+				spec = &Registry[index]
+				break
+			}
+		}
+		if spec == nil || spec.Stage != StageStable || !spec.DefaultEnabled {
+			t.Fatalf("%s spec = %#v, want stable and enabled by default", key, spec)
+		}
+		if !Enabled(Defaults(), key) {
+			t.Fatalf("%s is disabled by default", key)
+		}
+		settings, _ := ResolveSettings(map[string]any{key: false})
+		if enabled, ok := settings[key]; !ok || enabled {
+			t.Fatalf("ResolveSettings(%s=false) = %#v, want explicit false", key, settings)
+		}
 	}
 }

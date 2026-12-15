@@ -1,0 +1,29 @@
+{
+  "name": "fault-tool-handler-error",
+  "commit": "4dc51e5a",
+  "started_at": "2026-10-29T17:13:26.7766856+08:00",
+  "ended_at": "2026-10-29T17:13:26.7766856+08:00",
+  "env": {
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows"
+  },
+  "checks": [
+    {
+      "name": "fault.tool.error.fatal_is_diagnosable",
+      "passed": true,
+      "detail": "err=probe failed: exit status 2"
+    },
+    {
+      "name": "fault.tool.error.responds_to_model",
+      "passed": true,
+      "detail": "err=\u003cnil\u003e results=1 text=\"probe failed: exit status 2\""
+    },
+    {
+      "name": "fault.tool.error.next_call_works",
+      "passed": true,
+      "detail": "err=\u003cnil\u003e results=1"
+    }
+  ],
+  "passed": true
+}

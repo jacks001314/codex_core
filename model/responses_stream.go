@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -30,6 +31,10 @@ import (
 // provider becomes reachable again.
 const initialConnectionRetryDelay = 5 * time.Second
 const maxConnectionRetryDelay = 60 * time.Second
+
+// responsesLongRetryWait is Rust #65572's LONG_RETRY_WAIT: a first WebSocket
+// reconnect notice is withheld unless the server directed at least this long.
+const responsesLongRetryWait = 10 * time.Second
 
 type ResponsesStreamEventKind string
 
@@ -70,11 +75,15 @@ type ResponsesStreamEvent struct {
 	RetryDelay      time.Duration
 	RetryHTTPStatus *uint16
 	RetryStatus     string
-	ResponseID      string
-	RequestID       string
-	Model           string
-	TurnState       string
-	ModelsETag      string
+	// RetryServerOverloaded reports a long first WebSocket retry whose error is
+	// a typed server overload, which the notice preserves instead of reporting a
+	// generic stream disconnect (Rust #65572).
+	RetryServerOverloaded bool
+	ResponseID            string
+	RequestID             string
+	Model                 string
+	TurnState             string
+	ModelsETag            string
 	// RoutingAffinity is the handshake pin of the connection that produced
 	// this event. It never leaves the transport: RuntimeRouter keeps it beside
 	// the parent response id for Guardian routing only (Rust #57710).
@@ -128,6 +137,65 @@ func terminalProviderStreamError(data []byte) (*codexapi.APIError, bool) {
 	return nil, false
 }
 
+// streamErrorEvent classifies a standalone SSE `error` event like Rust's
+// `parse_error_event` (Rust #62356/#62354): recognized terminal provider and
+// policy codes end the stream immediately, while unknown notifications stay
+// non-terminal. Errors nested in `response.failed` use responseFailedError.
+func streamErrorEvent(data []byte) error {
+	if apiErr, ok := terminalProviderStreamError(data); ok {
+		return apiErr
+	}
+	var payload struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return nil
+	}
+	rawError := bytes.TrimSpace(payload.Error)
+	if len(rawError) == 0 || string(rawError) == "null" {
+		return nil
+	}
+	var body responsesFailedErrorBody
+	if err := json.Unmarshal(rawError, &body); err != nil || body.Code == nil {
+		return nil
+	}
+	switch strings.TrimSpace(*body.Code) {
+	case "insufficient_quota", "credit_balance_exhausted",
+		"usage_not_included", "invalid_prompt",
+		"misalignment_policy_violation", "cyber_policy", "bio_policy",
+		"api_key_spend_limit_exceeded", "organization_spend_limit_exceeded",
+		"project_spend_limit_exceeded", "policy_capacity_unavailable",
+		"server_is_overloaded":
+	default:
+		return nil
+	}
+	wrapped := append([]byte(`{"response":{"error":`), rawError...)
+	wrapped = append(wrapped, []byte(`}}`)...)
+	return responseFailedError(wrapped)
+}
+
+// spendLimitError classifies Rust #62329's scoped spend-limit provider codes.
+// A statusless streamed error or HTTP 429 is terminal; another status keeps the
+// caller's generic classification.
+func spendLimitError(code string, status int) *codexapi.APIError {
+	var kind codexapi.APIErrorKind
+	var message string
+	switch code {
+	case "api_key_spend_limit_exceeded":
+		kind, message = codexapi.ErrorAPIKeySpendLimitExceeded, "Your API key has reached its spend limit."
+	case "project_spend_limit_exceeded":
+		kind, message = codexapi.ErrorProjectSpendLimitExceeded, "Your API project has reached its spend limit."
+	case "organization_spend_limit_exceeded":
+		kind, message = codexapi.ErrorOrganizationSpendLimitExceeded, "Your API organization has reached its spend limit."
+	default:
+		return nil
+	}
+	if status != 0 && status != http.StatusTooManyRequests {
+		return nil
+	}
+	return &codexapi.APIError{Kind: kind, Status: status, Message: message}
+}
+
 // terminalProviderError maps provider error codes that end a turn without
 // retries, preserving the provider message and any eligible HTTP status.
 // Status 0 means the error arrived streamed, without a status.
@@ -150,6 +218,12 @@ func terminalProviderError(body *responsesAgentAPIErrorBody, status int) *codexa
 		return &codexapi.APIError{Kind: codexapi.ErrorInvalidAudioInput, Status: status, Message: message, AudioValidationCode: code}
 	}
 	switch code {
+	case "api_key_spend_limit_exceeded", "project_spend_limit_exceeded", "organization_spend_limit_exceeded":
+		// Rust #62329: scoped spend limits are terminal on a statusless
+		// streamed error or an HTTP 429 and name the exhausted scope.
+		if apiErr := spendLimitError(code, status); apiErr != nil {
+			return apiErr
+		}
 	case "budget_reached":
 		// Rust #59228: a provider budget stop is terminal for a statusless
 		// streamed error or an HTTP 400; retry advice and later completion
@@ -176,7 +250,15 @@ func terminalProviderError(body *responsesAgentAPIErrorBody, status int) *codexa
 		if message == "" {
 			message = "model_not_found"
 		}
-		return &codexapi.APIError{Kind: codexapi.ErrorModelNotFound, Status: status, Message: message}
+		// Rust #65356: a 400 whose body names a model outside the accessible
+		// catalog keeps that reason so turn analytics can separate it from other
+		// model-not-found failures.
+		apiErr := &codexapi.APIError{Kind: codexapi.ErrorModelNotFound, Status: status, Message: message}
+		if status == http.StatusBadRequest &&
+			strings.TrimSpace(body.Subreason) == string(codexapi.SubreasonModelNotInAccessibleCatalog) {
+			apiErr = apiErr.WithSubreason(codexapi.SubreasonModelNotInAccessibleCatalog)
+		}
+		return apiErr
 	case "inference_hook_denied":
 		// Rust #60511: a workspace inference-hook denial is terminal on a
 		// statusless streamed error or an HTTP 403 and keeps the provider
@@ -231,6 +313,17 @@ func terminalProviderError(body *responsesAgentAPIErrorBody, status int) *codexa
 			message = AccessProgramNotEnabledFallbackMessage
 		}
 		return &codexapi.APIError{Kind: codexapi.ErrorAccessProgramNotEnabled, Status: status, Message: message}
+	case "daybreak_red_strong_session_required":
+		// Rust #67964: the statusless streamed form is terminal here; an HTTP
+		// 403 keeps its response details in the API bridge.
+		if status != 0 {
+			return nil
+		}
+		message := strings.TrimSpace(body.Message)
+		if message == "" {
+			message = StrongSessionGuidance
+		}
+		return &codexapi.APIError{Kind: codexapi.ErrorStrongSessionRequired, Status: status, Message: message}
 	}
 	return nil
 }
@@ -307,6 +400,25 @@ type responsesSSEEvent struct {
 	Data  []byte
 }
 
+// responsesSSECompletedEvent reports whether a parsed frame carries the
+// terminal `response.completed` event. Providers that omit the SSE event name
+// put the type in the JSON payload instead.
+func responsesSSECompletedEvent(sse *responsesSSEEvent) bool {
+	if sse == nil {
+		return false
+	}
+	if strings.TrimSpace(sse.Event) == "response.completed" {
+		return true
+	}
+	var payload struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(sse.Data, &payload); err != nil {
+		return false
+	}
+	return strings.TrimSpace(payload.Type) == "response.completed"
+}
+
 var errResponsesStreamFailed = errors.New("response.failed event received")
 
 type responsesStreamAccumulator struct {
@@ -325,10 +437,36 @@ type responsesStreamAccumulator struct {
 	// headers: the HTTP response headers for a streamed response, or the JSON
 	// `headers` of each WebSocket event (Rust's `safety_buffering_for_event`).
 	safetyBufferingTreatment safetyBufferingTreatment
+	// normalizeCompletedOutputItem mirrors Rust #62095's provider hook, which
+	// runs on every completed output item before it enters model history.
+	normalizeCompletedOutputItem func(*AgentItem)
 }
 
 func newResponsesStreamAccumulator(request *AgentRequest) *responsesStreamAccumulator {
 	return &responsesStreamAccumulator{declaredCustomTools: declaredCustomResponseTools(request)}
+}
+
+// completedOutputItemNormalizer resolves Rust #62095's provider hook from the
+// provider identity Go threads through the stream parser. Providers without a
+// rewrite return nil so the hot path stays untouched.
+func completedOutputItemNormalizer(provider string) func(*AgentItem) {
+	if strings.TrimSpace(provider) == "" {
+		return nil
+	}
+	info := &ProviderInfo{Name: strings.TrimSpace(provider)}
+	if !info.IsAmazonBedrock() || info.IsAmazonBedrockRuntime() {
+		return nil
+	}
+	return func(item *AgentItem) {
+		NormalizeCompletedOutputItemForProvider(provider, item)
+	}
+}
+
+func (a *responsesStreamAccumulator) normalizeItem(item *AgentItem) {
+	if a == nil || a.normalizeCompletedOutputItem == nil {
+		return
+	}
+	a.normalizeCompletedOutputItem(item)
 }
 
 func (r *ResponsesAgentRunner) runStreaming(ctx context.Context, request *AgentRequest, apiRequest *responsesAgentRequest) (*AgentResponse, error) {
@@ -340,7 +478,16 @@ func (r *ResponsesAgentRunner) runStreaming(ctx context.Context, request *AgentR
 		fields["stream_attempt"] = attempt + 1
 		fields["stream_max_retries"] = maxRetries
 		responsesDiagnostic("sampling.start", fields)
+		// Rust #61562: each opened response stream pairs its own hooks, and
+		// #61587 keeps the request id stable while the attempt number rises.
+		attemptHooks := request.beginModelRequestAttempt(ctx, request.Model)
 		response, err := r.runStreamingOncePreemptible(ctx, request, apiRequest)
+		if hookErr := attemptHooks.finish(ctx, response, err); hookErr != nil && err == nil {
+			// Rust #61580: the provider attempt ended, so its unsuccessful
+			// accounting is terminal and is never retried.
+			response = nil
+			err = hookErr
+		}
 		if err != nil && errors.Is(err, errResponsesSamplingPreempted) {
 			// Rust #48141: a signaled step yields the request instead of
 			// consuming a retry, and the connection state is dropped so the
@@ -403,14 +550,22 @@ func (r *ResponsesAgentRunner) runStreaming(ctx context.Context, request *AgentR
 			delay = responsesRetryDelay(nil, attempt+1)
 		}
 		recordResponsesRetry("sampling", attempt+1, delay, "stream")
-		emitResponsesStreamEvent(combinedResponsesStreamHandler(r.StreamHandler, request.StreamHandler), &ResponsesStreamEvent{
-			Kind:            ResponsesStreamEventRetrying,
-			RetryAttempt:    attempt + 1,
-			RetryMax:        maxRetries,
-			RetryError:      err.Error(),
-			RetryDelay:      delay,
-			RetryHTTPStatus: responsesStreamErrorHTTPStatus(err),
-		})
+		// Rust #65572: the first WebSocket reconnect stays quiet so transient
+		// blips do not surface, unless the server directed a long wait that would
+		// otherwise look like a frozen turn.
+		firstWebsocketRetry := attempt == 0 && r.responsesWebSocketEnabled()
+		longFirstWait := firstWebsocketRetry && shouldReportFirstWebsocketRetry(err, delay)
+		if !firstWebsocketRetry || longFirstWait {
+			emitResponsesStreamEvent(combinedResponsesStreamHandler(r.StreamHandler, request.StreamHandler), &ResponsesStreamEvent{
+				Kind:                  ResponsesStreamEventRetrying,
+				RetryAttempt:          attempt + 1,
+				RetryMax:              maxRetries,
+				RetryError:            err.Error(),
+				RetryDelay:            delay,
+				RetryHTTPStatus:       responsesStreamErrorHTTPStatus(err),
+				RetryServerOverloaded: longFirstWait && responsesStreamErrorIsServerOverloaded(err),
+			})
+		}
 		if preempted, err := sleepWithContextPreemptible(ctx, request.Preempt, delay); err != nil {
 			return nil, err
 		} else if preempted {
@@ -441,6 +596,9 @@ func preemptedAgentResponse(request *AgentRequest) *AgentResponse {
 // runStreamingOncePreemptible mirrors Rust #48141's `try_run_sampling_request`:
 // the stream future is raced against the request's preemption signal, and a
 // preemption cancels the in-flight request so its transport is abandoned.
+// Rust #61958 adds one exception: when the stream already observed its
+// `response.completed` event, the step keeps that completion so its usage and
+// output are settled before the steer opens the follow-up request.
 func (r *ResponsesAgentRunner) runStreamingOncePreemptible(ctx context.Context, request *AgentRequest, apiRequest *responsesAgentRequest) (*AgentResponse, error) {
 	if request == nil || request.Preempt == nil {
 		return r.runStreamingOnce(ctx, request, apiRequest)
@@ -452,22 +610,61 @@ func (r *ResponsesAgentRunner) runStreamingOncePreemptible(ctx context.Context, 
 	}
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// The wrapper records whether the terminal event reached the consumer
+	// before the steer arrived; that completion owns a bill the turn must
+	// settle instead of discarding (Rust #61958).
+	clone := *request
+	var completed atomic.Bool
+	clone.completionObserved = func() { completed.Store(true) }
 	type outcome struct {
 		response *AgentResponse
 		err      error
 	}
 	done := make(chan outcome, 1)
 	go func() {
-		response, err := r.runStreamingOnce(streamCtx, request, apiRequest)
+		response, err := r.runStreamingOnce(streamCtx, &clone, apiRequest)
 		done <- outcome{response: response, err: err}
 	}()
+	// Rust biases this select toward the dropped consumer, so a steer that is
+	// already pending wins over a ready stream.
 	select {
-	case result := <-done:
-		return result.response, result.err
 	case <-request.Preempt:
 		cancel()
 		return nil, errResponsesSamplingPreempted
+	default:
 	}
+	select {
+	case result := <-done:
+		// The steer and the terminal event can become ready together; Rust's
+		// biased select prefers the dropped consumer, so a completion observed
+		// after the steer still yields a drained preemption.
+		markResponsePreemptedIfSteered(request.Preempt, result.response)
+		return result.response, result.err
+	case <-request.Preempt:
+		if completed.Load() {
+			result := <-done
+			markResponsePreemptedIfSteered(request.Preempt, result.response)
+			return result.response, result.err
+		}
+		cancel()
+		return nil, errResponsesSamplingPreempted
+	}
+}
+
+// markResponsePreemptedIfSteered keeps a response the stream already completed
+// when new user input interrupted the step: its bill and output are settled
+// and the turn continues from the queued input (Rust #61958).
+func markResponsePreemptedIfSteered(preempt <-chan struct{}, response *AgentResponse) {
+	if response == nil || preempt == nil {
+		return
+	}
+	select {
+	case <-preempt:
+	default:
+		return
+	}
+	response.Preempted = true
+	response.Drained = true
 }
 
 // sleepWithContextPreemptible waits for the retry backoff, reporting true when
@@ -495,6 +692,9 @@ func isResponsesConnectionFailure(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
 		err = urlErr.Err
@@ -513,12 +713,24 @@ func isResponsesConnectionFailure(err error) bool {
 				errors.Is(opErr.Err, syscall.ETIMEDOUT)
 		}
 	}
-	return errors.Is(err, syscall.ECONNREFUSED) ||
+	if errors.Is(err, syscall.ECONNREFUSED) ||
 		errors.Is(err, syscall.ECONNRESET) ||
 		errors.Is(err, syscall.EHOSTUNREACH) ||
 		errors.Is(err, syscall.ENETUNREACH) ||
 		errors.Is(err, syscall.ETIMEDOUT) ||
-		isTLSCertificateError(err)
+		isTLSCertificateError(err) {
+		return true
+	}
+	// A local Responses proxy may serialize a transport failure across a
+	// process boundary and return only its text. Preserve Rust's
+	// TransportError::Connection classification for the canonical Windows
+	// WSAECONNRESET message instead of spending the bounded stream budget and
+	// ending the turn. Keep this deliberately narrow so provider/application
+	// errors containing generic words such as "connection" do not retry
+	// forever.
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "existing connection was forcibly closed by the remote host") &&
+		(strings.Contains(message, "wsasend") || strings.Contains(message, "wsarecv"))
 }
 
 func isTLSCertificateError(err error) bool {
@@ -627,11 +839,99 @@ func (r *ResponsesAgentRunner) runStreamingOnce(ctx context.Context, request *Ag
 	if err != nil {
 		return nil, err
 	}
+	if responsesStreamChunked(httpResponse) {
+		// Rust #68027: response.completed can precede the HTTP/1.1 terminator.
+		// Consume a late [DONE] plus terminator so the socket returns to the pool.
+		drainResponsesStreamBody(httpResponse.Body)
+	}
 	return applyResponsesHeaderMetadata(response, httpResponse.Header), nil
+}
+
+const (
+	responsesFinalChunkTimeout = 100 * time.Millisecond
+	responsesFinalChunkLimit   = int64(len("data: [DONE]\r\n\r\n"))
+)
+
+// responsesStreamChunked reports whether HTTP/1.1 framed the response as
+// chunked, the only case where a late terminator can remain after completion.
+func responsesStreamChunked(response *http.Response) bool {
+	if response == nil {
+		return false
+	}
+	for _, encoding := range response.TransferEncoding {
+		if strings.EqualFold(strings.TrimSpace(encoding), "chunked") {
+			return true
+		}
+	}
+	return false
+}
+
+// drainResponsesStreamBody mirrors Rust #68027: after the event channel closes,
+// read at most one [DONE] marker's worth of late bytes and stop after 100 ms.
+// Bytes already buffered by the SSE parser were consumed from the connection
+// earlier, so only newly read body bytes count toward the limit. The caller's
+// deferred Close unblocks the read when the timeout wins.
+func drainResponsesStreamBody(body io.Reader) {
+	if body == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		remaining := responsesFinalChunkLimit
+		buffer := make([]byte, int(remaining+1))
+		for remaining >= 0 {
+			limit := int64(len(buffer))
+			if remaining+1 < limit {
+				limit = remaining + 1
+			}
+			read, err := body.Read(buffer[:limit])
+			if int64(read) > remaining {
+				return
+			}
+			remaining -= int64(read)
+			if err != nil || read == 0 {
+				return
+			}
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(responsesFinalChunkTimeout):
+	}
+}
+
+// shouldReportFirstWebsocketRetry mirrors Rust #65572's
+// `should_report_first_websocket_retry`: a first WebSocket reconnect is only
+// announced when the server directed a Retry-After wait of at least ten seconds
+// for a typed overload or an HTTP 429.
+func shouldReportFirstWebsocketRetry(err error, delay time.Duration) bool {
+	if _, ok := codexapi.RetryAfterInfo(err); !ok {
+		return false
+	}
+	if delay < responsesLongRetryWait {
+		return false
+	}
+	if responsesStreamErrorIsServerOverloaded(err) {
+		return true
+	}
+	status := responsesStreamErrorHTTPStatus(err)
+	return status != nil && *status == 429
+}
+
+// responsesStreamErrorIsServerOverloaded reports Rust's
+// `CodexErrorDetails::ServerOverloaded` classification.
+func responsesStreamErrorIsServerOverloaded(err error) bool {
+	var apiErr *codexapi.APIError
+	return errors.As(err, &apiErr) && apiErr.Kind == codexapi.ErrorServerOverloaded
 }
 
 func isRetryableResponsesStreamError(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, ErrUsageAccountingFailed) {
+		// Rust #61580: retrying inference cannot settle an accounting failure.
 		return false
 	}
 	if IsResponseIncompleteError(err) {
@@ -645,6 +945,12 @@ func isRetryableResponsesStreamError(err error) bool {
 		details := apiError.Details()
 		switch details.Kind {
 		case codexapi.ErrorRetryable:
+			// Rust #65356: a retry-limit carrier that reports the 429 it arrived
+			// with is CodexErr::RetryLimit, whose retry policy is server-directed
+			// rather than unconditional.
+			if details.Status == http.StatusTooManyRequests {
+				return retryAdvicePresent(err)
+			}
 			return true
 		case codexapi.ErrorServerOverloaded, codexapi.ErrorPolicyCapacityUnavailable:
 			// Rust #49441/#57452: `CodexErr::retry_delay` answers
@@ -658,6 +964,10 @@ func isRetryableResponsesStreamError(err error) bool {
 			// rate limits, so the stream retries them even without a 5xx status.
 			return true
 		case codexapi.ErrorContextWindowExceeded, codexapi.ErrorQuotaExceeded,
+			// Rust #62329: scoped spend limits never retry, even when the
+			// provider supplies Retry-After.
+			codexapi.ErrorAPIKeySpendLimitExceeded, codexapi.ErrorProjectSpendLimitExceeded,
+			codexapi.ErrorOrganizationSpendLimitExceeded,
 			codexapi.ErrorUsageNotIncluded, codexapi.ErrorSessionBudgetExceeded,
 			codexapi.ErrorInvalidRequest,
 			codexapi.ErrorInvalidPrompt, codexapi.ErrorInvalidAudioInput,
@@ -667,6 +977,7 @@ func isRetryableResponsesStreamError(err error) bool {
 			// access-program rejections and content-policy refusals are
 			// terminal, so the stream spends no retry on them.
 			codexapi.ErrorWorkspaceAccessDenied, codexapi.ErrorAccessProgramNotEnabled,
+			codexapi.ErrorStrongSessionRequired,
 			codexapi.ErrorContentPolicyViolation, codexapi.ErrorInferenceHookDenied:
 			return false
 		default:
@@ -737,6 +1048,7 @@ func parseResponsesStreamWithTreatment(ctx context.Context, reader io.Reader, re
 	}
 	accumulator := newResponsesStreamAccumulator(request)
 	accumulator.safetyBufferingTreatment = treatment
+	accumulator.normalizeCompletedOutputItem = completedOutputItemNormalizer(providerID)
 	parser := newResponsesSSEParser(reader)
 	// Rust's turn loop wraps the streamed events in `receiving_stream`, with one
 	// `handle_responses` (the per-event span record_responses names) and one
@@ -778,6 +1090,12 @@ func parseResponsesStreamWithTreatment(ctx context.Context, reader io.Reader, re
 			return nil, err
 		}
 		var streamedEvent *ResponsesStreamEvent
+		// Rust #61958: the producer marks the settlement as started as soon as
+		// it accepts the terminal event, before the consumer can observe the
+		// steer. Go reports the same point here.
+		if request != nil && request.completionObserved != nil && responsesSSECompletedEvent(sse) {
+			request.completionObserved()
+		}
 		done, err := accumulator.apply(sse, func(event *ResponsesStreamEvent) {
 			streamedEvent = event
 			if handler != nil {
@@ -1337,11 +1655,9 @@ func (a *responsesStreamAccumulator) apply(sse *responsesSSEEvent, handler Respo
 	}
 	switch rawType {
 	case "error":
-		// Rust #47967: a streamed `error` event whose code is
-		// `flex_unavailable` is a terminal Flex-capacity failure; it ends the
-		// turn without retries instead of being buffered as a generic stream
-		// error.
-		if apiErr, ok := terminalProviderStreamError(sse.Data); ok {
+		// Rust #47967/#62356: recognized error events end the turn as soon as
+		// they arrive instead of waiting for more output or a completion event.
+		if apiErr := streamErrorEvent(sse.Data); apiErr != nil {
 			return false, apiErr
 		}
 	case string(ResponsesStreamEventTimingMetrics):
@@ -1388,6 +1704,7 @@ func (a *responsesStreamAccumulator) apply(sse *responsesSSEEvent, handler Respo
 		}
 		a.applyToolInputDeltas(item)
 		a.releaseToolInputDeltas(item)
+		a.normalizeItem(item)
 		if item != nil {
 			a.recordAgentItem(item)
 		}
@@ -1485,6 +1802,7 @@ func (a *responsesStreamAccumulator) apply(sse *responsesSSEEvent, handler Respo
 		for i := range items {
 			a.applyToolInputDeltas(&items[i])
 			a.releaseToolInputDeltas(&items[i])
+			a.normalizeItem(&items[i])
 			a.recordAgentItem(&items[i])
 		}
 		usage, hasUsage := usageFromStreamEventData(sse.Data)
@@ -3069,7 +3387,11 @@ func responseFailedError(data []byte) error {
 			Status:  http.StatusBadRequest,
 			Message: message,
 		}
-	case "insufficient_quota", "credit_balance_exhausted", "organization_spend_limit_exceeded", "project_spend_limit_exceeded":
+	case "api_key_spend_limit_exceeded", "project_spend_limit_exceeded", "organization_spend_limit_exceeded":
+		// Rust #62329: failed responses carry the same scoped spend-limit
+		// classification as streamed error events.
+		return spendLimitError(code, 0)
+	case "insufficient_quota", "credit_balance_exhausted":
 		// Rust #45602: exhausted credit balances and spend limits are quota
 		// exhaustion, so they terminate without retries like insufficient_quota.
 		return &codexapi.APIError{Kind: codexapi.ErrorQuotaExceeded, Message: message}

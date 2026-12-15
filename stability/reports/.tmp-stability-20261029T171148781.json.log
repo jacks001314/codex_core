@@ -1,0 +1,29 @@
+{"Time":"2026-10-29T17:11:53.6688947+08:00","Action":"start","Package":"codex_go/stability/scenarios"}
+{"Time":"2026-10-29T17:11:53.7384768+08:00","Action":"output","Package":"codex_go/stability/scenarios","Output":"testing: warning: no tests to run\n"}
+{"Time":"2026-10-29T17:11:53.7389925+08:00","Action":"output","Package":"codex_go/stability/scenarios","Output":"PASS\n"}
+{"Time":"2026-10-29T17:11:53.7422564+08:00","Action":"output","Package":"codex_go/stability/scenarios","Output":"ok  \tcodex_go/stability/scenarios\t0.073s [no tests to run]\n"}
+{"Time":"2026-10-29T17:11:53.7422564+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Elapsed":0.073}
+{"Time":"2026-10-29T17:12:00.6943526+08:00","Action":"start","Package":"codex_go/tui/tea"}
+{"Time":"2026-10-29T17:12:00.8304327+08:00","Action":"run","Package":"codex_go/tui/tea","Test":"TestUIKeyLatency"}
+{"Time":"2026-10-29T17:12:00.8310491+08:00","Action":"output","Package":"codex_go/tui/tea","Test":"TestUIKeyLatency","Output":"=== RUN   TestUIKeyLatency\n"}
+{"Time":"2026-10-29T17:12:01.4942143+08:00","Action":"output","Package":"codex_go/tui/tea","Test":"TestUIKeyLatency","Output":"--- PASS: TestUIKeyLatency (0.66s)\n"}
+{"Time":"2026-10-29T17:12:01.4942143+08:00","Action":"pass","Package":"codex_go/tui/tea","Test":"TestUIKeyLatency","Elapsed":0.66}
+{"Time":"2026-10-29T17:12:01.4942143+08:00","Action":"run","Package":"codex_go/tui/tea","Test":"TestUIFrameRenderLargeTranscript"}
+{"Time":"2026-10-29T17:12:01.4942143+08:00","Action":"output","Package":"codex_go/tui/tea","Test":"TestUIFrameRenderLargeTranscript","Output":"=== RUN   TestUIFrameRenderLargeTranscript\n"}
+{"Time":"2026-10-29T17:12:03.2066669+08:00","Action":"output","Package":"codex_go/tui/tea","Test":"TestUIFrameRenderLargeTranscript","Output":"--- PASS: TestUIFrameRenderLargeTranscript (1.71s)\n"}
+{"Time":"2026-10-29T17:12:03.2073933+08:00","Action":"pass","Package":"codex_go/tui/tea","Test":"TestUIFrameRenderLargeTranscript","Elapsed":1.71}
+{"Time":"2026-10-29T17:12:03.2073933+08:00","Action":"run","Package":"codex_go/tui/tea","Test":"TestUIEventStorm"}
+{"Time":"2026-10-29T17:12:03.2073933+08:00","Action":"output","Package":"codex_go/tui/tea","Test":"TestUIEventStorm","Output":"=== RUN   TestUIEventStorm\n"}
+{"Time":"2026-10-29T17:12:04.3214119+08:00","Action":"output","Package":"codex_go/tui/tea","Test":"TestUIEventStorm","Output":"--- PASS: TestUIEventStorm (1.11s)\n"}
+{"Time":"2026-10-29T17:12:04.3214119+08:00","Action":"pass","Package":"codex_go/tui/tea","Test":"TestUIEventStorm","Elapsed":1.11}
+{"Time":"2026-10-29T17:12:04.3214119+08:00","Action":"run","Package":"codex_go/tui/tea","Test":"TestUIComposerLongDraft"}
+{"Time":"2026-10-29T17:12:04.3214119+08:00","Action":"output","Package":"codex_go/tui/tea","Test":"TestUIComposerLongDraft","Output":"=== RUN   TestUIComposerLongDraft\n"}
+{"Time":"2026-10-29T17:12:08.6042748+08:00","Action":"output","Package":"codex_go/tui/tea","Test":"TestUIComposerLongDraft","Output":"--- PASS: TestUIComposerLongDraft (4.28s)\n"}
+{"Time":"2026-10-29T17:12:08.6042748+08:00","Action":"pass","Package":"codex_go/tui/tea","Test":"TestUIComposerLongDraft","Elapsed":4.28}
+{"Time":"2026-10-29T17:12:08.6042748+08:00","Action":"run","Package":"codex_go/tui/tea","Test":"TestUIResizeStorm"}
+{"Time":"2026-10-29T17:12:08.6042748+08:00","Action":"output","Package":"codex_go/tui/tea","Test":"TestUIResizeStorm","Output":"=== RUN   TestUIResizeStorm\n"}
+{"Time":"2026-10-29T17:12:08.6300743+08:00","Action":"output","Package":"codex_go/tui/tea","Test":"TestUIResizeStorm","Output":"--- PASS: TestUIResizeStorm (0.03s)\n"}
+{"Time":"2026-10-29T17:12:08.6300743+08:00","Action":"pass","Package":"codex_go/tui/tea","Test":"TestUIResizeStorm","Elapsed":0.03}
+{"Time":"2026-10-29T17:12:08.6300743+08:00","Action":"output","Package":"codex_go/tui/tea","Output":"PASS\n"}
+{"Time":"2026-10-29T17:12:08.6353532+08:00","Action":"output","Package":"codex_go/tui/tea","Output":"ok  \tcodex_go/tui/tea\t7.941s\n"}
+{"Time":"2026-10-29T17:12:08.6353532+08:00","Action":"pass","Package":"codex_go/tui/tea","Elapsed":7.941}

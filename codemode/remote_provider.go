@@ -66,6 +66,13 @@ type remoteSessionProvider interface {
 	nextGeneration() uint64
 }
 
+// hostActivityRetainer keeps a provider-owned local host alive while a session
+// lease or an operation RPC is in flight (Rust #63537). Providers that do not
+// own a host process return no activity.
+type hostActivityRetainer interface {
+	retainHostActivity() func()
+}
+
 type remoteTransport interface {
 	Read(context.Context, any) (bool, error)
 	Write(context.Context, any) error
@@ -178,7 +185,8 @@ func connectRemoteTransportWithHandshake(ctx context.Context, transport remoteTr
 	// server-side truncation with hosts that support it.
 	bounded, _ := NewCapability(BoundedOutputCapability)
 	largeDelegateCapacity, _ := NewCapability(LargeDelegateCapacityCapability)
-	requested := []Capability{limits, yield, bounded, largeDelegateCapacity}
+	toolCatalog, _ := NewCapability(ToolCatalogCapability)
+	requested := []Capability{limits, yield, bounded, largeDelegateCapacity, toolCatalog}
 	if options != nil && strings.TrimSpace(options.websocketURL) != "" {
 		requested = append(requested, dual)
 	}
@@ -273,7 +281,13 @@ type remoteSession struct {
 	// outputTruncation is pinned by the first successful open and preserved
 	// across reconnects (Rust #58125).
 	outputTruncation OutputTruncation
-	closed           bool
+	// catalog is the session binding's tool-catalog revision cache (Rust
+	// #61846); a reconnect starts a fresh binding and resets it.
+	catalog *codeModeCatalogCache
+	closed  bool
+	// releaseHost drops the lease that keeps the provider's local host alive
+	// while this session is open (Rust #63537).
+	releaseHost func()
 }
 
 // NewSessionWithOptions mirrors Rust's create_session_with_options: the
@@ -303,6 +317,20 @@ func (s *remoteSession) serverOutputBudget(budget *int) *int {
 		return &clamped
 	}
 	return budget
+}
+
+// catalogCache returns the binding's catalog cache, creating it lazily for
+// sessions constructed without the provider constructor (Rust #61846).
+func (s *remoteSession) catalogCache() *codeModeCatalogCache {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.catalog == nil {
+		s.catalog = &codeModeCatalogCache{}
+	}
+	return s.catalog
 }
 
 const execRuntimeResetError = "The exec runtime was replaced. Stored values and running cells were lost. Prior external tool operations may have completed; inspect their results before retrying. You may continue with a fresh exec call."
@@ -348,18 +376,13 @@ func (s *remoteSession) existingConnection() (*remoteConnection, error) {
 	return s.openedOn, nil
 }
 
-func (s *remoteSession) Execute(ctx context.Context, request tool.CodeModeRemoteExecuteRequest, preempt *tool.YieldSignal) (tool.CodeModeRemoteResponse, error) {
-	generation, hadBinding := s.bindingGeneration()
-	connection, err := s.connection(ctx)
-	if err != nil {
-		return tool.CodeModeRemoteResponse{}, err
-	}
-	if err := s.ensureGeneration(generation, hadBinding); err != nil {
-		return tool.CodeModeRemoteResponse{}, err
-	}
-	actualGeneration, _ := s.bindingGeneration()
-	definitions := make([]ProtocolToolDefinition, 0, len(request.EnabledTools))
-	for _, definition := range request.EnabledTools {
+// protocolToolDefinitions maps the caller tools onto the wire shape. A
+// structured ALL_TOOLS entry carries its rendered TypeScript signature instead
+// of only its description, so the host can expose the typed global (Rust
+// #64939); the field is omitted when the caller rendered no signature.
+func protocolToolDefinitions(enabled []tool.CodeModeRemoteToolDefinition) []ProtocolToolDefinition {
+	definitions := make([]ProtocolToolDefinition, 0, len(enabled))
+	for _, definition := range enabled {
 		kind := ProtocolToolKindFunction
 		if definition.Kind == tool.PayloadCustom {
 			kind = ProtocolToolKindFreeform
@@ -369,27 +392,70 @@ func (s *remoteSession) Execute(ctx context.Context, request tool.CodeModeRemote
 			value := definition.ToolName.Namespace
 			namespace = &value
 		}
+		var signature *string
+		if definition.Signature != "" {
+			value := definition.Signature
+			signature = &value
+		}
 		definitions = append(definitions, ProtocolToolDefinition{
 			Name:                definition.Name,
 			ToolName:            ToolName{Name: definition.ToolName.Name, Namespace: namespace},
 			Description:         definition.Description,
 			Kind:                kind,
+			Signature:           signature,
 			InputSchema:         append(json.RawMessage(nil), definition.InputSchema...),
 			InputSchemaMaxBytes: definition.InputSchemaMaxBytes,
 			OutputSchema:        append(json.RawMessage(nil), definition.OutputSchema...),
 		})
 	}
+	return definitions
+}
+func (s *remoteSession) Execute(ctx context.Context, request tool.CodeModeRemoteExecuteRequest, preempt *tool.YieldSignal) (tool.CodeModeRemoteResponse, error) {
+	releaseActivity := s.holdHostActivity()
+	defer releaseActivity()
+	generation, hadBinding := s.bindingGeneration()
+	connection, err := s.connection(ctx)
+	if err != nil {
+		return tool.CodeModeRemoteResponse{}, err
+	}
+	if err := s.ensureGeneration(generation, hadBinding); err != nil {
+		return tool.CodeModeRemoteResponse{}, err
+	}
+	actualGeneration, _ := s.bindingGeneration()
+	definitions := protocolToolDefinitions(request.EnabledTools)
 	delegate := s.delegateForGeneration(actualGeneration)
-	response, err := connection.Execute(ctx, s.id, delegate, ExecuteRequest{
+	wireRequest := ExecuteRequest{
 		ToolCallID: request.ToolCallID, EnabledTools: definitions, Source: request.Source,
 		YieldTimeMS: request.YieldTimeMS, MaxOutputTokens: s.serverOutputBudget(request.MaxOutputTokens),
 		TraceContext: codeModeTraceContextFromContext(ctx),
-	}, preempt)
+	}
+	var admission *codeModeCatalogAdmission
+	if connection.capabilities.Contains(Capability(ToolCatalogCapability)) {
+		admission = s.catalogCache().prepare(definitions)
+	}
+	if admission != nil {
+		if admission.reusesCatalog() {
+			wireRequest.EnabledTools = nil
+		}
+		revision := admission.revision
+		wireRequest.CatalogRevision = &revision
+	}
+	response, err := connection.Execute(ctx, s.id, delegate, wireRequest, preempt)
+	if admission != nil {
+		if err == nil {
+			// Rust commits the client catalog only after admission succeeds.
+			admission.accept()
+		} else {
+			admission.abandon()
+		}
+	}
 	s.invalidateSessionOnNotFound(connection, err)
 	return publicRemoteResponseForGeneration(response, actualGeneration), err
 }
 
 func (s *remoteSession) Wait(ctx context.Context, cellID string, yieldTimeMS uint64, maxOutputTokens *int, preempt *tool.YieldSignal) (tool.CodeModeRemoteResponse, error) {
+	releaseActivity := s.holdHostActivity()
+	defer releaseActivity()
 	generation, hadBinding := s.bindingGeneration()
 	connection, err := s.connection(ctx)
 	if err != nil {
@@ -423,6 +489,8 @@ func (s *remoteSession) Wait(ctx context.Context, cellID string, yieldTimeMS uin
 }
 
 func (s *remoteSession) Terminate(ctx context.Context, cellID string, maxOutputTokens *int) (tool.CodeModeRemoteResponse, error) {
+	releaseActivity := s.holdHostActivity()
+	defer releaseActivity()
 	connection, err := s.existingConnection()
 	if err != nil {
 		return tool.CodeModeRemoteResponse{}, err
@@ -498,12 +566,16 @@ func (s *remoteSession) Close() error {
 	s.openedOn = nil
 	s.mu.Unlock()
 	if connection == nil {
+		s.detachHostLease()
 		return nil
 	}
 	connection.RemoveDelegate(s.id)
 	ctx, cancel := context.WithTimeout(context.Background(), WebSocketCloseTimeout)
 	defer cancel()
+	releaseActivity := s.holdHostActivity()
 	_, err := connection.Request(ctx, ShutdownSessionRequest(s.id))
+	releaseActivity()
+	s.detachHostLease()
 	return err
 }
 
@@ -615,6 +687,7 @@ func (s *remoteSession) admit(ctx context.Context) (*remoteConnection, error) {
 		return nil, fmt.Errorf("code mode session is shutting down")
 	}
 	s.openedOn = connection
+	s.catalog = &codeModeCatalogCache{}
 	s.outputTruncation = options.OutputTruncation
 	if s.outputTruncation == "" {
 		s.outputTruncation = OutputTruncationClient
@@ -622,7 +695,51 @@ func (s *remoteSession) admit(ctx context.Context) (*remoteConnection, error) {
 	s.generation = s.provider.nextGeneration()
 	s.mu.Unlock()
 	connection.SetDelegate(s.id, s.delegateForGeneration(s.generation))
+	s.attachHostLease()
 	return connection, nil
+}
+
+// attachHostLease holds the provider host open for this session and drops the
+// lease of a binding it replaced, so a reconnect cannot accumulate leases.
+func (s *remoteSession) attachHostLease() {
+	retainer, ok := s.provider.(hostActivityRetainer)
+	if !ok {
+		return
+	}
+	release := retainer.retainHostActivity()
+	s.mu.Lock()
+	previous := s.releaseHost
+	s.releaseHost = release
+	s.mu.Unlock()
+	if previous != nil {
+		previous()
+	}
+}
+
+// detachHostLease releases this session's host lease; the host may retire once
+// no other lease or operation RPC remains.
+func (s *remoteSession) detachHostLease() {
+	s.mu.Lock()
+	release := s.releaseHost
+	s.releaseHost = nil
+	s.mu.Unlock()
+	if release != nil {
+		release()
+	}
+}
+
+// holdHostActivity keeps the host alive for one operation RPC (Rust #63537),
+// so a session closing underneath a running execute/wait/terminate cannot
+// retire the process before its response arrives.
+func (s *remoteSession) holdHostActivity() func() {
+	if s == nil {
+		return func() {}
+	}
+	retainer, ok := s.provider.(hostActivityRetainer)
+	if !ok {
+		return func() {}
+	}
+	return retainer.retainHostActivity()
 }
 
 func publicRemoteResponseForGeneration(response RuntimeResponse, generation uint64) tool.CodeModeRemoteResponse {
@@ -635,17 +752,27 @@ func publicRemoteResponseForGeneration(response RuntimeResponse, generation uint
 	items := make([]map[string]any, 0, len(response.ContentItems))
 	for _, item := range response.ContentItems {
 		value := map[string]any{"type": item.Type}
-		if item.Text != "" {
+		if item.Type == "input_text" {
+			// Rust's InputText variant carries no skip_serializing_if, so an empty
+			// tool-output text stays on the wire as {"type":"input_text","text":""}.
+			// Omitting the field leaves a payload-less part: the provider answers
+			// the request with HTTP 200 and then closes the stream before
+			// response.completed, so the turn dies for a reason no event explains
+			// (sdktests command-empty-output).
 			value["text"] = item.Text
-		}
-		if item.ImageURL != "" {
-			value["image_url"] = item.ImageURL
-			if item.Detail != nil {
-				value["detail"] = string(*item.Detail)
+		} else {
+			if item.Text != "" {
+				value["text"] = item.Text
 			}
-		}
-		if item.AudioURL != "" {
-			value["audio_url"] = item.AudioURL
+			if item.ImageURL != "" {
+				value["image_url"] = item.ImageURL
+				if item.Detail != nil {
+					value["detail"] = string(*item.Detail)
+				}
+			}
+			if item.AudioURL != "" {
+				value["audio_url"] = item.AudioURL
+			}
 		}
 		items = append(items, value)
 	}
@@ -672,7 +799,7 @@ type codeModeGenerationDelegate struct {
 	generation uint64
 }
 
-func (d *codeModeGenerationDelegate) Invoke(ctx context.Context, call tool.CodeModeRemoteNestedCall) (json.RawMessage, error) {
+func (d *codeModeGenerationDelegate) Invoke(ctx context.Context, call tool.CodeModeRemoteNestedCall) (tool.CodeModeRemoteResult, error) {
 	call.CellID = publicCodeModeCellID(d.generation, call.CellID)
 	return d.delegate.Invoke(ctx, call)
 }
@@ -1063,6 +1190,10 @@ func (c *remoteConnection) readBulkLoop() {
 
 func (c *remoteConnection) handle(message HostToClient) {
 	switch message.Type {
+	case "heartbeat":
+		// Idle stream heartbeats are transport liveness markers. They must not
+		// admit callbacks or alter pending operation state.
+		return
 	case "operation/response":
 		c.mu.Lock()
 		pending := c.pending[message.ID]
@@ -1146,9 +1277,9 @@ func (c *remoteConnection) handleDelegate(message HostToClient) {
 		if call.ToolName.Namespace != nil {
 			name.Namespace = *call.ToolName.Namespace
 		}
-		var result json.RawMessage
+		var result tool.CodeModeRemoteResult
 		result, err = delegate.Invoke(ctx, tool.CodeModeRemoteNestedCall{CellID: call.CellID.String(), RuntimeToolCallID: call.RuntimeToolCallID, ToolName: name, Kind: kind, Input: call.Input})
-		response = ToolResultResponse(result)
+		response = ToolResultResponse(result.Value, result.Format)
 	case "notification/send":
 		err = delegate.Notify(ctx, message.Request.CallID, message.Request.CellID.String(), message.Request.Text)
 		response = NotificationDeliveredResponse()

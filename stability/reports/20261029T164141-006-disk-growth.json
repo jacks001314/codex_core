@@ -1,0 +1,50 @@
+{
+  "name": "disk-growth",
+  "commit": "34fcc28d",
+  "started_at": "2026-10-29T16:41:41.0066453+08:00",
+  "ended_at": "2026-10-29T16:41:41.10371+08:00",
+  "env": {
+    "elapsed": "88.028ms",
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows",
+    "payload_bytes": "1024",
+    "rollout": "C:\\Users\\huoga\\AppData\\Local\\Temp\\TestDiskGrowth1KTurns3685472144\\001\\sessions\\2026\\10\\29\\rollout-2026-10-29T00-00-00-thread-disk-growth.jsonl",
+    "turns": "1000"
+  },
+  "metrics": {
+    "disk.bytes_per_1k_turns": 4968795,
+    "disk.total_bytes": 4968795,
+    "disk.wal_bytes": 0
+  },
+  "disk": [
+    {
+      "at": "2026-10-29T16:41:41.1031955+08:00",
+      "root": "C:\\Users\\huoga\\AppData\\Local\\Temp\\TestDiskGrowth1KTurns3685472144\\001",
+      "total_bytes": 4968795,
+      "files": 1,
+      "wal_bytes": 0,
+      "shm_bytes": 0,
+      "temp_files": 0,
+      "temp_bytes": 0
+    }
+  ],
+  "checks": [
+    {
+      "name": "disk.bytes_per_1k_turns",
+      "passed": true,
+      "detail": "4968795 bytes/1k turns (budget 20971520) for 1000 turns"
+    },
+    {
+      "name": "disk.orphan_temp_files",
+      "passed": true,
+      "detail": "temp_files=0 budget=0"
+    },
+    {
+      "name": "disk.wal_bytes",
+      "passed": true,
+      "detail": "wal=0 budget=67108864"
+    }
+  ],
+  "passed": true
+}

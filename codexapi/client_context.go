@@ -1,21 +1,24 @@
 package codexapi
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
 )
 
 const (
-	ClientOpenAIBetaHeader                       = "OpenAI-Beta"
-	ClientCodexInstallationIDHeader              = "x-codex-installation-id"
-	ClientCodexRoutingHintHeader                 = "x-codex-routing-hint"
-	ClientCodexTurnStateHeader                   = "x-codex-turn-state"
-	ClientCodexTurnMetadataHeader                = "x-codex-turn-metadata"
-	ClientCodexParentThreadIDHeader              = "x-codex-parent-thread-id"
-	ClientCodexWindowIDHeader                    = "x-codex-window-id"
-	ClientCodexBetaFeaturesHeader                = "x-codex-beta-features"
+	ClientOpenAIBetaHeader          = "OpenAI-Beta"
+	ClientCodexInstallationIDHeader = "x-codex-installation-id"
+	ClientCodexRoutingHintHeader    = "x-codex-routing-hint"
+	ClientCodexTurnStateHeader      = "x-codex-turn-state"
+	ClientCodexTurnMetadataHeader   = "x-codex-turn-metadata"
+	ClientCodexParentThreadIDHeader = "x-codex-parent-thread-id"
+	ClientCodexWindowIDHeader       = "x-codex-window-id"
+	ClientCodexBetaFeaturesHeader   = "x-codex-beta-features"
+	ClientCodexExcludeHeader        = "x-codex-exclude"
+	// ClientCodexExcludeStreamFieldsHeader negotiates which Responses stream
+	// fields the server may omit (Rust #63461/#63479).
+	ClientCodexExcludeStreamFieldsHeader         = "x-codex-exclude-stream-fields"
 	ClientOpenAIMemgenRequestHeader              = "x-openai-memgen-request"
 	ClientOpenAISubagentHeader                   = "x-openai-subagent"
 	ClientResponsesAPIIncludeTimingMetricsHeader = "x-responsesapi-include-timing-metrics"
@@ -161,6 +164,26 @@ func NewClientMetadata(installationID string, sessionID string, threadID string,
 		Workspaces:     map[string]ClientWorkspaceMetadata{},
 		Extra:          map[string]string{},
 	}
+}
+
+// ApplyMemoryGitChangeObservation adds a Git-confirmed positive change
+// observation to an otherwise unknown memory workspace status (Rust #61939).
+// A completed full scan wins, and the observation only applies when its HEAD
+// matches the independently observed workspace HEAD.
+func (m *ClientMetadata) ApplyMemoryGitChangeObservation(repoRoot string, headCommitHash *string, hasChanges bool) {
+	if m == nil || m.RequestKind != ClientRequestMemory || !hasChanges || headCommitHash == nil {
+		return
+	}
+	workspace, ok := m.Workspaces[repoRoot]
+	if !ok || workspace.HasChanges != nil {
+		return
+	}
+	if workspace.LatestGitCommitHash != *headCommitHash {
+		return
+	}
+	observed := true
+	workspace.HasChanges = &observed
+	m.Workspaces[repoRoot] = workspace
 }
 
 func (m *ClientMetadata) HasTurnMetadata() bool {
@@ -335,11 +358,7 @@ func (m *ClientMetadata) TurnMetadataJSON() (string, bool) {
 	if value == nil {
 		return "", false
 	}
-	bytes, err := json.Marshal(value)
-	if err != nil {
-		return "", false
-	}
-	return string(bytes), true
+	return boundedTurnMetadataJSON(value)
 }
 
 func (m *ClientMetadata) ClientMetadata() map[string]string {
@@ -401,8 +420,7 @@ func clientCompatibilityTurnMetadataJSON(value map[string]any) (string, bool) {
 		return "", false
 	}
 	delete(value, CodeModeToolNamesKey)
-	bytes, err := json.Marshal(value)
-	return string(bytes), err == nil
+	return boundedTurnMetadataJSON(value)
 }
 
 func ClientFilterExtraMetadata(values map[string]string) map[string]string {

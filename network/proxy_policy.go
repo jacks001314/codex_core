@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"unicode"
 
 	"github.com/gobwas/glob"
 )
@@ -75,6 +76,17 @@ func IsNonPublicProxyIP(ip net.IP) bool {
 	}
 	ip4 := ip.To4()
 	if ip4 == nil {
+		if v6 := ip.To16(); v6 != nil {
+			// Rust #66295: the well-known NAT64 prefix routes to its embedded
+			// IPv4 destination, so it is classified by that address, and the
+			// local-use prefix 64:ff9b:1::/48 is never public.
+			if embedded := nat64EmbeddedIPv4(v6); embedded != nil {
+				return IsNonPublicProxyIP(embedded)
+			}
+			if v6[0] == 0x00 && v6[1] == 0x64 && v6[2] == 0xff && v6[3] == 0x9b && v6[4] == 0x00 && v6[5] == 0x01 {
+				return true
+			}
+		}
 		return len(ip) == net.IPv6len && (ip[0]&0xfe) == 0xfc
 	}
 	return ipv4InCIDR(ip4, [4]byte{0, 0, 0, 0}, 8) ||
@@ -131,6 +143,11 @@ type ProxyDomainPattern struct {
 // case folding (domain_matcher.rs:190-214).
 type ProxyDomainMatcher struct {
 	patterns []glob.Glob
+	// restrictedIPLiterals holds the canonical restriction key of every exact
+	// IP-literal pattern. Rust #66295 matches exact deny/review rules across
+	// IPv4, IPv4-mapped IPv6 and the well-known NAT64 prefix, while wildcards
+	// keep matching the route spelling itself.
+	restrictedIPLiterals map[string]struct{}
 }
 
 // proxyDomainByteMatcher is a glob.Glob over UTF-8 bytes for the wildcard subset
@@ -209,6 +226,12 @@ func CompileProxyDomainMatcher(patterns []string, rejectGlobalWildcard bool) (*P
 	seen := map[string]bool{}
 	for _, pattern := range patterns {
 		normalized := normalizeProxyConstraintPattern(pattern)
+		if key := canonicalProxyRestrictionLiteral(normalized); key != "" {
+			if matcher.restrictedIPLiterals == nil {
+				matcher.restrictedIPLiterals = map[string]struct{}{}
+			}
+			matcher.restrictedIPLiterals[key] = struct{}{}
+		}
 		parsed := ParseProxyDomainPattern(normalized)
 		if rejectGlobalWildcard && parsed.Domain == "*" {
 			return nil, fmt.Errorf("unsupported global wildcard domain pattern %q; use exact hosts or scoped wildcards like *.example.com or **.example.com", strings.TrimSpace(pattern))
@@ -242,6 +265,99 @@ func CompileProxyDomainMatcher(patterns []string, rejectGlobalWildcard bool) (*P
 	return matcher, nil
 }
 
+// RestrictsIP mirrors Rust's DomainPatternSet::restricts_ip (#66295): an exact
+// rule written for one spelling of an address restricts every spelling that
+// dials the same peer, including the well-known NAT64 prefix, while wildcards
+// only match the route spelling itself.
+func (m *ProxyDomainMatcher) RestrictsIP(ip net.IP) bool {
+	if m == nil || len(m.patterns) == 0 {
+		return false
+	}
+	if key := canonicalProxyRestrictionIP(ip); key != "" {
+		if _, ok := m.restrictedIPLiterals[key]; ok {
+			return true
+		}
+	}
+	for _, spelling := range proxyIPSpellings(proxyCanonicalRouteIP(ip)) {
+		if m.Match(spelling) {
+			return true
+		}
+	}
+	return false
+}
+
+// proxyCanonicalRouteIP is Rust's IpAddr::to_canonical: an IPv4-mapped IPv6
+// address becomes its IPv4 form, everything else keeps its route spelling.
+func proxyCanonicalRouteIP(ip net.IP) net.IP {
+	if ip == nil {
+		return nil
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4
+	}
+	return ip
+}
+
+// canonicalProxyRestrictionLiteral returns the restriction key for an exact
+// IP-literal pattern, or "" for a domain or wildcard pattern.
+func canonicalProxyRestrictionLiteral(pattern string) string {
+	value := strings.TrimSpace(pattern)
+	if value == "" || strings.ContainsAny(value, "*?[]{}\\") {
+		return ""
+	}
+	return canonicalProxyRestrictionIP(proxyIPLiteral(strings.Trim(value, "[]")))
+}
+
+// canonicalProxyRestrictionIP is Rust's canonical_ip_for_restrictions: an
+// address in the well-known NAT64 prefix 64:ff9b::/96 dials its embedded IPv4
+// destination, so both share one restriction key.
+func canonicalProxyRestrictionIP(ip net.IP) string {
+	if ip == nil {
+		return ""
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String()
+	}
+	v6 := ip.To16()
+	if v6 == nil {
+		return ""
+	}
+	if v4 := nat64EmbeddedIPv4(v6); v4 != nil {
+		return v4.String()
+	}
+	return v6.String()
+}
+
+// nat64EmbeddedIPv4 returns the IPv4 destination embedded in the well-known
+// NAT64 prefix 64:ff9b::/96, or nil for any other address.
+func nat64EmbeddedIPv4(ip net.IP) net.IP {
+	v6 := ip.To16()
+	if v6 == nil || ip.To4() != nil {
+		return nil
+	}
+	if v6[0] != 0x00 || v6[1] != 0x64 || v6[2] != 0xff || v6[3] != 0x9b {
+		return nil
+	}
+	for _, index := range []int{4, 5, 6, 7, 8, 9, 10, 11} {
+		if v6[index] != 0 {
+			return nil
+		}
+	}
+	return net.IPv4(v6[12], v6[13], v6[14], v6[15]).To4()
+}
+
+// proxyNAT64Spellings lists the textual NAT64 forms of an IPv4 destination so
+// an exact rule written either way still matches.
+func proxyNAT64Spellings(v4 net.IP) []string {
+	v4 = v4.To4()
+	if v4 == nil {
+		return nil
+	}
+	embedded := make(net.IP, net.IPv6len)
+	embedded[1], embedded[2], embedded[3] = 0x64, 0xff, 0x9b
+	copy(embedded[12:], v4)
+	return []string{"64:ff9b::" + v4.String(), embedded.String()}
+}
 func (m *ProxyDomainMatcher) Match(host string) bool {
 	if m == nil {
 		return false
@@ -265,6 +381,173 @@ func ParseProxyDomainPattern(input string) ProxyDomainPattern {
 	default:
 		return ProxyDomainPattern{Kind: ProxyPatternExact, Domain: normalizeDomain(input)}
 	}
+}
+
+// CanonicalAllowProxyPattern validates an allow selector and returns the
+// comparison identity the proxy uses for it (Rust #61351
+// network-proxy/src/domain_matcher.rs::canonical_allow_pattern).
+//
+// A grant keeps the textual spelling of IPv4/IPv6 literals, and a wildcard in a
+// stripped port still disqualifies the rule from the local-binding exception, so
+// `[::1]:*` and `::1` are different grants.
+func CanonicalAllowProxyPattern(pattern string) (string, error) {
+	host, err := canonicalProxyDomainPattern(pattern, false)
+	if err != nil {
+		return "", err
+	}
+	if strings.ContainsAny(pattern, "*?") && !strings.ContainsAny(host, "*?") && isLocalProxyLiteral(host) {
+		if strings.Contains(host, ":") {
+			return "[" + host + "]:*", nil
+		}
+		return host + ":*", nil
+	}
+	return host, nil
+}
+
+// CanonicalDenyProxyPattern validates a deny selector, including the global
+// wildcard restriction, and compresses unscoped IPv6 literals by address
+// (Rust #61351 canonical_deny_pattern).
+func CanonicalDenyProxyPattern(pattern string) (string, error) {
+	host, err := canonicalProxyDomainPattern(pattern, true)
+	if err != nil {
+		return "", err
+	}
+	return restrictiveProxyDomainIdentity(host), nil
+}
+
+// CanonicalReviewProxyPattern mirrors CanonicalDenyProxyPattern's identity but
+// allows global wildcards like an allow selector (Rust #61351
+// canonical_review_pattern).
+func CanonicalReviewProxyPattern(pattern string) (string, error) {
+	host, err := canonicalProxyDomainPattern(pattern, false)
+	if err != nil {
+		return "", err
+	}
+	return restrictiveProxyDomainIdentity(host), nil
+}
+
+// restrictiveProxyDomainIdentity compares unscoped IPv6 literals by address.
+func restrictiveProxyDomainIdentity(pattern string) string {
+	ip := net.ParseIP(pattern)
+	if ip == nil || ip.To4() != nil {
+		return pattern
+	}
+	return ip.String()
+}
+
+func canonicalProxyDomainPattern(pattern string, rejectGlobalWildcard bool) (string, error) {
+	normalized, err := validateProxyDomainPattern(pattern, rejectGlobalWildcard)
+	if err != nil {
+		return "", err
+	}
+	// Subdomains-only selectors compile to the single-byte glob `?*.`. Treat the
+	// explicitly written glob as the same selector for comparisons.
+	if domain, ok := strings.CutPrefix(normalized, "?*."); ok {
+		return "*." + domain, nil
+	}
+	return normalized, nil
+}
+
+func validateProxyDomainPattern(pattern string, rejectGlobalWildcard bool) (string, error) {
+	if rejectGlobalWildcard && isGlobalWildcardProxyDomainPattern(pattern) {
+		return "", fmt.Errorf("unsupported global wildcard domain pattern %q; use exact hosts or scoped wildcards like *.example.com or **.example.com", strings.TrimSpace(pattern))
+	}
+	raw := strings.TrimSpace(pattern)
+	if strings.Contains(raw, "{") || strings.Contains(raw, "}") || strings.Contains(raw, "\\") || strings.Contains(raw, "/") || strings.IndexFunc(raw, unicode.IsSpace) >= 0 {
+		return "", fmt.Errorf("unsupported domain pattern syntax: %s", pattern)
+	}
+	host := raw
+	if trimmed, ok := strings.CutPrefix(host, "**."); ok {
+		host = trimmed
+	} else if trimmed, ok := strings.CutPrefix(host, "*."); ok {
+		host = trimmed
+	}
+	if strings.Contains(host, "**") {
+		return "", fmt.Errorf("unsupported repeated wildcard: %s", pattern)
+	}
+	if strings.ContainsAny(host, "[]") && !proxyDomainBracketsSupported(host) {
+		return "", fmt.Errorf("brackets are only supported for IPv6 literals or [*]: %s", pattern)
+	}
+	normalized := normalizeProxyConstraintPattern(pattern)
+	switch normalized {
+	case "", "*.", "**.":
+		return "", fmt.Errorf("domain pattern is empty")
+	}
+	return normalized, nil
+}
+
+func proxyDomainBracketsSupported(host string) bool {
+	rest, ok := strings.CutPrefix(host, "[")
+	if !ok {
+		return false
+	}
+	ip, suffix, ok := strings.Cut(rest, "]")
+	if !ok || strings.ContainsAny(ip, "[]") || strings.ContainsAny(suffix, "[]") {
+		return false
+	}
+	normalized := normalizeDNSHostOrIPLiteral(ip)
+	unscoped := normalized
+	if before, _, found := strings.Cut(normalized, "%"); found {
+		unscoped = before
+	}
+	if normalized != "*" && !isProxyIPv6Literal(unscoped) {
+		return false
+	}
+	return proxyDomainSuffixAllDots(suffix) || strings.HasPrefix(suffix, ":")
+}
+
+func isProxyIPv6Literal(value string) bool {
+	return strings.Contains(value, ":") && net.ParseIP(value) != nil
+}
+
+func proxyDomainSuffixAllDots(suffix string) bool {
+	for _, char := range suffix {
+		if char != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// isLocalProxyLiteral reports whether host names localhost or a non-public IP
+// literal (Rust #61351 policy::is_local_literal).
+func isLocalProxyLiteral(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	value := host
+	if unscoped := unscopedIPLiteral(host); unscoped != "" {
+		value = unscoped
+	}
+	return IsNonPublicProxyIP(net.ParseIP(value))
+}
+
+func isGlobalWildcardProxyDomainPattern(pattern string) bool {
+	for _, candidate := range expandProxyDomainPattern(normalizeProxyConstraintPattern(pattern)) {
+		if candidate == "*" {
+			return true
+		}
+	}
+	return false
+}
+
+func expandProxyDomainPattern(pattern string) []string {
+	pattern = strings.TrimSpace(pattern)
+	if domain, ok := strings.CutPrefix(pattern, "**."); ok {
+		domain = strings.TrimSpace(domain)
+		if domain == "" {
+			return []string{""}
+		}
+		return []string{domain, "?*." + domain}
+	}
+	if domain, ok := strings.CutPrefix(pattern, "*."); ok {
+		domain = strings.TrimSpace(domain)
+		if domain == "" {
+			return []string{""}
+		}
+		return []string{"?*." + domain}
+	}
+	return []string{pattern}
 }
 
 func (p *ProxyDomainPattern) Allows(candidate ProxyDomainPattern) bool {

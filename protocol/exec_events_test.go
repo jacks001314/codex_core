@@ -179,7 +179,7 @@ func TestWebSearchItemJSONShape(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Marshal returned error: %v", err)
 	}
-	want := `{"type":"item.completed","item":{"id":"search-1","type":"web_search","query":"rust async await","action":{"query":"rust async await","type":"search"}}}`
+	want := `{"type":"item.completed","item":{"id":"search-1","type":"web_search","call_id":"search-1","query":"rust async await","action":{"query":"rust async await","type":"search"}}}`
 	if string(data) != want {
 		t.Fatalf("json = %s, want %s", data, want)
 	}
@@ -189,7 +189,7 @@ func TestWebSearchItemJSONShape(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Marshal started returned error: %v", err)
 	}
-	wantStarted := `{"type":"item.started","item":{"id":"search-1","type":"web_search","action":{"type":"other"}}}`
+	wantStarted := `{"type":"item.started","item":{"id":"search-1","type":"web_search","call_id":"search-1","query":"","action":{"type":"other"}}}`
 	if string(data) != wantStarted {
 		t.Fatalf("started json = %s, want %s", data, wantStarted)
 	}
@@ -374,15 +374,19 @@ func TestRustExecThreadItemDetailsDerivedFromSource(t *testing.T) {
 	rustPath := rustExecEventsSourcePath(t)
 	rustItems := rustEnumVariantNames(t, rustPath, "pub enum ThreadItemDetails")
 	goItems := map[string]ThreadItem{
-		"AgentMessage":     AgentMessageItem("agent-1", "done"),
-		"Reasoning":        {ID: "reasoning-1", Type: "reasoning", Text: "thinking"},
-		"CommandExecution": CommandExecutionItem("cmd-1", "ls", "", nil, "in_progress"),
-		"FileChange":       FileChangeItem("patch-1", []FileChange{{Path: "a.txt", Kind: "update"}}, "completed"),
-		"McpToolCall":      MCPToolCallItem("mcp-1", "docs", "search", nil, nil, nil, "in_progress"),
-		"CollabToolCall":   CollabToolCallItem("collab-1", "spawn_agent", "thread-1", nil, nil, nil, "in_progress"),
-		"WebSearch":        WebSearchItem("search-1", "codex", map[string]any{"type": "search", "query": "codex"}),
-		"TodoList":         TodoListItem("todo-1", []TodoItem{{Text: "write", Completed: false}}),
-		"Error":            ErrorItem("error-1", "failed"),
+		"AgentMessage":       AgentMessageItem("agent-1", "done"),
+		"Reasoning":          {ID: "reasoning-1", Type: "reasoning", Text: "thinking"},
+		"CommandExecution":   CommandExecutionItem("cmd-1", "ls", "", nil, "in_progress"),
+		"FileChange":         FileChangeItem("patch-1", []FileChange{{Path: "a.txt", Kind: "update"}}, "completed"),
+		"McpToolCall":        MCPToolCallItem("mcp-1", "docs", "search", nil, nil, nil, "in_progress"),
+		"ToolCall":           ToolCallOnlyItem("tool-1", "exec_command"),
+		"FunctionCallOutput": FunctionCallOutputItem("output-1", "exec_command"),
+		"HookPrompt":         HookPromptItem("hook-1"),
+		"SubAgentActivity":   SubAgentActivityItem("activity-1", "started", "thread-2", "/root/agent"),
+		"CollabToolCall":     CollabToolCallItem("collab-1", "spawn_agent", "thread-1", nil, nil, nil, "in_progress"),
+		"WebSearch":          WebSearchItem("search-1", "codex", map[string]any{"type": "search", "query": "codex"}),
+		"TodoList":           TodoListItem("todo-1", []TodoItem{{Text: "write", Completed: false}}),
+		"Error":              ErrorItem("error-1", "failed"),
 	}
 	for _, rustVariant := range rustItems {
 		item, ok := goItems[rustVariant]
@@ -522,5 +526,31 @@ func TestTurnTerminalEventJSONShape(t *testing.T) {
 	wantFailed := `{"type":"turn.failed","error":{"message":"model exploded"}}`
 	if string(data) != wantFailed {
 		t.Fatalf("failed json = %s, want %s", data, wantFailed)
+	}
+}
+
+// Mirrors Rust #65606 `agent_message_item_preserves_phase_and_updates_final_message`:
+// `codex exec --json` carries the model-reported phase on a completed
+// agent_message item and omits the field when no phase was reported.
+func TestAgentMessagePhaseSerializationLikeRust(t *testing.T) {
+	cases := []struct {
+		phase string
+		want  string
+	}{
+		{phase: "", want: `{"type":"item.completed","item":{"id":"item-0","type":"agent_message","text":"hello"}}`},
+		{phase: "commentary", want: `{"type":"item.completed","item":{"id":"item-0","type":"agent_message","text":"hello","phase":"commentary"}}`},
+		{phase: "partial_answer", want: `{"type":"item.completed","item":{"id":"item-0","type":"agent_message","text":"hello","phase":"partial_answer"}}`},
+		{phase: "final_answer", want: `{"type":"item.completed","item":{"id":"item-0","type":"agent_message","text":"hello","phase":"final_answer"}}`},
+	}
+	for _, testCase := range cases {
+		t.Run("phase="+testCase.phase, func(t *testing.T) {
+			data, err := json.Marshal(ItemCompleted(AgentMessageItemWithPhase("item-0", "hello", testCase.phase)))
+			if err != nil {
+				t.Fatalf("Marshal error = %v", err)
+			}
+			if got := string(data); got != testCase.want {
+				t.Fatalf("json = %s, want %s", got, testCase.want)
+			}
+		})
 	}
 }

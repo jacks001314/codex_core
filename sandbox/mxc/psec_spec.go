@@ -25,23 +25,23 @@ const (
 	psecVersionMinor   = 1
 
 	// ProcessSecurityEnvironment slots.
-	psecSlotVersion              = 0
-	psecSlotCapabilities         = 1
-	psecSlotDisallowWin32k       = 2
-	psecSlotUIRestrictions       = 3
-	psecSlotReadWrite            = 4
-	psecSlotReadOnly             = 5
-	psecSlotDeny                 = 6
-	psecSlotNetworkPolicy        = 7
-	psecSlotEnumerate            = 8
+	psecSlotVersion         = 0
+	psecSlotCapabilities    = 1
+	psecSlotDisallowWin32k  = 2
+	psecSlotUIRestrictions  = 3
+	psecSlotReadWrite       = 4
+	psecSlotReadOnly        = 5
+	psecSlotDeny            = 6
+	psecSlotNetworkPolicy   = 7
+	psecSlotEnumerate       = 8
 	psecProcessSecurityEnvFields = 9
 
 	// NetworkPolicy slots.
-	psecNetworkFields      = 4
-	psecSlotNetworkProxy   = 0
-	psecSlotNetworkEgress  = 1
-	psecSlotNetworkPeer    = 2
-	psecSlotNetworkIngress = 3
+	psecNetworkFields        = 4
+	psecSlotNetworkProxy     = 0
+	psecSlotNetworkEgress    = 1
+	psecSlotNetworkPeer      = 2
+	psecSlotNetworkIngress   = 3
 
 	// EndpointPolicy slots.
 	psecEndpointPolicyFields = 3
@@ -50,7 +50,7 @@ const (
 	psecSlotEndpointDeny     = 2
 
 	// EndpointRule slots.
-	psecEndpointRuleFields   = 2
+	psecEndpointRuleFields  = 2
 	psecSlotRuleDestinations = 0
 	psecSlotRulePorts        = 1
 
@@ -60,15 +60,15 @@ const (
 	psecSlotDestinationExcept = 1
 
 	// IpSubnet slots.
-	psecIpSubnetFields      = 2
-	psecSlotSubnetAddress   = 0
-	psecSlotSubnetPrefixLen = 1
+	psecIpSubnetFields       = 2
+	psecSlotSubnetAddress    = 0
+	psecSlotSubnetPrefixLen  = 1
 
 	// PortRule slots.
-	psecPortRuleFields   = 3
-	psecSlotPortProtocol = 0
-	psecSlotPortStart    = 1
-	psecSlotPortEnd      = 2
+	psecPortRuleFields     = 3
+	psecSlotPortProtocol   = 0
+	psecSlotPortStart      = 1
+	psecSlotPortEnd        = 2
 )
 
 // PSEC enum values (`FilterAction`, `IpProtocol`).
@@ -85,10 +85,10 @@ const (
 
 // PSEC-capability names mxc-sdk manages itself; callers cannot pin them.
 const (
-	psecCapabilityInternetClient  = "internetClient"
-	psecCapabilityPrivateNetwork  = "privateNetworkClientServer"
-	psecCapabilityNetworkLoopback = "networkLoopback"
-	psecLoopbackNetworkPeer       = "MXC-Loopback"
+	psecCapabilityInternetClient        = "internetClient"
+	psecCapabilityPrivateNetwork        = "privateNetworkClientServer"
+	psecCapabilityNetworkLoopback       = "networkLoopback"
+	psecLoopbackNetworkPeer             = "MXC-Loopback"
 )
 
 var psecPolicyOwnedCapabilities = []string{
@@ -102,23 +102,23 @@ var psecPolicyOwnedCapabilities = []string{
 // FlatBuffer handed to `CreateProcessSecurityEnvironment`. It mirrors
 // `ProcessSecurityEnvironmentT` so tests can assert field-by-field.
 type SecurityEnvironmentSpec struct {
-	Major                     uint16
-	Minor                     uint16
-	Capabilities              []string
-	DisallowWin32kSystemCalls bool
-	UIRestrictions            uint64
-	ReadWritePaths            []string
-	ReadOnlyPaths             []string
-	DeniedPaths               []string
-	EnumeratePaths            []string
-	Network                   *SecurityEnvironmentNetwork
+	Major                       uint16
+	Minor                       uint16
+	Capabilities                []string
+	DisallowWin32kSystemCalls   bool
+	UIRestrictions              uint64
+	ReadWritePaths              []string
+	ReadOnlyPaths               []string
+	DeniedPaths                 []string
+	EnumeratePaths              []string
+	Network                     *SecurityEnvironmentNetwork
 }
 
 // SecurityEnvironmentNetwork mirrors `NetworkPolicyT`: either a proxy URL or an
 // egress policy, plus the optional AppContainer peer identity.
 type SecurityEnvironmentNetwork struct {
-	ProxyURL                string
-	Egress                  *SecurityEnvironmentEgress
+	ProxyURL             string
+	Egress               *SecurityEnvironmentEgress
 	AllowedAppContainerPeer string
 }
 
@@ -137,9 +137,9 @@ type SecurityEnvironmentEndpointRule struct {
 
 // SecurityEnvironmentDestination mirrors `DestinationRuleT`.
 type SecurityEnvironmentDestination struct {
-	Address   string
-	PrefixLen uint8
-	Except    []SecurityEnvironmentSubnet
+	Address    string
+	PrefixLen  uint8
+	Except     []SecurityEnvironmentSubnet
 }
 
 // SecurityEnvironmentSubnet mirrors `IpSubnetT`.
@@ -451,16 +451,16 @@ func ensureCapability(capabilities []string, capability string) []string {
 // Job-object UI limit bits (`winnt.h` JOB_OBJECT_UILIMIT_*), including the two
 // values the `windows` crate does not export.
 const (
-	jobUIlimitHandles          uint64 = 0x0000_0001
-	jobUIlimitReadClipboard    uint64 = 0x0000_0002
-	jobUIlimitWriteClipboard   uint64 = 0x0000_0004
-	jobUIlimitSystemParameters uint64 = 0x0000_0008
-	jobUIlimitDisplaySettings  uint64 = 0x0000_0010
-	jobUIlimitGlobalAtoms      uint64 = 0x0000_0020
-	jobUIlimitDesktop          uint64 = 0x0000_0040
-	jobUIlimitExitWindows      uint64 = 0x0000_0080
-	jobUIlimitIME              uint64 = 0x0000_0100
-	jobUIlimitInjection        uint64 = 0x0000_0200
+	jobUIlimitHandles           uint64 = 0x0000_0001
+	jobUIlimitReadClipboard     uint64 = 0x0000_0002
+	jobUIlimitWriteClipboard    uint64 = 0x0000_0004
+	jobUIlimitSystemParameters  uint64 = 0x0000_0008
+	jobUIlimitDisplaySettings   uint64 = 0x0000_0010
+	jobUIlimitGlobalAtoms       uint64 = 0x0000_0020
+	jobUIlimitDesktop           uint64 = 0x0000_0040
+	jobUIlimitExitWindows       uint64 = 0x0000_0080
+	jobUIlimitIME               uint64 = 0x0000_0100
+	jobUIlimitInjection         uint64 = 0x0000_0200
 )
 
 // EffectiveUIRestrictionMask ports mxc-sdk `resolve_ui_restrictions` +

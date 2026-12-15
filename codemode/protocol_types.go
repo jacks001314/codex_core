@@ -58,13 +58,17 @@ const (
 )
 
 type ProtocolToolDefinition struct {
-	Name                string           `json:"name"`
-	ToolName            ToolName         `json:"tool_name"`
-	Description         string           `json:"description"`
-	Kind                ProtocolToolKind `json:"kind"`
-	InputSchema         json.RawMessage  `json:"input_schema"`
-	InputSchemaMaxBytes int              `json:"input_schema_max_bytes,omitempty"`
-	OutputSchema        json.RawMessage  `json:"output_schema"`
+	Name        string           `json:"name"`
+	ToolName    ToolName         `json:"tool_name"`
+	Description string           `json:"description"`
+	Kind        ProtocolToolKind `json:"kind"`
+	// Signature is the rendered TypeScript signature a structured ALL_TOOLS
+	// entry exposes separately from its description. Rust #64939 keeps it
+	// optional and omits it from the wire when absent.
+	Signature           *string         `json:"signature,omitempty"`
+	InputSchema         json.RawMessage `json:"input_schema"`
+	InputSchemaMaxBytes int             `json:"input_schema_max_bytes,omitempty"`
+	OutputSchema        json.RawMessage `json:"output_schema"`
 }
 
 type ImageDetail string
@@ -98,12 +102,45 @@ func InputAudio(audioURL string) ContentItem {
 	return ContentItem{Type: "input_audio", AudioURL: audioURL}
 }
 
+// MarshalJSON mirrors Rust's code-mode protocol, where every content item is a
+// distinct enum variant. `InputText` has no `skip_serializing_if`, so `text` is
+// always on the wire: an empty tool-output text becomes
+// {"type":"input_text","text":""} instead of a payload-less part, which a
+// provider answers with HTTP 200 and a stream closed before response.completed.
+// The image and audio variants carry only their own reference field.
+func (c ContentItem) MarshalJSON() ([]byte, error) {
+	switch c.Type {
+	case "input_text":
+		return json.Marshal(struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}{Type: c.Type, Text: c.Text})
+	case "input_image":
+		return json.Marshal(struct {
+			Type     string       `json:"type"`
+			ImageURL string       `json:"image_url"`
+			Detail   *ImageDetail `json:"detail,omitempty"`
+		}{Type: c.Type, ImageURL: c.ImageURL, Detail: c.Detail})
+	case "input_audio":
+		return json.Marshal(struct {
+			Type     string `json:"type"`
+			AudioURL string `json:"audio_url"`
+		}{Type: c.Type, AudioURL: c.AudioURL})
+	}
+	type wireItem ContentItem
+	return json.Marshal(wireItem(c))
+}
+
 type ExecuteRequest struct {
 	ToolCallID      string                   `json:"tool_call_id"`
 	EnabledTools    []ProtocolToolDefinition `json:"enabled_tools"`
 	Source          string                   `json:"source"`
 	YieldTimeMS     *uint64                  `json:"yield_time_ms"`
 	MaxOutputTokens *int                     `json:"max_output_tokens"`
+	// CatalogRevision references a session-local catalog installed by an
+	// earlier execute request (Rust #61846). A nonempty EnabledTools installs
+	// the revision; an empty list reuses it.
+	CatalogRevision *uint64 `json:"catalog_revision,omitempty"`
 	// TraceContext carries the W3C traceparent for this execution across the
 	// code-mode gRPC boundary (Rust #41017), so nested tool callback spans stay
 	// connected.
@@ -168,6 +205,12 @@ const (
 type SessionOptions struct {
 	CellExecutionLimits *CellExecutionLimits
 	OutputTruncation    OutputTruncation
+	// MCPResultDedup asks the host's text() helper to omit an MCP text
+	// fallback that duplicates structuredContent (Rust #63540).
+	MCPResultDedup bool
+	// HeartbeatIntervalSeconds requests idle stream heartbeats. Zero (the
+	// default) disables heartbeats and keeps the legacy wire shape.
+	HeartbeatIntervalSeconds uint32
 }
 
 // ValidateSessionOptions rejects malformed truncation settings. Whether a

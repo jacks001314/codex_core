@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"codex_core/codemode"
 	contextfrag "codex_core/context"
 	"codex_core/eventmap"
 	"codex_core/metrics"
@@ -34,6 +35,9 @@ const (
 	ToolUpdateHint = "This is an incremental tools update. Previously declared tools remain available for direct calls unless explicitly marked unavailable. If a tool is redefined here, its latest definition replaces the earlier one."
 	// NamespaceUpdateHint is the pre-#52295 name for ToolUpdateHint.
 	NamespaceUpdateHint = ToolUpdateHint
+	// codeModeExecToolName is the Code Mode container tool whose declaration
+	// carries the global helper signatures (Rust #63046).
+	codeModeExecToolName = "exec"
 	// removedToolsHeader and removedNamespacesHeader head the two sections of a
 	// single removal notice (#51202 distinguishes whole namespace removals).
 	removedToolsHeader      = "The following tools are no longer available. Do not call them:"
@@ -44,6 +48,8 @@ const (
 	ToolCatalogUpdateHintKind            = "tools.incremental_update"
 	ToolCatalogRemovedDefinitionKind     = "tools.removed_definition"
 	BaseInstructionsContentKind          = "model.base_instructions"
+	execToolsUpdateHint                  = "Use these definitions and namespace instructions with `functions.exec`. Each replaces its earlier version in full. Unlisted tools keep their latest definitions and `tools` methods."
+	execToolsRemovedDefinitionsHeader    = "Listed `Tool:` entries are unavailable until redefined or rediscovered. `Namespace instructions:` removes guidance only. Unlisted entries are unchanged."
 )
 
 // IncrementalToolMessageOverrides carries model-catalog notice wording before
@@ -54,6 +60,8 @@ type IncrementalToolMessageOverrides struct {
 	RemovedNamespacesHeader      *string
 	NamespaceInstructionsPrefix  *string
 	NamespaceInstructionsCleared *string
+	ExecToolsUpdateHint          *string
+	ExecToolsRemovedHeader       *string
 }
 
 // ResolvedIncrementalToolMessages is the bounded wording used by one tool
@@ -64,6 +72,8 @@ type ResolvedIncrementalToolMessages struct {
 	RemovedNamespacesHeader      string
 	NamespaceInstructionsPrefix  string
 	NamespaceInstructionsCleared string
+	ExecToolsUpdateHint          string
+	ExecToolsRemovedHeader       string
 }
 
 // ResolveIncrementalToolMessages applies the Rust #52736 fallback table.
@@ -80,6 +90,8 @@ func ResolveIncrementalToolMessages(overrides *IncrementalToolMessageOverrides) 
 		RemovedNamespacesHeader:      resolve(ptrFromOverrides(overrides, func(v *IncrementalToolMessageOverrides) *string { return v.RemovedNamespacesHeader }), removedNamespacesHeader),
 		NamespaceInstructionsPrefix:  resolve(ptrFromOverrides(overrides, func(v *IncrementalToolMessageOverrides) *string { return v.NamespaceInstructionsPrefix }), "Updated instructions for the {name} namespace:\n"),
 		NamespaceInstructionsCleared: resolve(ptrFromOverrides(overrides, func(v *IncrementalToolMessageOverrides) *string { return v.NamespaceInstructionsCleared }), "The {name} namespace no longer has additional instructions."),
+		ExecToolsUpdateHint:          resolve(ptrFromOverrides(overrides, func(v *IncrementalToolMessageOverrides) *string { return v.ExecToolsUpdateHint }), execToolsUpdateHint),
+		ExecToolsRemovedHeader:       resolve(ptrFromOverrides(overrides, func(v *IncrementalToolMessageOverrides) *string { return v.ExecToolsRemovedHeader }), execToolsRemovedDefinitionsHeader),
 	}
 }
 
@@ -126,14 +138,31 @@ type WorldStateUpdate struct {
 	// kept for callers that build updates positionally.)
 }
 
-// TopLevelToolsSnapshot is the persisted comparison state of the Responses Lite
-// top-level tool catalog: the window it belongs to and the stable hash of every
-// namespace, namespace member and built-in declaration. A snapshot recorded for
-// a different window is treated as absent, so a window replacement (compaction
-// or context reset) re-declares the full catalog.
-type TopLevelToolsSnapshot struct {
+// topLevelToolsLegacySnapshot is the retired Go wire shape: the context window
+// and the catalog hashes in one object. It stays decodable so an existing store
+// upgrades in place, but EncodeTopLevelToolsSnapshot never writes it again.
+type topLevelToolsLegacySnapshot struct {
 	Window *uint64           `json:"window,omitempty"`
 	Hashes map[string]string `json:"hashes,omitempty"`
+}
+
+// topLevelToolsExecSnapshot is Rust's TopLevelToolsSnapshot::WithExec shape
+// (codex-rs/core/src/context/world_state/top_level_tools.rs). Go does not emit
+// granular exec updates yet, so it only reads the shared `tools` half and keeps
+// the exec baseline untouched.
+type topLevelToolsExecSnapshot struct {
+	Tools       map[string]string `json:"tools"`
+	Exec        map[string]string `json:"exec"`
+	ExecHelpers *string           `json:"exec_helpers,omitempty"`
+}
+
+// TopLevelToolsSnapshot is the decoded comparison state for ordinary tool
+// declarations and, when WithExec is true, granular functions.exec entries.
+type TopLevelToolsSnapshot struct {
+	Tools       map[string]string
+	Exec        map[string]string
+	ExecHelpers *string
+	WithExec    bool
 }
 
 // BaseInstructionsSnapshot is the persisted comparison state of the recorded
@@ -146,24 +175,50 @@ type BaseInstructionsSnapshot struct {
 	Model string `json:"model,omitempty"`
 }
 
-// DecodeTopLevelToolsSnapshot decodes a persisted catalog snapshot. ok is false
-// when nothing usable was recorded, which callers treat as "absent" (a fresh
-// window) or "unknown" (retained history without a typed snapshot).
-func DecodeTopLevelToolsSnapshot(raw json.RawMessage) (TopLevelToolsSnapshot, bool) {
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return TopLevelToolsSnapshot{}, false
+// DecodeTopLevelToolsSnapshot reads Rust's untagged TopLevelToolsSnapshot:
+// either a bare `{name: hash}` map (ToolsOnly) or `{tools, exec}` (WithExec).
+// It also accepts the retired Go `{window, hashes}` object, returning its
+// recorded window so the caller can keep the old window-replacement rule.
+// ok is false when nothing usable was recorded, which callers treat as
+// "absent" (a fresh window) or "unknown" (retained history without a typed
+// snapshot).
+func DecodeTopLevelToolsSnapshot(raw json.RawMessage) (hashes map[string]string, legacyWindow *uint64, ok bool) {
+	snapshot, legacyWindow, ok := DecodeTopLevelToolsSnapshotState(raw)
+	return snapshot.Tools, legacyWindow, ok
+}
+
+// DecodeTopLevelToolsSnapshotState preserves Rust's WithExec comparison state
+// instead of projecting only its ordinary tools half.
+func DecodeTopLevelToolsSnapshotState(raw json.RawMessage) (snapshot TopLevelToolsSnapshot, legacyWindow *uint64, ok bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || trimmed[0] != '{' {
+		return TopLevelToolsSnapshot{}, nil, false
 	}
-	var snapshot TopLevelToolsSnapshot
-	if err := json.Unmarshal(raw, &snapshot); err != nil {
-		return TopLevelToolsSnapshot{}, false
+	var legacy topLevelToolsLegacySnapshot
+	if err := json.Unmarshal(trimmed, &legacy); err == nil && legacy.Window != nil {
+		if legacy.Hashes == nil {
+			legacy.Hashes = map[string]string{}
+		}
+		return TopLevelToolsSnapshot{Tools: legacy.Hashes}, legacy.Window, true
 	}
-	if snapshot.Window == nil {
-		return TopLevelToolsSnapshot{}, false
+	var withExec topLevelToolsExecSnapshot
+	if err := json.Unmarshal(trimmed, &withExec); err == nil && (withExec.Tools != nil || withExec.Exec != nil) {
+		if withExec.Tools == nil {
+			withExec.Tools = map[string]string{}
+		}
+		if withExec.Exec == nil {
+			withExec.Exec = map[string]string{}
+		}
+		return TopLevelToolsSnapshot{Tools: withExec.Tools, Exec: withExec.Exec, ExecHelpers: withExec.ExecHelpers, WithExec: true}, nil, true
 	}
-	if snapshot.Hashes == nil {
-		snapshot.Hashes = map[string]string{}
+	var bare map[string]string
+	if err := json.Unmarshal(trimmed, &bare); err != nil {
+		return TopLevelToolsSnapshot{}, nil, false
 	}
-	return snapshot, true
+	if bare == nil {
+		bare = map[string]string{}
+	}
+	return TopLevelToolsSnapshot{Tools: bare}, nil, true
 }
 
 // DecodeBaseInstructionsSnapshot decodes a persisted base-instruction snapshot.
@@ -182,15 +237,35 @@ func DecodeBaseInstructionsSnapshot(raw json.RawMessage) (BaseInstructionsSnapsh
 }
 
 // TopLevelToolsSnapshotForWindow returns the recorded catalog hashes for a
-// specific context window. A snapshot recorded for another window is treated as
-// absent: a window replacement (compaction or context reset) re-derives the full
-// catalog from the current settings, so there is nothing to diff against.
-func TopLevelToolsSnapshotForWindow(raw json.RawMessage, window uint64) (map[string]string, bool) {
-	snapshot, ok := DecodeTopLevelToolsSnapshot(raw)
-	if !ok || snapshot.Window == nil || *snapshot.Window != window {
-		return nil, false
+// specific context window. Rust's snapshot carries no window, so recordedWindow
+// (Go's own bookkeeping in Record.Metadata.Extra) decides whether a Rust-shaped
+// snapshot still belongs to this window. A snapshot recorded for another window
+// is treated as absent: a window replacement (compaction or context reset)
+// re-derives the full catalog, so there is nothing to diff against.
+func TopLevelToolsSnapshotForWindow(raw json.RawMessage, window uint64, recordedWindow *uint64) (map[string]string, bool) {
+	snapshot, ok := TopLevelToolsSnapshotStateForWindow(raw, window, recordedWindow)
+	return snapshot.Tools, ok
+}
+
+// TopLevelToolsSnapshotStateForWindow applies the context-window guard while
+// retaining granular exec hashes and helper signatures.
+func TopLevelToolsSnapshotStateForWindow(raw json.RawMessage, window uint64, recordedWindow *uint64) (TopLevelToolsSnapshot, bool) {
+	snapshot, legacyWindow, ok := DecodeTopLevelToolsSnapshotState(raw)
+	if !ok {
+		return TopLevelToolsSnapshot{}, false
 	}
-	return snapshot.Hashes, true
+	if legacyWindow != nil {
+		if *legacyWindow != window {
+			return TopLevelToolsSnapshot{}, false
+		}
+		return snapshot, true
+	}
+	if recordedWindow != nil {
+		if *recordedWindow != window {
+			return TopLevelToolsSnapshot{}, false
+		}
+	}
+	return snapshot, true
 }
 
 // BaseInstructionsSnapshotForWindow returns the recorded base-instruction hash
@@ -214,12 +289,67 @@ func ModelInstructionsSnapshotForWindow(raw json.RawMessage, window uint64) (mod
 	return snapshot.Model, snapshot.Hash, true
 }
 
-// EncodeTopLevelToolsSnapshot serializes a catalog snapshot for the record.
-func EncodeTopLevelToolsSnapshot(window uint64, hashes map[string]string) (json.RawMessage, error) {
+// ModelStateSnapshot is Rust's ModelInstructionsSnapshot::WithInstructions
+// branch (codex-rs/core/src/context/world_state/model.rs): the `model` section
+// records the model identity together with the base-instruction fragment hash
+// inside an incremental-tool window.
+type ModelStateSnapshot struct {
+	Model        string `json:"model"`
+	Instructions string `json:"instructions"`
+}
+
+// DecodeModelStateSnapshot reads Rust's untagged ModelInstructionsSnapshot from
+// the `model` section: a bare string is ModelOnly, an object with both fields is
+// WithInstructions. modelKnown is true for either shape; hasInstructions is
+// true only for the object form (the instructions hash is present).
+func DecodeModelStateSnapshot(raw json.RawMessage) (modelID string, instructionsHash string, modelKnown bool, hasInstructions bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", "", false, false
+	}
+	var modelOnly string
+	if err := json.Unmarshal(trimmed, &modelOnly); err == nil {
+		return strings.TrimSpace(modelOnly), "", strings.TrimSpace(modelOnly) != "", false
+	}
+	var snapshot ModelStateSnapshot
+	if err := json.Unmarshal(trimmed, &snapshot); err != nil {
+		return "", "", false, false
+	}
+	modelID = strings.TrimSpace(snapshot.Model)
+	instructionsHash = strings.TrimSpace(snapshot.Instructions)
+	if modelID == "" || instructionsHash == "" {
+		return modelID, instructionsHash, modelID != "", false
+	}
+	return modelID, instructionsHash, true, true
+}
+
+// EncodeModelStateSnapshot serializes Rust's ModelInstructionsSnapshot::
+// WithInstructions branch for the `model` section.
+func EncodeModelStateSnapshot(modelID string, instructionsHash string) (json.RawMessage, error) {
+	return json.Marshal(ModelStateSnapshot{Model: strings.TrimSpace(modelID), Instructions: instructionsHash})
+}
+
+// EncodeTopLevelToolsSnapshot serializes Rust's ToolsOnly snapshot: the bare
+// `{name: hash}` catalog map. The context window stays in Record.Metadata.Extra
+// because Rust does not persist it in the section.
+func EncodeTopLevelToolsSnapshot(hashes map[string]string) (json.RawMessage, error) {
 	if hashes == nil {
 		hashes = map[string]string{}
 	}
-	return json.Marshal(TopLevelToolsSnapshot{Window: &window, Hashes: hashes})
+	return json.Marshal(hashes)
+}
+
+// EncodeTopLevelToolsExecSnapshot serializes Rust's WithExec variant.
+func EncodeTopLevelToolsExecSnapshot(snapshot TopLevelToolsSnapshot) (json.RawMessage, error) {
+	tools := snapshot.Tools
+	if tools == nil {
+		tools = map[string]string{}
+	}
+	exec := snapshot.Exec
+	if exec == nil {
+		exec = map[string]string{}
+	}
+	return json.Marshal(topLevelToolsExecSnapshot{Tools: tools, Exec: exec, ExecHelpers: snapshot.ExecHelpers})
 }
 
 // EncodeBaseInstructionsSnapshot serializes a base-instruction snapshot.
@@ -350,7 +480,7 @@ func TopLevelToolsUpdatesWithMessages(definitions []any, previous map[string]str
 
 	updates := []WorldStateUpdate{}
 	if len(tools) > 0 {
-		if previousKnown && toolsContainNamespace(tools) && messages.ToolUpdateHint != "" {
+		if previousKnown && (toolsContainNamespace(tools) || toolsContainExecDeclaration(tools)) && messages.ToolUpdateHint != "" {
 			updates = append(updates, WorldStateUpdate{
 				Placement: WorldStatePrefix,
 				Role:      "developer",
@@ -380,6 +510,224 @@ func TopLevelToolsUpdatesWithMessages(definitions []any, previous map[string]str
 		}
 	}
 	return hashes, updates, nil
+}
+
+// TopLevelToolsUpdatesWithExec applies Rust's WithExec granular catalog state.
+// The full functions.exec declaration stays frozen while nested definitions
+// change; enabling the feature reuses an identical declaration already present
+// in ToolsOnly history (#65751).
+func TopLevelToolsUpdatesWithExec(definitions []any, previous TopLevelToolsSnapshot, previousKnown bool, messages ResolvedIncrementalToolMessages, execDefinitions *codemode.ExecDefinitions) (TopLevelToolsSnapshot, []WorldStateUpdate, error) {
+	hashes, updates, err := TopLevelToolsUpdatesWithMessages(definitions, previous.Tools, previousKnown, messages)
+	if err != nil {
+		return TopLevelToolsSnapshot{}, nil, err
+	}
+	if execDefinitions == nil {
+		return TopLevelToolsSnapshot{Tools: hashes}, updates, nil
+	}
+	if !execDefinitions.Advertised {
+		return TopLevelToolsSnapshot{
+			Tools:    hashes,
+			Exec:     previous.Exec,
+			WithExec: true,
+		}, updates, nil
+	}
+
+	if previousKnown {
+		updates = withoutExecDeclarationUpdates(updates)
+	}
+	execHashes := make(map[string]string, len(execDefinitions.Entries))
+	for _, entry := range execDefinitions.Entries {
+		execHashes[entry.Key] = worldStateJSONHash(entry.Description)
+	}
+	helperHash := worldStateJSONHash(execDefinitions.HelperSignatures)
+	helperUnchanged := previous.ExecHelpers != nil && *previous.ExecHelpers == helperHash
+
+	if previous.WithExec && helperUnchanged {
+		changed := make([]codemode.ExecDefinition, 0, len(execDefinitions.Entries))
+		for _, entry := range execDefinitions.Entries {
+			if previous.Exec[entry.Key] != execHashes[entry.Key] {
+				changed = append(changed, entry)
+			}
+		}
+		if len(changed) > 0 {
+			updates = append(updates, WorldStateUpdate{
+				Placement: WorldStateStandalone,
+				Role:      "developer",
+				Text:      renderExecDefinitionsUpdate(changed, messages.ExecToolsUpdateHint),
+				Kind:      ToolCatalogUpdateHintKind,
+			})
+		}
+	} else if previousKnown {
+		reuseExisting := !previous.WithExec && previous.Tools["functions.exec"] != "" && previous.Tools["functions.exec"] == hashes["functions.exec"]
+		if !reuseExisting {
+			if declaration := execOnlyAdditionalTools(definitions); declaration != nil {
+				if messages.ToolUpdateHint != "" && !hasToolCatalogUpdateHint(updates) {
+					updates = append(updates, WorldStateUpdate{
+						Placement: WorldStatePrefix,
+						Role:      "developer",
+						Text:      messages.ToolUpdateHint,
+						Kind:      ToolCatalogUpdateHintKind,
+					})
+				}
+				updates = append(updates, WorldStateUpdate{
+					Placement: WorldStatePrefix,
+					Item: map[string]any{
+						"type":  "additional_tools",
+						"role":  "developer",
+						"tools": []any{declaration},
+					},
+				})
+			}
+		}
+	}
+
+	if previous.WithExec {
+		removed := make([]string, 0)
+		for key := range previous.Exec {
+			if _, ok := execHashes[key]; !ok {
+				removed = append(removed, key)
+			}
+		}
+		if len(removed) > 0 {
+			sort.Strings(removed)
+			text := messages.ExecToolsRemovedHeader
+			if text != "" {
+				text += "\n"
+			}
+			text += "- " + strings.Join(removed, "\n- ")
+			updates = append(updates, WorldStateUpdate{
+				Placement: WorldStateStandalone,
+				Role:      "developer",
+				Text:      text,
+				Kind:      ToolCatalogRemovedDefinitionKind,
+			})
+		}
+	}
+
+	return TopLevelToolsSnapshot{
+		Tools:       hashes,
+		Exec:        execHashes,
+		ExecHelpers: &helperHash,
+		WithExec:    true,
+	}, updates, nil
+}
+
+func renderExecDefinitionsUpdate(definitions []codemode.ExecDefinition, hint string) string {
+	parts := make([]string, 0, len(definitions)+1)
+	if hint != "" {
+		parts = append(parts, hint)
+	}
+	parts = append(parts, "## Namespace: functions")
+	for _, definition := range definitions {
+		parts = append(parts, definition.Description)
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func hasToolCatalogUpdateHint(updates []WorldStateUpdate) bool {
+	for _, update := range updates {
+		if update.Kind == ToolCatalogUpdateHintKind {
+			return true
+		}
+	}
+	return false
+}
+
+func execOnlyAdditionalTools(definitions []any) map[string]any {
+	for _, definition := range definitions {
+		name := topLevelDefinitionName(definition)
+		members, ok := topLevelDefinitionMembers(definition)
+		if !ok || name != "functions" {
+			continue
+		}
+		for _, member := range members {
+			if topLevelDefinitionName(member) != codeModeExecToolName {
+				continue
+			}
+			namespace, err := cloneJSONWithoutKey(definition, "tools")
+			if err != nil {
+				return nil
+			}
+			namespace["tools"] = []any{member}
+			return namespace
+		}
+	}
+	return nil
+}
+
+func withoutExecDeclarationUpdates(updates []WorldStateUpdate) []WorldStateUpdate {
+	out := make([]WorldStateUpdate, 0, len(updates))
+	for _, update := range updates {
+		if update.Item == nil || update.Item["type"] != "additional_tools" {
+			out = append(out, update)
+			continue
+		}
+		tools, ok := update.Item["tools"].([]any)
+		if !ok {
+			out = append(out, update)
+			continue
+		}
+		filtered := make([]any, 0, len(tools))
+		for _, definition := range tools {
+			members, namespace := topLevelDefinitionMembers(definition)
+			if !namespace || topLevelDefinitionName(definition) != "functions" {
+				filtered = append(filtered, definition)
+				continue
+			}
+			kept := make([]any, 0, len(members))
+			for _, member := range members {
+				if topLevelDefinitionName(member) != codeModeExecToolName {
+					kept = append(kept, member)
+				}
+			}
+			if len(kept) > 0 {
+				copyNamespace, err := cloneJSONWithoutKey(definition, "tools")
+				if err == nil {
+					copyNamespace["tools"] = kept
+					filtered = append(filtered, copyNamespace)
+				}
+			}
+		}
+		if len(filtered) == 0 {
+			continue
+		}
+		item := make(map[string]any, len(update.Item))
+		for key, value := range update.Item {
+			item[key] = value
+		}
+		item["tools"] = filtered
+		update.Item = item
+		out = append(out, update)
+	}
+	if len(out) > 0 && out[0].Kind == ToolCatalogUpdateHintKind {
+		hasAdditional := false
+		for _, update := range out {
+			if update.Item != nil && update.Item["type"] == "additional_tools" {
+				hasAdditional = true
+				break
+			}
+		}
+		if !hasAdditional {
+			out = out[1:]
+		}
+	}
+	return out
+}
+
+// toolsContainExecDeclaration reports whether an incremental batch redeclares
+// the Code Mode exec tool. Its declaration embeds the global helper text, so a
+// helper signature change must travel with the incremental tools hint even when
+// no namespace is declared (Rust #63046).
+func toolsContainExecDeclaration(tools []any) bool {
+	for _, tool := range tools {
+		if _, isNamespace := topLevelDefinitionMembers(tool); isNamespace {
+			continue
+		}
+		if topLevelDefinitionName(tool) == codeModeExecToolName {
+			return true
+		}
+	}
+	return false
 }
 
 func toolsContainNamespace(tools []any) bool {
@@ -534,7 +882,7 @@ func BaseInstructionsUpdate(text string, previousKnown bool) (string, []WorldSta
 // changed instructions (Rust #58405). advance reports that the caller must
 // persist the returned hash/model snapshot even when no update was emitted, so
 // a suppressed model switch is still recognized on later turns.
-func ModelInstructionsUpdate(modelID string, text string, previousModel string, previousHash string, previousKnown bool, suppressModelChangeAnnouncements bool) (string, []WorldStateUpdate, bool) {
+func ModelInstructionsUpdate(modelID string, text string, previousModel string, previousHash string, previousKnown bool, previousHasInstructions bool, suppressModelChangeAnnouncements bool) (string, []WorldStateUpdate, bool) {
 	hash := BaseInstructionsHash(text)
 	if !previousKnown {
 		if strings.TrimSpace(text) == "" {
@@ -550,7 +898,12 @@ func ModelInstructionsUpdate(modelID string, text string, previousModel string, 
 	modelID = strings.TrimSpace(modelID)
 	previousModel = strings.TrimSpace(previousModel)
 	modelChanged := previousModel != "" && modelID != "" && previousModel != modelID
-	instructionsChanged := hash != previousHash
+	// Rust's legacy ModelOnly snapshot refreshes instructions only when the
+	// model changes; a WithInstructions snapshot compares the fragment hash.
+	instructionsChanged := modelChanged
+	if previousHasInstructions {
+		instructionsChanged = hash != previousHash
+	}
 	announceModel := modelChanged && !suppressModelChangeAnnouncements
 	if !announceModel && !instructionsChanged {
 		return hash, nil, modelChanged
@@ -580,6 +933,13 @@ func ModelInstructionsUpdate(modelID string, text string, previousModel string, 
 // rendered content, SHA-1 in lowercase hex).
 func BaseInstructionsHash(text string) string {
 	return textWorldStateFragmentHash("developer", text)
+}
+
+// TextWorldStateFragmentHash is the exported form of Rust's
+// `WorldStateHash::from_fragment` for a single InputText body. Callers pass the
+// rendered text (markers included, Rust renders them in the fragment).
+func TextWorldStateFragmentHash(role string, text string) string {
+	return textWorldStateFragmentHash(role, text)
 }
 
 // textWorldStateFragmentHash is the Rust v1 branch of
@@ -874,6 +1234,11 @@ func worldStateJSONHash(value any) string {
 	encoded := bytes.TrimRight(buffer.Bytes(), "\n")
 	sum := sha1.Sum(encoded)
 	return hex.EncodeToString(sum[:])
+}
+
+// WorldStateJSONHash is the exported form of Rust's `WorldStateHash::from_json`.
+func WorldStateJSONHash(value any) string {
+	return worldStateJSONHash(value)
 }
 
 func hashComponent(hasher interface{ Write([]byte) (int, error) }, value string) {

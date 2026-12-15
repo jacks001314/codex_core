@@ -28,6 +28,46 @@ func TestBuildSeatbeltPolicyWorkspaceWriteAndNetwork(t *testing.T) {
 	}
 }
 
+// Seatbelt applies the last matching rule, so a workspace that lives inside a
+// scratch alias (/private/tmp) must still keep its protected metadata denied
+// after the broader scratch root is allowed (the macOS node caught
+// /private/tmp/.../.git being reopened this way).
+func TestSeatbeltPolicyKeepsWriteDeniesAfterScratchAllowances(t *testing.T) {
+	profile := WorkspaceWritePermissionProfile()
+	policy, _, err := buildSeatbeltPolicy("/private/tmp/workspace", &profile, nil, "")
+	if err != nil {
+		t.Fatalf("buildSeatbeltPolicy: %v", err)
+	}
+	lines := strings.Split(policy, "\n")
+	lastAllowance := -1
+	for index, line := range lines {
+		if strings.Contains(line, "(allow file-write* (") {
+			lastAllowance = index
+		}
+	}
+	if lastAllowance < 0 {
+		t.Fatalf("policy has no write allowance:\n%s", policy)
+	}
+	sawProtected := false
+	for index, line := range lines {
+		protected := strings.Contains(line, "PROTECTED_WRITE_")
+		excluded := strings.Contains(line, "SCRATCH_EXCLUDED_")
+		unlink := strings.Contains(line, "file-write-unlink")
+		if !protected && !excluded && !unlink {
+			continue
+		}
+		if protected {
+			sawProtected = true
+		}
+		if index < lastAllowance {
+			t.Fatalf("write denial at line %d precedes the last allowance at line %d:\n%s", index, lastAllowance, policy)
+		}
+	}
+	if !sawProtected {
+		t.Fatalf("policy lost the protected write denial:\n%s", policy)
+	}
+}
+
 // Mirrors Rust #45548: the prepared managed-network context controls the
 // Unix-socket policy, and explicit extra grants are still preserved. Relative
 // entries are ignored rather than resolved against the host CWD.
@@ -275,7 +315,11 @@ func TestBuildSeatbeltPolicyAllowsTrustedCodexHomeSymlinksLikeRust(t *testing.T)
 	if err != nil {
 		t.Fatalf("buildSeatbeltPolicy(allowed home) error = %v", err)
 	}
-	if !seatbeltWritableRootParametersContain(parameters, target) {
+	expectedTarget, targetErr := filepath.EvalSymlinks(target)
+	if targetErr != nil {
+		t.Fatal(targetErr)
+	}
+	if !seatbeltWritableRootParametersContain(parameters, expectedTarget) {
 		t.Fatalf("writable root parameter = %#v, want resolved target %q", parameters, target)
 	}
 	if seatbeltWritableRootParametersContain(parameters, link) {
@@ -358,9 +402,13 @@ func TestBuildSeatbeltPolicyProtectsResolvedSymlinkAncestorsLikeRust(t *testing.
 
 	ancestors := seatbeltProtectedAncestors(policy.GetWritableRootsWithCWD(root))
 	contains := func(want string) bool {
-		want = cleanSeatbeltPath(want)
+		normalizedWant, err := normalizeSeatbeltTopLevelAlias(want)
+		if err != nil {
+			t.Fatal(err)
+		}
 		for _, ancestor := range ancestors {
-			if ancestor == want {
+			normalized, normalizeErr := normalizeSeatbeltTopLevelAlias(ancestor)
+			if normalizeErr == nil && normalized == normalizedWant {
 				return true
 			}
 		}
@@ -373,8 +421,12 @@ func TestBuildSeatbeltPolicyProtectsResolvedSymlinkAncestorsLikeRust(t *testing.
 	if !contains(filepath.Join(root, "real")) {
 		t.Fatalf("resolved target ancestors = %#v, want %q", ancestors, filepath.Join(root, "real"))
 	}
+	expectedTarget, targetErr := filepath.EvalSymlinks(target)
+	if targetErr != nil {
+		t.Fatal(targetErr)
+	}
 	resolved, err := filepath.EvalSymlinks(logical)
-	if err != nil || cleanSeatbeltPath(resolved) != cleanSeatbeltPath(target) {
+	if err != nil || cleanSeatbeltPath(resolved) != cleanSeatbeltPath(expectedTarget) {
 		t.Fatalf("symlink resolution = %q, %v", resolved, err)
 	}
 	if _, _, err := buildSeatbeltPolicy(root, &profile, nil, ""); err != nil {
@@ -389,6 +441,11 @@ func TestSeatbeltProtectedAncestorsFollowResolvedTargetsLikeRust(t *testing.T) {
 	root := t.TempDir()
 	logical := filepath.Join(root, ".git")
 	resolved := filepath.Join(root, "real", "nested", ".git")
+	// Only existing metadata is a read-only carveout, so the fixture creates the
+	// logical `.git` before swapping in the resolved target.
+	if err := os.MkdirAll(logical, 0o755); err != nil {
+		t.Fatalf("MkdirAll(%q) error = %v", logical, err)
+	}
 	previous := seatbeltSymlinkResolver
 	seatbeltSymlinkResolver = func(path string) string {
 		if cleanSeatbeltPath(path) == cleanSeatbeltPath(logical) {

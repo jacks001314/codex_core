@@ -1,0 +1,33 @@
+{
+  "name": "memory-long-session",
+  "commit": "fb6a01cf",
+  "started_at": "2026-10-29T16:46:23.0474927+08:00",
+  "ended_at": "2026-10-29T16:46:31.5612895+08:00",
+  "env": {
+    "elapsed": "7.7120928s",
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows",
+    "goroutines_final": "6",
+    "payload_bytes": "4096",
+    "turns": "1500"
+  },
+  "metrics": {
+    "memory.heap_first_quarter_bytes": 11798064,
+    "memory.heap_last_quarter_bytes": 14786952,
+    "memory.peak_heap_bytes": 17935856
+  },
+  "checks": [
+    {
+      "name": "memory.peak_heap",
+      "passed": true,
+      "detail": "peak=17935856 budget=536870912"
+    },
+    {
+      "name": "memory.heap_trend",
+      "passed": true,
+      "detail": "first_quarter=11798064 last_quarter=14786952 limit=84805960"
+    }
+  ],
+  "passed": true
+}

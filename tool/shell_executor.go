@@ -77,6 +77,11 @@ type ShellExecutorOptions struct {
 	// inherited or client-provided values.
 	CodexVersion            string
 	UnifiedExecEnvironments []UnifiedExecEnvironment
+	// HasPowerShell reports whether any ready turn environment runs PowerShell,
+	// which selects the PowerShell-specific `login` guidance (Rust #61744). Nil
+	// derives the answer from UnifiedExecEnvironments and falls back to the
+	// session shell when the turn selects no explicit environment.
+	HasPowerShell *bool
 	// EnvironmentCheck carries the turn's environment readiness so the executor
 	// reports the same unusable-environment error as Rust's
 	// `resolve_tool_environment` (Rust #50741/#50962). Nil keeps the
@@ -84,14 +89,18 @@ type ShellExecutorOptions struct {
 	// environment id", and no configured environment means the implicit local
 	// one).
 	EnvironmentCheck *UnifiedExecEnvironmentCheck
-	// IncludeShellParameter / IncludeLoginParameter / IncludeEnvironmentID are
-	// Rust #50962's ExecCommandHandlerOptions decisions, which its spec plan
-	// computes from the selected environments and the `stable_environment_tools`
-	// feature. Nil keeps Go's pre-#50962 derivation.
-	IncludeShellParameter  *bool
-	IncludeLoginParameter  *bool
-	IncludeEnvironmentID   *bool
-	ManagedNetworkResolver ManagedNetworkResolver
+	// IncludeShellParameter / IncludeLoginParameter are Rust #50962's
+	// ExecCommandHandlerOptions decisions, which its spec plan computes from the
+	// selected environments. Nil keeps Go's pre-#50962 derivation.
+	IncludeShellParameter *bool
+	IncludeLoginParameter *bool
+	// EnvironmentIDDescription is Rust #65434's
+	// `ExecCommandHandlerOptions::environment_id_description`: the exact
+	// description the `environment_id` selector carries. Nil keeps Go's
+	// derivation (the legacy text while several environments are resolved), and
+	// an empty description omits the selector.
+	EnvironmentIDDescription *string
+	ManagedNetworkResolver   ManagedNetworkResolver
 	// PluginMetricsResolver resolves a trusted plugin analytics operation for
 	// one shell command (Rust #38252).
 	PluginMetricsResolver func(command []string, cwd string) *plugin.ResolvedPluginMetricsOperation
@@ -117,6 +126,10 @@ type ShellExecutorOptions struct {
 	GrantedPermissions func(turnID, environmentID string) *sandbox.AdditionalPermissionProfile
 	// WarningSink receives best-effort user-visible launch warnings.
 	WarningSink func(string)
+	// OnLaunch runs immediately before each process launch attempt. App-server
+	// uses it to hand an approved proposal from review to command execution,
+	// including a sandbox retry (Rust #64349).
+	OnLaunch func(*Invocation)
 	// OneShot marks an executor as completion-only (Rust #41393): used when
 	// resumable unified execution is disabled, it runs an `exec_command` to
 	// completion (no PTY/session, no write_stdin), exposes a `timeout_ms`
@@ -127,39 +140,47 @@ type ShellExecutorOptions struct {
 	// defaults to true; when false the `tty` parameter is omitted from the
 	// tool schema and an explicit `tty: true` call is rejected.
 	AllowTTY *bool
+	// ApplyPatch carries the turn's apply_patch dependencies so an exec command
+	// that submits an apply_patch heredoc applies the patch directly (Rust
+	// `intercept_apply_patch`, #57573/#65077). Nil leaves every command on the
+	// shell path.
+	ApplyPatch *ApplyPatchExecutorOptions
 }
 
 type ShellExecutor struct {
-	runner                   ShellRunner
-	shell                    *Shell
-	validation               ShellValidationOptions
-	toolName                 ToolName
-	approval                 ShellApprovalFunc
-	decisionSink             ToolDecisionSink
-	maxOutputTokens          *int
-	unifiedExec              *UnifiedExecManager
-	unifiedExecEvents        UnifiedExecEventSink
-	unifiedExecSpans         UnifiedExecSpanSink
-	unifiedExecThreadID      string
-	unifiedExecTurnID        string
-	shellEnvironmentPolicy   map[string]any
-	sessionID                string
-	codexVersion             string
-	unifiedExecEnvironments  []UnifiedExecEnvironment
-	environmentCheck         *UnifiedExecEnvironmentCheck
-	shellParameterOverride   *bool
-	loginParameterOverride   *bool
-	environmentIDOverride    *bool
-	managedNetworkResolver   ManagedNetworkResolver
-	pluginMetricsResolver    func(command []string, cwd string) *plugin.ResolvedPluginMetricsOperation
-	snapshotProvider         func(ctx context.Context, request SnapshotProviderRequest) SnapshotProviderResult
-	shellSnapshotMode        string
-	pluginMeasurementTracker func(context.Context, plugin.PluginMeasurementBatch)
-	modelContext             func() (modelSlug string, reasoningEffort string)
-	grantedPermissions       func(turnID, environmentID string) *sandbox.AdditionalPermissionProfile
-	warningSink              func(string)
-	oneShot                  bool
-	allowTTY                 bool
+	runner                           ShellRunner
+	shell                            *Shell
+	validation                       ShellValidationOptions
+	toolName                         ToolName
+	approval                         ShellApprovalFunc
+	decisionSink                     ToolDecisionSink
+	maxOutputTokens                  *int
+	unifiedExec                      *UnifiedExecManager
+	unifiedExecEvents                UnifiedExecEventSink
+	unifiedExecSpans                 UnifiedExecSpanSink
+	unifiedExecThreadID              string
+	unifiedExecTurnID                string
+	shellEnvironmentPolicy           map[string]any
+	sessionID                        string
+	codexVersion                     string
+	unifiedExecEnvironments          []UnifiedExecEnvironment
+	hasPowerShell                    *bool
+	environmentCheck                 *UnifiedExecEnvironmentCheck
+	shellParameterOverride           *bool
+	loginParameterOverride           *bool
+	environmentIDDescriptionOverride *string
+	managedNetworkResolver           ManagedNetworkResolver
+	pluginMetricsResolver            func(command []string, cwd string) *plugin.ResolvedPluginMetricsOperation
+	snapshotProvider                 func(ctx context.Context, request SnapshotProviderRequest) SnapshotProviderResult
+	shellSnapshotMode                string
+	pluginMeasurementTracker         func(context.Context, plugin.PluginMeasurementBatch)
+	modelContext                     func() (modelSlug string, reasoningEffort string)
+	grantedPermissions               func(turnID, environmentID string) *sandbox.AdditionalPermissionProfile
+	warningSink                      func(string)
+	onLaunch                         func(*Invocation)
+	oneShot                          bool
+	allowTTY                         bool
+	applyPatch                       *ApplyPatchExecutorOptions
 }
 
 type ShellApprovalDecision struct {
@@ -170,6 +191,12 @@ type ShellApprovalDecision struct {
 	// denial (Session::request_approval -> ToolError::Rejected(message)).
 	DenyReason string
 }
+
+// ErrApprovalTurnTransition marks an approval the app-server canceled because
+// the thread moved to another turn. Rust drops the request entirely; the TUI
+// layer has already closed the command item, so this must not surface as a
+// tool failure.
+var ErrApprovalTurnTransition = errors.New("approval request canceled because the turn state changed")
 
 type ShellApprovalRequest struct {
 	Request    *ShellRequest
@@ -191,6 +218,22 @@ type ManagedNetworkResolution struct {
 }
 
 type ManagedNetworkResolver func(environmentID string, remote bool) (*ManagedNetworkResolution, error)
+
+// managedNetworkEnforcement mirrors Rust #62050's SandboxNetwork: an executor
+// proxy that is explicitly disabled suppresses both its launch config and
+// managed-network enforcement. A missing launch config is different — a
+// controller-only proxy still requires the sandboxed attempt to enforce
+// managed networking.
+func managedNetworkEnforcement(resolution *ManagedNetworkResolution) (bool, *execserver.RemoteNetworkProxyLaunchConfig) {
+	if resolution == nil {
+		return false, nil
+	}
+	remoteNetworkProxy := resolution.RemoteNetworkProxy
+	if remoteNetworkProxy != nil && !remoteNetworkProxy.Proxy.Enabled {
+		remoteNetworkProxy = nil
+	}
+	return resolution.ManagedNetwork != nil || remoteNetworkProxy != nil, remoteNetworkProxy
+}
 
 func NewShellExecutor(options *ShellExecutorOptions) *ShellExecutor {
 	executor := &ShellExecutor{
@@ -228,10 +271,11 @@ func NewShellExecutor(options *ShellExecutorOptions) *ShellExecutor {
 	executor.sessionID = options.SessionID
 	executor.codexVersion = strings.TrimSpace(options.CodexVersion)
 	executor.unifiedExecEnvironments = cloneUnifiedExecEnvironments(options.UnifiedExecEnvironments)
+	executor.hasPowerShell = cloneBoolPtr(options.HasPowerShell)
 	executor.environmentCheck = cloneUnifiedExecEnvironmentCheck(options.EnvironmentCheck)
 	executor.shellParameterOverride = cloneBoolPtr(options.IncludeShellParameter)
 	executor.loginParameterOverride = cloneBoolPtr(options.IncludeLoginParameter)
-	executor.environmentIDOverride = cloneBoolPtr(options.IncludeEnvironmentID)
+	executor.environmentIDDescriptionOverride = cloneStringValuePtr(options.EnvironmentIDDescription)
 	executor.managedNetworkResolver = options.ManagedNetworkResolver
 	executor.pluginMetricsResolver = options.PluginMetricsResolver
 	executor.snapshotProvider = options.SnapshotProvider
@@ -240,7 +284,9 @@ func NewShellExecutor(options *ShellExecutorOptions) *ShellExecutor {
 	executor.modelContext = options.ModelContext
 	executor.grantedPermissions = options.GrantedPermissions
 	executor.warningSink = options.WarningSink
+	executor.onLaunch = options.OnLaunch
 	executor.oneShot = options.OneShot
+	executor.applyPatch = cloneApplyPatchExecutorOptions(options.ApplyPatch)
 	if options.AllowTTY != nil {
 		executor.allowTTY = *options.AllowTTY
 	}
@@ -297,7 +343,7 @@ func (e *ShellExecutor) Spec() Spec {
 					"minimum": 0,
 				},
 				"shell":               map[string]any{"type": "string"},
-				"login":               map[string]any{"type": "boolean"},
+				"login":               map[string]any{"type": "boolean", "description": e.loginDescription()},
 				"tty":                 map[string]any{"type": "boolean"},
 				"sandbox_permissions": map[string]any{"type": "string"},
 				"additional_permissions": map[string]any{
@@ -333,7 +379,7 @@ func (e *ShellExecutor) oneShotExecSpec() Spec {
 				"timeout_ms":             map[string]any{"type": "integer", "minimum": 0, "description": "Maximum command runtime. Defaults to 10000 ms."},
 				"max_output_tokens":      map[string]any{"type": "integer", "minimum": 0, "description": "Output token budget."},
 				"shell":                  map[string]any{"type": "string"},
-				"login":                  map[string]any{"type": "boolean"},
+				"login":                  map[string]any{"type": "boolean", "description": e.loginDescription()},
 				"sandbox_permissions":    map[string]any{"type": "string"},
 				"additional_permissions": map[string]any{"type": "object"},
 				"justification":          map[string]any{"type": "string"},
@@ -364,7 +410,7 @@ func (e *ShellExecutor) shellCommandSpec() Spec {
 	if e.validation.AllowLoginShell {
 		properties["login"] = map[string]any{
 			"type":        "boolean",
-			"description": "True runs with login shell semantics; false disables them. Defaults to true.",
+			"description": e.loginDescription(),
 		}
 	}
 	for key, schema := range unifiedExecApprovalProperties(e.validation.AdditionalPermissionsAllowed) {
@@ -427,7 +473,7 @@ func (e *ShellExecutor) unifiedExecSpec() Spec {
 		},
 		"max_output_tokens": map[string]any{
 			"type":        "number",
-			"description": "Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy.",
+			"description": shellOutputBudgetDescription,
 		},
 	}
 	// Rust #50962 `include_shell_parameter`: the zsh-fork shell mode pins the
@@ -448,13 +494,13 @@ func (e *ShellExecutor) unifiedExecSpec() Spec {
 	if e.includeLoginParameter(e.validation.AllowLoginShell) {
 		properties["login"] = map[string]any{
 			"type":        "boolean",
-			"description": "True runs the shell with -l/-i semantics; false disables them. Defaults to true.",
+			"description": e.loginDescription(),
 		}
 	}
-	if e.includeEnvironmentID() {
+	if description := e.environmentIDDescription(); description != "" {
 		properties["environment_id"] = map[string]any{
 			"type":        "string",
-			"description": "Environment id from <environment_context>. Omit to use the primary environment.",
+			"description": description,
 		}
 	}
 	for key, schema := range unifiedExecApprovalProperties(e.validation.AdditionalPermissionsAllowed) {
@@ -477,18 +523,59 @@ func (e *ShellExecutor) unifiedExecSpec() Spec {
 	if includeWindowsGuidance {
 		description += "\n\n" + unifiedExecWindowsShellGuidance
 	}
-	return Spec{
-		Name:        e.toolName,
-		Description: description,
-		InputSchema: map[string]any{
-			"type":                 "object",
-			"required":             []string{"cmd"},
-			"additionalProperties": false,
-			"properties":           properties,
-		},
-		OutputSchema: unifiedExecOutputSchema(),
-		Parallel:     true,
+	schema := map[string]any{
+		"type":                 "object",
+		"required":             []string{"cmd"},
+		"additionalProperties": false,
+		"properties":           properties,
 	}
+	return Spec{
+		Name:                e.toolName,
+		Description:         description,
+		InputSchema:         schema,
+		CodeModeInputSchema: codeModeShellInputSchema(schema),
+		OutputSchema:        unifiedExecOutputSchema(),
+		Parallel:            true,
+	}
+}
+
+// Direct (Responses API) shell budget documentation.
+const shellOutputBudgetDescription = "Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy."
+
+// Code Mode returns every captured byte up to policy limits when the budget is
+// omitted, so its declaration cannot advertise the direct 10,000-token default
+// (Rust #67010).
+const codeModeShellOutputBudgetDescription = "Output token budget. If omitted, return all captured output up to policy limits."
+
+// codeModeShellInputSchema builds the Code Mode variant of a shell tool input
+// schema. Rust #67010 gives `exec_command` and `write_stdin` Code Mode-specific
+// `max_output_tokens` documentation while their direct specs keep the
+// 10,000-token default; every other rule of the schema is unchanged.
+func codeModeShellInputSchema(schema map[string]any) map[string]any {
+	properties, ok := schema["properties"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	budget, ok := properties["max_output_tokens"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	clonedProperties := make(map[string]any, len(properties))
+	for name, property := range properties {
+		clonedProperties[name] = property
+	}
+	clonedBudget := make(map[string]any, len(budget))
+	for field, value := range budget {
+		clonedBudget[field] = value
+	}
+	clonedBudget["description"] = codeModeShellOutputBudgetDescription
+	clonedProperties["max_output_tokens"] = clonedBudget
+	clonedSchema := make(map[string]any, len(schema))
+	for field, value := range schema {
+		clonedSchema[field] = value
+	}
+	clonedSchema["properties"] = clonedProperties
+	return clonedSchema
 }
 
 // modelVisibleShell returns the shell that an exec_command without an explicit
@@ -502,6 +589,38 @@ func (e *ShellExecutor) modelVisibleShell() *Shell {
 		return e.unifiedExecEnvironments[0].Shell
 	}
 	return e.sessionShell()
+}
+
+// loginDescription mirrors Rust #61744: PowerShell turns explain that
+// `login: false` skips profiles, while every other shell inherits the setting.
+func (e *ShellExecutor) loginDescription() string {
+	if e.hasPowerShellEnvironment() {
+		return "Login-shell startup. In PowerShell, false skips profiles. Keep them enabled for profile-defined commands, even unattended. Omit to inherit."
+	}
+	return "Request login-shell startup. Omit to inherit."
+}
+
+// hasPowerShellEnvironment reports whether any ready turn environment runs
+// PowerShell (Rust spec_plan's `has_powershell`). A turn that selects no
+// explicit environment runs under the session shell, which stands in for the
+// implicit local environment Rust always reports.
+func (e *ShellExecutor) hasPowerShellEnvironment() bool {
+	if e == nil {
+		return false
+	}
+	if e.hasPowerShell != nil {
+		return *e.hasPowerShell
+	}
+	if len(e.unifiedExecEnvironments) > 0 {
+		for _, environment := range e.unifiedExecEnvironments {
+			if environment.Shell != nil && environment.Shell.Type == ShellPowerShell {
+				return true
+			}
+		}
+		return false
+	}
+	shell := e.sessionShell()
+	return shell != nil && shell.Type == ShellPowerShell
 }
 
 // modelVisiblePlatformOS returns the executor OS reported by the selected
@@ -722,10 +841,11 @@ func (e *ShellExecutor) prepareExecCommand(invocation *Invocation) (*execCommand
 			// launches keep the proxy so denied reads stay enforced.
 			attemptPermissions := sandbox.SandboxPermissionsPreservingDeniedReads(args.SandboxPermissions, validation.PermissionProfile)
 			if attemptPermissions != sandbox.SandboxPermissionsRequireEscalated {
+				enforceManagedNetwork, remoteNetworkProxy := managedNetworkEnforcement(resolvedNetwork)
 				validation.Env = resolvedNetwork.Env
-				validation.EnforceManagedNetwork = resolvedNetwork.ManagedNetwork != nil || resolvedNetwork.RemoteNetworkProxy != nil
+				validation.EnforceManagedNetwork = enforceManagedNetwork
 				validation.ManagedNetwork = resolvedNetwork.ManagedNetwork
-				validation.RemoteNetworkProxy = resolvedNetwork.RemoteNetworkProxy
+				validation.RemoteNetworkProxy = remoteNetworkProxy
 				validation.NetworkPolicyDecider = resolvedNetwork.NetworkPolicyDecider
 				validation.NetworkPolicyDecisionTimeout = resolvedNetwork.NetworkPolicyDecisionTimeout
 				if validation.Env[network.CredentialBrokerActiveEnvKey] == "1" {
@@ -822,6 +942,15 @@ func (e *ShellExecutor) Execute(ctx context.Context, invocation *Invocation) (*O
 		if e.approval != nil {
 			decision, approvalErr := e.approval(ctx, &ShellApprovalRequest{Request: req, Invocation: invocation})
 			if approvalErr != nil {
+				// Rust #61841: a turn transition cancels the pending approval and
+				// the app-server closes the command item itself. Report the
+				// cancellation without turning it into a tool failure.
+				if errors.Is(approvalErr, ErrApprovalTurnTransition) {
+					return &Output{
+						Success: false,
+						Data:    shellApprovalDeniedData(req, "turnTransition"),
+					}, nil
+				}
 				body := "Approval request failed: " + approvalErr.Error()
 				return &Output{
 					Success:    false,
@@ -1067,6 +1196,9 @@ func (e *ShellExecutor) Execute(ctx context.Context, invocation *Invocation) (*O
 		req.UnifiedExecTurnID = e.unifiedExecTurnID
 	}
 	runAttempt := func(attempt *ShellRequest) (*ShellResult, error) {
+		if e.onLaunch != nil {
+			e.onLaunch(invocation)
+		}
 		if useUnifiedExec {
 			return e.unifiedExec.Exec(ctx, attempt, invocation.CallID)
 		}
@@ -1175,6 +1307,7 @@ func (e *ShellExecutor) retrySandboxDenied(
 	retry.ApprovalRequired = true
 	retry.ApprovalReason = sandboxDenialRetryReason
 	retry.Justification = sandboxDenialRetryReason
+	retry.SandboxDenialRetry = true
 	decision, err := e.approval(ctx, &ShellApprovalRequest{Request: &retry, Invocation: invocation})
 	if err != nil || !decision.Approved {
 		return nil, nil
@@ -1196,6 +1329,7 @@ func (e *ShellExecutor) retrySandboxDenied(
 	launch.SandboxProfile = buildShellSandboxProfile(profile, nil, launch.CWD)
 	launch.ApprovalRequired = false
 	launch.ApprovalReason = ""
+	launch.SandboxDenialRetry = false
 	// The retried launch reports the backend it really runs under so a later
 	// permission-denied line is not classified against the sandbox it left.
 	noSandbox := sandbox.SandboxTypeNone
@@ -1203,31 +1337,30 @@ func (e *ShellExecutor) retrySandboxDenied(
 	return run(&launch)
 }
 
-// resolveUnifiedExecEnvironment mirrors Rust's `resolve_tool_environment`
-// (Rust #50741/#50962): an environment the turn resolved is used directly, and
-// an environment that cannot be used reports either the tool's legacy message
-// (`stable_environment_tools` off, the upstream default) or the shared
-// waiting message (feature on, where a selected environment that is still
-// starting is not an unknown one).
+// resolveUnifiedExecEnvironment mirrors Rust's
+// `TurnEnvironmentSnapshot::resolve_env` (Rust #65434) for the shell family: the
+// sole selected environment is the default, a turn with several selections has
+// no default, an id the turn did not select is unknown, and a selected
+// environment without a usable executor is reported as unavailable.
 func (e *ShellExecutor) resolveUnifiedExecEnvironment(requested string) (*UnifiedExecEnvironment, error) {
 	if e == nil {
 		if requested != "" {
-			return nil, fmt.Errorf("unknown turn environment id `%s`", requested)
+			return nil, ToolEnvironmentNotSelectedError(requested)
 		}
 		return nil, nil
 	}
-	for i := range e.unifiedExecEnvironments {
-		if e.unifiedExecEnvironments[i].ID == requested && requested != "" {
-			environment := e.unifiedExecEnvironments[i]
-			return &environment, nil
-		}
-	}
 	if e.environmentCheck == nil {
-		// Pre-#50962 behavior: no configured environment means the implicit
-		// local one; anything else is unknown.
+		// Pre-#50962 behavior for hosts that never modelled readiness: a
+		// resolved environment is used directly, anything else is unknown.
+		for i := range e.unifiedExecEnvironments {
+			if requested != "" && e.unifiedExecEnvironments[i].ID == requested {
+				environment := e.unifiedExecEnvironments[i]
+				return &environment, nil
+			}
+		}
 		if len(e.unifiedExecEnvironments) == 0 {
 			if requested != "" {
-				return nil, fmt.Errorf("unknown turn environment id `%s`", requested)
+				return nil, ToolEnvironmentNotSelectedError(requested)
 			}
 			return nil, nil
 		}
@@ -1235,40 +1368,38 @@ func (e *ShellExecutor) resolveUnifiedExecEnvironment(requested string) (*Unifie
 			environment := e.unifiedExecEnvironments[0]
 			return &environment, nil
 		}
-		return nil, fmt.Errorf("unknown turn environment id `%s`", requested)
+		return nil, ToolEnvironmentNotSelectedError(requested)
 	}
-	if requested == "" {
-		if len(e.unifiedExecEnvironments) > 0 {
-			environment := e.unifiedExecEnvironments[0]
+	resolved, err := resolveToolEnvironmentID(e.environmentCheck, resolvedExecutorIDs(e.unifiedExecEnvironments), requested)
+	if err != nil {
+		return nil, err
+	}
+	for i := range e.unifiedExecEnvironments {
+		if resolved != "" && e.unifiedExecEnvironments[i].ID == resolved {
+			environment := e.unifiedExecEnvironments[i]
 			return &environment, nil
 		}
-		if e.hasUsableEnvironment() {
-			// The usable environment is Go's implicit local executor.
-			return nil, nil
-		}
-		return nil, e.unavailableEnvironmentError("")
 	}
-	if isLocalEnvironmentID(requested) && e.hasUsableEnvironment() {
-		// Rust's local environment is a first-class ready turn environment; Go
-		// leaves it implicit whenever the host resolved no executor for it.
-		return nil, nil
-	}
-	if !e.environmentCheck.StableEnvironmentTools || !e.environmentCheck.selects(requested) {
-		return nil, fmt.Errorf("unknown turn environment id `%s`", requested)
-	}
-	return nil, e.unavailableEnvironmentError(requested)
+	// The resolved id is the implicit local environment, which Go leaves out of
+	// the resolved executor list.
+	return nil, nil
 }
 
-// unavailableEnvironmentError is Rust's `legacy_unavailable_message` /
-// #50741 waiting message split (Rust #50962).
-func (e *ShellExecutor) unavailableEnvironmentError(requested string) error {
-	if e != nil && e.environmentCheck != nil && e.environmentCheck.StableEnvironmentTools {
-		return errors.New(UnifiedUnavailableEnvironmentMessage)
+// resolvedExecutorIDs exposes only the resolved executors to the shared
+// resolution, so a selected environment without a usable handle is reported as
+// unavailable instead of borrowing another environment's executor.
+type resolvedExecutorIDs []UnifiedExecEnvironment
+
+func (r resolvedExecutorIDs) FileSystemFor(environmentID string) (EnvironmentFileSystem, bool) {
+	if environmentID == "" {
+		return nil, false
 	}
-	if requested != "" {
-		return fmt.Errorf("unknown turn environment id `%s`", requested)
+	for i := range r {
+		if r[i].ID == environmentID {
+			return nil, true
+		}
 	}
-	return errors.New(UnifiedExecUnavailableMessage)
+	return nil, false
 }
 
 // selects reports whether the turn selected this environment, whether or not its
@@ -1519,6 +1650,16 @@ func cloneNonNegativeInt(value *int) *int {
 	return &cloned
 }
 
+// cloneStringValuePtr copies a caller-supplied schema description so a later
+// mutation of the options cannot change a registered tool's declaration.
+func cloneStringValuePtr(value *string) *string {
+	if value == nil {
+		return nil
+	}
+	cloned := *value
+	return &cloned
+}
+
 func cloneBoolPtr(value *bool) *bool {
 	if value == nil {
 		return nil
@@ -1565,12 +1706,6 @@ func inputSchemaProperties(spec Spec) map[string]any {
 	return properties
 }
 
-// stableEnvironmentTools reports whether the default-off
-// `stable_environment_tools` feature is on for this executor (Rust #50962).
-func (e *ShellExecutor) stableEnvironmentTools() bool {
-	return e != nil && e.environmentCheck != nil && e.environmentCheck.StableEnvironmentTools
-}
-
 // includeShellParameter mirrors Rust #50962's `include_shell_parameter`: the
 // `shell` argument stays on the schema unless the turn pins a zsh-fork shell
 // and no usable environment is remote. Nil (an executor built without a tool
@@ -1593,14 +1728,19 @@ func (e *ShellExecutor) includeLoginParameter(defaultValue bool) bool {
 	return defaultValue
 }
 
-// includeEnvironmentID mirrors Rust #50962's `include_environment_id`
-// (`ToolEnvironmentMode::Multiple`). Nil keeps Go's pre-#50962 derivation, which
-// counts the resolved (usable) environments.
-func (e *ShellExecutor) includeEnvironmentID() bool {
-	if e != nil && e.environmentIDOverride != nil {
-		return *e.environmentIDOverride
+// environmentIDDescription mirrors Rust #65434's
+// `executor_environment_id_description`. The caller supplies the description
+// from the turn's feature set; without one Go keeps its pre-#65434 derivation,
+// which advertises the selector (with the legacy wording) once more than one
+// environment is resolved.
+func (e *ShellExecutor) environmentIDDescription() string {
+	if e != nil && e.environmentIDDescriptionOverride != nil {
+		return *e.environmentIDDescriptionOverride
 	}
-	return e != nil && len(e.unifiedExecEnvironments) > 1
+	if e != nil && len(e.unifiedExecEnvironments) > 1 {
+		return EnvironmentIDLegacyDescription
+	}
+	return ""
 }
 
 // hasUsableEnvironment reports whether the turn has at least one usable selected
@@ -1655,7 +1795,7 @@ func (e *ShellExecutor) PreToolUsePayload(invocation *Invocation) (*PreToolUsePa
 		return nil, false
 	}
 	return &PreToolUsePayload{
-		ToolName:  bashHookToolName(),
+		ToolName:  BashHookToolName(),
 		ToolInput: shellHookInput(args),
 		ToolCWD:   e.hookToolCWD(args),
 	}, true
@@ -1707,7 +1847,7 @@ func (e *ShellExecutor) PostToolUsePayload(invocation *Invocation, output *Outpu
 		toolUseID = eventCallID
 	}
 	return &PostToolUsePayload{
-		ToolName:     bashHookToolName(),
+		ToolName:     BashHookToolName(),
 		ToolUseID:    toolUseID,
 		ToolInput:    shellHookInput(args),
 		ToolResponse: response,
@@ -1839,8 +1979,15 @@ func (e *ShellExecutor) validationOptions() ShellValidationOptions {
 	return opts
 }
 
-func bashHookToolName() *HookToolName {
-	return &HookToolName{Name: "Bash"}
+// BashHookName is the hook-facing name of shell-like tools (Rust
+// `HookToolName::bash`), which hook matchers and hook stdin both see.
+const BashHookName = "Bash"
+
+// BashHookToolName returns the hook identity for shell-like tools, which
+// serializes as `Bash` for hook matchers and hook stdin (Rust
+// `HookToolName::bash`).
+func BashHookToolName() *HookToolName {
+	return &HookToolName{Name: BashHookName}
 }
 
 // injectSessionIDEnv exposes the shared root-session identity to shell child

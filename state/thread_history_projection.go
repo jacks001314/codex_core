@@ -103,16 +103,60 @@ WHERE thread_id = ?`, threadID).Scan(&byteOffset, &ordinal)
 // runtime must use StateRuntime.MaterializeThreadHistory so their write is
 // admitted like every other thread-history writer (Rust #60006(b)).
 func MaterializeThreadHistory(ctx context.Context, db *sql.DB, threadID string, rolloutPath string, initialOrdinal uint64, subagentHistoryStartOrdinal *uint64) error {
-	return materializeThreadHistory(ctx, db, nil, threadID, rolloutPath, initialOrdinal, subagentHistoryStartOrdinal)
+	return materializeThreadHistory(ctx, db, nil, nil, threadID, rolloutPath, func() (uint64, *uint64, error) {
+		return initialOrdinal, subagentHistoryStartOrdinal, nil
+	}, nil)
 }
 
 // MaterializeThreadHistory projects one rollout suffix under the runtime's
 // single-writer admission.
 func (r *StateRuntime) MaterializeThreadHistory(ctx context.Context, db *sql.DB, threadID string, rolloutPath string, initialOrdinal uint64, subagentHistoryStartOrdinal *uint64) error {
-	return materializeThreadHistory(ctx, db, r.acquireHistoryWriter, threadID, rolloutPath, initialOrdinal, subagentHistoryStartOrdinal)
+	ctx, cancel := r.historyAcquireContext(ctx)
+	defer cancel()
+	return materializeThreadHistory(ctx, db, r.acquireHistoryWriter, r.turnChangeSinkFor(threadID, rolloutPath), threadID, rolloutPath, func() (uint64, *uint64, error) {
+		return initialOrdinal, subagentHistoryStartOrdinal, nil
+	}, nil)
 }
 
-func materializeThreadHistory(ctx context.Context, db *sql.DB, admit func(context.Context) (func(), error), threadID string, rolloutPath string, initialOrdinal uint64, subagentHistoryStartOrdinal *uint64) error {
+// MaterializeThreadHistoryDurableSuffix projects the durable suffix of a flushed
+// rollout. When the saved projection already covers the plain rollout's length
+// the call returns after one checkpoint read, so a flush with no new durable
+// bytes neither opens the rollout nor reads its metadata (Rust #62085).
+func MaterializeThreadHistoryDurableSuffix(ctx context.Context, db *sql.DB, threadID string, rolloutPath string, flushedLen *uint64) error {
+	return materializeThreadHistory(ctx, db, nil, nil, threadID, rolloutPath, threadHistoryOrdinalsFromRollout(rolloutPath), flushedLen)
+}
+
+// MaterializeThreadHistoryDurableSuffix projects one flushed rollout suffix
+// under the runtime's single-writer admission.
+func (r *StateRuntime) MaterializeThreadHistoryDurableSuffix(ctx context.Context, db *sql.DB, threadID string, rolloutPath string, flushedLen *uint64) error {
+	ctx, cancel := r.historyAcquireContext(ctx)
+	defer cancel()
+	return materializeThreadHistory(ctx, db, r.acquireHistoryWriter, r.turnChangeSinkFor(threadID, rolloutPath), threadID, rolloutPath, threadHistoryOrdinalsFromRollout(rolloutPath), flushedLen)
+}
+
+// threadHistoryOrdinalsFromRollout mirrors Rust's in-materializer metadata read:
+// the history base and subagent start ordinal come from the rollout header.
+func threadHistoryOrdinalsFromRollout(rolloutPath string) func() (uint64, *uint64, error) {
+	return func() (uint64, *uint64, error) {
+		meta, err := rollout.FirstSessionMeta(rolloutPath)
+		if err != nil {
+			return 0, nil, fmt.Errorf("read rollout metadata %s: %w", rolloutPath, err)
+		}
+		initialOrdinal := uint64(0)
+		if meta.HistoryBase != nil {
+			initialOrdinal = meta.HistoryBase.EndOrdinalExclusive
+		}
+		return initialOrdinal, meta.SubagentHistoryStartOrdinal, nil
+	}
+}
+
+// projectionCoversFlushedLength mirrors Rust #62085: a nonzero saved offset
+// equal to the plain rollout's length leaves no durable bytes to project.
+func projectionCoversFlushedLength(checkpoint *ThreadHistoryProjectionState, flushedLen *uint64) bool {
+	return checkpoint != nil && checkpoint.NextRolloutByteOffset > 0 && flushedLen != nil && *flushedLen == checkpoint.NextRolloutByteOffset
+}
+
+func materializeThreadHistory(ctx context.Context, db *sql.DB, admit func(context.Context) (func(), error), sink *turnChangeSink, threadID string, rolloutPath string, loadOrdinals func() (uint64, *uint64, error), flushedLen *uint64) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -124,6 +168,14 @@ func materializeThreadHistory(ctx context.Context, db *sql.DB, admit func(contex
 		return errors.New("thread id is required")
 	}
 	checkpoint, err := LoadThreadHistoryProjectionState(ctx, db, threadID)
+	if err != nil {
+		return err
+	}
+	// Rust #62085 checks the flushed length before the rollout header is read.
+	if projectionCoversFlushedLength(checkpoint, flushedLen) {
+		return nil
+	}
+	initialOrdinal, subagentHistoryStartOrdinal, err := loadOrdinals()
 	if err != nil {
 		return err
 	}
@@ -151,8 +203,14 @@ func materializeThreadHistory(ctx context.Context, db *sql.DB, admit func(contex
 	if len(steps) == 0 && startOffset == nextOffset {
 		return nil
 	}
-	return applyThreadHistoryProjection(ctx, db, admit, threadID, startOffset, nextOffset, initialOrdinal, subagentHistoryStartOrdinal, steps)
+	return applyThreadHistoryProjection(ctx, db, admit, sink, threadID, rolloutPath, startOffset, nextOffset, initialOrdinal, subagentHistoryStartOrdinal, steps)
 }
+
+// ErrThreadHistoryNotFound reports a projection batch whose thread no longer
+// exists: deletion removed the rollout before clearing its checkpoint, so a
+// batch already read from that file must not recreate the history (Rust
+// #63456 `ThreadNotFound`).
+var ErrThreadHistoryNotFound = errors.New("thread not found")
 
 // readThreadHistoryProjectionSteps mirrors Rust #53947's
 // `read_projection_steps` (`read_projection_steps_sync(..., || stop.is_closed())`
@@ -183,7 +241,7 @@ func readThreadHistoryProjectionSteps(ctx context.Context, rolloutPath string, s
 	})
 }
 
-func applyThreadHistoryProjection(ctx context.Context, db *sql.DB, admit func(context.Context) (func(), error), threadID string, startOffset uint64, nextOffset uint64, initialOrdinal uint64, subagentHistoryStartOrdinal *uint64, steps []rollout.ProjectionStep) (err error) {
+func applyThreadHistoryProjection(ctx context.Context, db *sql.DB, admit func(context.Context) (func(), error), sink *turnChangeSink, threadID string, rolloutPath string, startOffset uint64, nextOffset uint64, initialOrdinal uint64, subagentHistoryStartOrdinal *uint64, steps []rollout.ProjectionStep) (err error) {
 	if startOffset > maxSQLiteInteger || nextOffset > maxSQLiteInteger || initialOrdinal > maxSQLiteInteger {
 		return errors.New("thread history projection checkpoint exceeds SQLite integer range")
 	}
@@ -214,7 +272,7 @@ func applyThreadHistoryProjection(ctx context.Context, db *sql.DB, admit func(co
 		}
 	}()
 
-	expectedOffset, nextOrdinal := uint64(0), initialOrdinal
+	expectedOffset, committedOrdinal := uint64(0), initialOrdinal
 	var storedOffset, storedOrdinal int64
 	queryErr := conn.QueryRowContext(ctx, `
 SELECT next_rollout_byte_offset, next_rollout_ordinal
@@ -225,26 +283,65 @@ WHERE thread_id = ?`, threadID).Scan(&storedOffset, &storedOrdinal)
 		if storedOffset < 0 || storedOrdinal < 0 {
 			return fmt.Errorf("thread history projection for %s has a negative checkpoint", threadID)
 		}
-		expectedOffset, nextOrdinal = uint64(storedOffset), uint64(storedOrdinal)
+		expectedOffset, committedOrdinal = uint64(storedOffset), uint64(storedOrdinal)
 	case queryErr != sql.ErrNoRows:
 		return fmt.Errorf("read transactional thread history projection: %w", queryErr)
+	default:
+		// Rust #63456: deletion unlinks the rollout before clearing the
+		// checkpoint, so a missing checkpoint next to a missing rollout means a
+		// batch read from the deleted file must not recreate its history.
+		if strings.TrimSpace(rolloutPath) != "" {
+			if _, exists := rollout.ExistingRolloutPath(rolloutPath); !exists {
+				return fmt.Errorf("%w: %s", ErrThreadHistoryNotFound, threadID)
+			}
+		}
 	}
-	if expectedOffset != startOffset {
+	if expectedOffset < startOffset {
 		return fmt.Errorf("thread history projection for %s is behind durable rollout", threadID)
 	}
+	// Another reader may have committed part of this batch. Rust #63456 replays
+	// the covered prefix instead of failing, and a batch that is fully covered
+	// commits nothing.
+	replaying := expectedOffset > startOffset
+	if replaying && expectedOffset >= nextOffset {
+		if _, err := conn.ExecContext(context.Background(), `ROLLBACK`); err != nil {
+			return fmt.Errorf("rollback covered thread history projection: %w", err)
+		}
+		return nil
+	}
+	nextOrdinal := committedOrdinal
+	// Rust #66364: only a continuous, gap-free stream of decoded lines can be
+	// published to the turn-metadata subscriber, so track the bytes this batch
+	// verified in order and remember the ordinals that actually changed.
+	verified := sink != nil
+	verifiedEnd := expectedOffset
+	var changed []TurnChangeOrdinal
+	// Rust #66798 rotates the persisted-items revision only when this batch
+	// actually changed items, so a turn-only update keeps the revision clients
+	// already fetched item pages under.
+	itemsChanged := false
 	for _, step := range steps {
 		switch step.Kind {
 		case rollout.ProjectionSkippedOrdinalRange:
+			if replaying && step.EndOrdinalExclusive <= committedOrdinal {
+				continue
+			}
 			if step.Ordinal != nextOrdinal || step.EndOrdinalExclusive <= step.Ordinal {
 				return fmt.Errorf("thread history projection for %s has an invalid skipped ordinal range", threadID)
 			}
 			nextOrdinal = step.EndOrdinalExclusive
+			// A skipped line may belong to a later turn.
+			verified = false
 		case rollout.ProjectionLine:
+			if replaying && step.EndByteOffset <= expectedOffset {
+				continue
+			}
 			if step.Ordinal != nextOrdinal || step.Line == nil {
 				return fmt.Errorf("thread history projection for %s expected ordinal %d, got %d", threadID, nextOrdinal, step.Ordinal)
 			}
 			changes := threadHistoryChanges{}
-			if subagentHistoryStartOrdinal == nil || step.Ordinal >= *subagentHistoryStartOrdinal {
+			verifiable := subagentHistoryStartOrdinal == nil || step.Ordinal >= *subagentHistoryStartOrdinal
+			if verifiable {
 				changes, err = projectThreadHistoryLine(step.Line)
 				if err != nil {
 					return err
@@ -252,6 +349,19 @@ WHERE thread_id = ?`, threadID).Scan(&storedOffset, &storedOrdinal)
 			}
 			if err := applyThreadHistoryChanges(ctx, conn, threadID, step, changes); err != nil {
 				return err
+			}
+			itemsChanged = itemsChanged || len(changes.Items) > 0
+			// Inherited subagent history and a rollback marker describe history this
+			// batch cannot vouch for (Rust `verifiable`).
+			if verifiable && step.Line.ThreadRolledBack != nil {
+				verifiable = false
+			}
+			if verified {
+				verified = verifiable && verifiedEnd == step.StartByteOffset
+			}
+			verifiedEnd = step.EndByteOffset
+			if verified && (len(changes.Turns) > 0 || len(changes.Items) > 0) {
+				changed = append(changed, TurnChangeOrdinal{Ordinal: step.Ordinal, Turns: changes.Turns, Items: changes.Items})
 			}
 			if step.Ordinal == ^uint64(0) {
 				return errors.New("rollout ordinal exceeds integer range")
@@ -261,16 +371,44 @@ WHERE thread_id = ?`, threadID).Scan(&storedOffset, &storedOrdinal)
 			return fmt.Errorf("unknown thread history projection step %q", step.Kind)
 		}
 	}
+	// Rust #66798 keeps `items_revision` opaque and rotates it when this batch
+	// changed items, or when the stored checkpoint did not describe the byte
+	// offset this batch started from (an older writer advanced it alone). The
+	// revision's byte offset always follows the new checkpoint so a reader can
+	// tell a stale revision from a current one.
 	if _, err := conn.ExecContext(ctx, `
-INSERT INTO thread_history_projection_state (thread_id, next_rollout_byte_offset, next_rollout_ordinal)
-VALUES (?, ?, ?)
+INSERT INTO thread_history_projection_state (
+    thread_id,
+    next_rollout_byte_offset,
+    next_rollout_ordinal,
+    items_revision,
+    items_revision_byte_offset
+) VALUES (?1, ?2, ?3, hex(randomblob(16)), ?2)
 ON CONFLICT(thread_id) DO UPDATE SET
+    items_revision = CASE
+        WHEN ?4 OR items_revision_byte_offset IS NOT next_rollout_byte_offset
+        THEN excluded.items_revision
+        ELSE items_revision
+    END,
+    items_revision_byte_offset = excluded.next_rollout_byte_offset,
     next_rollout_byte_offset = excluded.next_rollout_byte_offset,
-    next_rollout_ordinal = excluded.next_rollout_ordinal`, threadID, sqliteInt(nextOffset), sqliteInt(nextOrdinal)); err != nil {
+    next_rollout_ordinal = excluded.next_rollout_ordinal`, threadID, sqliteInt(nextOffset), sqliteInt(nextOrdinal), boolToInt64(itemsChanged)); err != nil {
 		return fmt.Errorf("advance thread history projection: %w", err)
 	}
 	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
 		return fmt.Errorf("commit thread history projection: %w", err)
+	}
+	if sink != nil {
+		if !verified || verifiedEnd != nextOffset {
+			sink.stop()
+		} else {
+			sink.publish(TurnChange{
+				Rollout:         threadID,
+				StartByteOffset: expectedOffset,
+				EndByteOffset:   nextOffset,
+				Changes:         changed,
+			})
+		}
 	}
 	return nil
 }
@@ -279,6 +417,11 @@ func projectThreadHistoryLine(line *rollout.Line) (threadHistoryChanges, error) 
 	changes := threadHistoryChanges{}
 	if line != nil && line.Type == "realtime_item" {
 		return projectThreadHistoryRealtimeLine(line)
+	}
+	// The reader canonicalizes a persisted `response_item` line to `item`, which
+	// is also the in-memory name of a model history item.
+	if line != nil && (line.Type == "item" || line.Type == "response_item") {
+		return projectThreadHistoryResponseItemLine(line)
 	}
 	if line == nil || line.Type != "event_msg" || len(line.Payload) == 0 {
 		return changes, nil
@@ -378,6 +521,46 @@ func projectThreadHistoryRealtimeLine(line *rollout.Line) (threadHistoryChanges,
 	return changes, nil
 }
 
+// projectThreadHistoryResponseItemLine projects the realtime receipt a persisted
+// model message carries (Rust #62251: RolloutItem::realtime_item also reads
+// response items). The message keeps the only copy of the text; the receipt row
+// shares the message's rollout ordinal so realtime history keeps rollout order.
+func projectThreadHistoryResponseItemLine(line *rollout.Line) (threadHistoryChanges, error) {
+	changes := threadHistoryChanges{}
+	payload := line.Item
+	if len(payload) == 0 {
+		payload = line.Payload
+	}
+	if len(payload) == 0 {
+		return changes, nil
+	}
+	item, ok := realtime.RealtimeItemFromResponseItem(payload, line.ItemMetadata)
+	if !ok {
+		return changes, nil
+	}
+	normalized, err := item.MarshalRolloutJSON()
+	if err != nil {
+		return changes, fmt.Errorf("encode projected realtime receipt %s: %w", item.ID, err)
+	}
+	createdAt, err := time.Parse(time.RFC3339Nano, line.Timestamp)
+	if err != nil {
+		return changes, fmt.Errorf("response item receipt %s has an invalid timestamp: %w", item.ID, err)
+	}
+	var tagged struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(normalized, &tagged); err != nil {
+		return changes, fmt.Errorf("read projected realtime receipt %s type: %w", item.ID, err)
+	}
+	changes.Realtime = append(changes.Realtime, threadHistoryRealtimeChange{
+		ItemID:      item.ID,
+		ItemType:    tagged.Type,
+		ItemJSON:    normalized,
+		CreatedAtMS: createdAt.UnixMilli(),
+	})
+	return changes, nil
+}
+
 func applyThreadHistoryChanges(ctx context.Context, conn *sql.Conn, threadID string, step rollout.ProjectionStep, changes threadHistoryChanges) error {
 	ordinal, startOffset, endOffset := sqliteInt(step.Ordinal), sqliteInt(step.StartByteOffset), sqliteInt(step.EndByteOffset)
 	for _, turn := range changes.Turns {
@@ -428,14 +611,28 @@ ON CONFLICT(thread_id, turn_id, item_id) DO UPDATE SET
     item_json = excluded.item_json`, threadID, item.TurnID, item.ItemID, ordinal, ordinal, *item.StartedAtMS, nullableInt64(item.StartedAtMS), nullableInt64(item.CompletedAtMS), item.ItemType, string(item.ItemJSON)); err != nil {
 			return fmt.Errorf("project thread item: %w", err)
 		}
-		switch item.ItemType {
-		case "userMessage":
-			_, err := conn.ExecContext(ctx, `
+		// Rust #67995: a delegated or scheduled turn opens with the tool output
+		// that delivered its prompt, and only a leading compaction may precede it.
+		if isPrompt, isUserMessage := threadHistoryPromptItem(item.ItemType, item.ItemJSON); isPrompt {
+			query := `
 UPDATE thread_turns SET first_user_item_id = COALESCE(first_user_item_id, ?)
-WHERE thread_id = ? AND turn_id = ? AND rollout_end_ordinal IS NULL AND status = 'inProgress'`, item.ItemID, threadID, item.TurnID)
-			if err != nil {
+WHERE thread_id = ? AND turn_id = ? AND rollout_end_ordinal IS NULL AND status = 'inProgress'`
+			args := []any{item.ItemID, threadID, item.TurnID}
+			if !isUserMessage {
+				query += `
+  AND NOT EXISTS (
+    SELECT 1 FROM thread_items
+    WHERE thread_id = ? AND turn_id = ? AND rollout_ordinal < ?
+      AND NOT (item_type IN ('contextCompaction', 'context_compaction')
+               OR (item_type = '' AND json_extract(item_json, '$.type') IN ('contextCompaction', 'context_compaction')))
+  )`
+				args = append(args, threadID, item.TurnID, ordinal)
+			}
+			if _, err := conn.ExecContext(ctx, query, args...); err != nil {
 				return fmt.Errorf("update first user item: %w", err)
 			}
+		}
+		switch item.ItemType {
 		case "agentMessage":
 			var value map[string]any
 			_ = json.Unmarshal(item.ItemJSON, &value)

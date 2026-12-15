@@ -1,0 +1,50 @@
+{
+  "name": "smoke",
+  "commit": "8904446e",
+  "started_at": "2026-10-29T17:16:47.5316923+08:00",
+  "ended_at": "2026-10-29T17:16:47.5358558+08:00",
+  "env": {
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows"
+  },
+  "samples": [
+    {
+      "at": "2026-10-29T17:16:47.5316923+08:00",
+      "heap_alloc_bytes": 10476632,
+      "heap_inuse_bytes": 14639104,
+      "heap_sys_bytes": 345571328,
+      "heap_objects": 19318,
+      "goroutines": 2,
+      "rss_bytes": 45080576,
+      "rss_known": true,
+      "open_fds": 244,
+      "fds_known": true
+    }
+  ],
+  "disk": [
+    {
+      "at": "2026-10-29T17:16:47.5358558+08:00",
+      "root": "C:\\Users\\huoga\\AppData\\Local\\Temp\\TestMetricsDiskAndReportSmoke2647870887\\001",
+      "total_bytes": 5,
+      "files": 1,
+      "wal_bytes": 0,
+      "shm_bytes": 0,
+      "temp_files": 0,
+      "temp_bytes": 0
+    }
+  ],
+  "checks": [
+    {
+      "name": "sample.goroutines",
+      "passed": true,
+      "detail": "goroutines=2"
+    },
+    {
+      "name": "disk.files",
+      "passed": true,
+      "detail": "files=1"
+    }
+  ],
+  "passed": true
+}

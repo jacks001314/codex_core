@@ -16,20 +16,20 @@ const (
 
 // RemotePluginCatalog is the cached representation of a remote plugin catalog.
 type RemotePluginCatalog struct {
-	SchemaVersion int                  `json:"schema_version"`
-	Plugins       []CatalogPlugin      `json:"plugins"`
+	SchemaVersion int               `json:"schema_version"`
+	Plugins       []CatalogPlugin   `json:"plugins"`
 	Marketplaces  []CatalogMarketplace `json:"marketplaces"`
 }
 
 // CatalogPlugin is a plugin entry in the remote catalog.
 type CatalogPlugin struct {
-	ID                 string `json:"id"`
-	Name               string `json:"name"`
-	DisplayName        string `json:"display_name"`
-	Description        string `json:"description"`
-	Status             string `json:"status"`
+	ID               string   `json:"id"`
+	Name             string   `json:"name"`
+	DisplayName      string   `json:"display_name"`
+	Description      string   `json:"description"`
+	Status           string   `json:"status"`
 	InstallationPolicy string `json:"installation_policy"`
-	Release            struct {
+	Release          struct {
 		DisplayName string   `json:"display_name"`
 		AppIDs      []string `json:"app_ids"`
 	} `json:"release"`
@@ -160,10 +160,10 @@ func (c *CatalogCache) Delete(key *CatalogCacheKey) error {
 
 // RemotePluginSyncResult describes the result of a remote installed plugin sync.
 type RemotePluginSyncResult struct {
-	Installed []string
-	Updated   []string
-	Removed   []string
-	Errors    []string
+	Installed   []string
+	Updated     []string
+	Removed     []string
+	Errors      []string
 }
 
 // RemoteInstalledPlugin represents a remotely installed plugin with its download URL.
@@ -187,7 +187,7 @@ type RemoteInstalledPlugin struct {
 // - Cleaning up stale cache entries not present in the remote set
 // - Guarding with a mutex to prevent races with active installs/uninstalls
 type RemotePluginSyncer struct {
-	store        *PluginStore
+	store       *PluginStore
 	catalogCache *CatalogCache
 }
 

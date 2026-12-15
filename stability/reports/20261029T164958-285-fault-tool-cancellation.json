@@ -1,0 +1,33 @@
+{
+  "name": "fault-tool-cancellation",
+  "commit": "fb6a01cf",
+  "started_at": "2026-10-29T16:49:58.2855606+08:00",
+  "ended_at": "2026-10-29T16:49:58.2866047+08:00",
+  "env": {
+    "cancel_latency": "0s",
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows"
+  },
+  "metrics": {
+    "fault.tool.cancel_latency_ms": 0
+  },
+  "checks": [
+    {
+      "name": "fault.tool.cancel.returned",
+      "passed": true,
+      "detail": "err=context canceled"
+    },
+    {
+      "name": "fault.tool.cancel.latency",
+      "passed": true,
+      "detail": "elapsed=0s budget=2s"
+    },
+    {
+      "name": "fault.tool.cancel.goroutines",
+      "passed": true,
+      "detail": "baseline=2 after=2"
+    }
+  ],
+  "passed": true
+}

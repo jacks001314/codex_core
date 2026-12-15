@@ -75,6 +75,21 @@ func (e *AppToolPolicyEvaluator) AppEnabled(connectorID string) bool {
 	return AppIsEnabled(e.config, connectorID)
 }
 
+// enabledAfterPolicy mirrors ApplyAppEnabledState for a single entry without
+// allocating a slice: configured apps follow policy while unconfigured apps
+// keep the enablement reported by their source.
+func (e *AppToolPolicyEvaluator) enabledAfterPolicy(entry AppEntry) bool {
+	if e == nil || e.config == nil {
+		return entry.IsEnabled
+	}
+	if e.config.Default == nil {
+		if _, ok := e.config.Apps[strings.TrimSpace(entry.ID)]; !ok {
+			return entry.IsEnabled
+		}
+	}
+	return e.AppEnabled(entry.ID)
+}
+
 // ApplyAppEnabledState applies app policy without overriding source state for
 // unconfigured apps (Rust AppToolPolicyEvaluator::apply_app_enabled_state).
 func (e *AppToolPolicyEvaluator) ApplyAppEnabledState(entries []AppEntry) []AppEntry {
@@ -179,21 +194,14 @@ func appToolPolicyFromConfig(
 	return AppToolPolicy{Enabled: enabled, Approval: approval}
 }
 
-// appToolConfigFor ports Rust's tool lookup: the tool name first, then the tool
-// title (the hosted catalog can key a tool by its display title).
+// appToolConfigFor ports Rust's tool lookup through AppToolsConfig::for_tool:
+// the tool name first, then the tool title (the hosted catalog can key a tool by
+// its display title).
 func appToolConfigFor(app AppConfig, hasApp bool, input AppToolPolicyInput) (AppToolConfig, bool) {
-	if !hasApp || len(app.Tools) == 0 {
+	if !hasApp {
 		return AppToolConfig{}, false
 	}
-	if tool, ok := app.Tools[strings.TrimSpace(input.ToolName)]; ok {
-		return tool, true
-	}
-	if title := strings.TrimSpace(input.ToolTitle); title != "" {
-		if tool, ok := app.Tools[title]; ok {
-			return tool, true
-		}
-	}
-	return AppToolConfig{}, false
+	return app.Tools.ForTool(input.ToolName, input.ToolTitle)
 }
 
 // appToolApprovalFor ports Rust's approval precedence: per-tool override, then

@@ -69,6 +69,10 @@ type Client struct {
 	// missingWatches receives `fs/missingChanged` invalidation for the newest
 	// observation registered through WatchMissing (Rust #57598).
 	missingWatches map[uint64]chan struct{}
+	// fileOpenSlots bounds pending fs/open requests so a stalled open cannot
+	// consume the RPC capacity other work needs (Rust #66615 file_open_slots).
+	fileOpenSlots     chan struct{}
+	fileOpenSlotsOnce sync.Once
 }
 
 type inFlightMetadataRequest struct {
@@ -96,6 +100,7 @@ type clientConnectionOpener func(
 	context.Context,
 	string,
 	func(string, json.RawMessage) error,
+	*int,
 ) (clientConnection, *InitializeResponse, clientConnectMetadata, error)
 
 type websocketClientConnection struct {
@@ -164,6 +169,10 @@ var (
 	clientRecoveryTimeout       = 50 * time.Second
 	clientRecoveryReplayReserve = 5 * time.Second
 	clientRecoveryRetry         = 100 * time.Millisecond
+	// startupTransportRetryTimeout bounds admission of new startup, reconnect
+	// and refresh transport attempts after a retryable failure (Rust #62601).
+	// An attempt that is already underway may finish after the window.
+	startupTransportRetryTimeout = 5 * time.Second
 	// environmentInfoTimeout bounds the live metadata probe and covers sending
 	// as well as waiting: Rust #49407 notes a stuck transport can fill the
 	// outbound queue, so bounding only the response wait is not enough. It is a
@@ -298,11 +307,20 @@ func (c RpcCompletion) recordReceipt(ctx context.Context, method string) {
 	if delay < 0 {
 		delay = 0
 	}
-	emitExecServerTraceEvent(ctx, execServerResponseReceivedEvent, map[string]string{
+	fields := map[string]string{
 		"rpc.method":          method,
 		"outcome":             outcome,
 		"reader_to_caller_ns": strconv.FormatInt(delay, 10),
-	})
+	}
+	if method == MethodProcessStart && c.response.Error != nil {
+		// Rust #61358: record the failed process/start error code and the
+		// structured error kind attached to the response.
+		fields["process.start_error_code"] = strconv.Itoa(c.response.Error.Code)
+		if kind, ok := processStartErrorKindFromData(c.response.Error.Data); ok {
+			fields["process.start_error_kind"] = string(kind)
+		}
+	}
+	emitExecServerTraceEvent(ctx, execServerResponseReceivedEvent, fields)
 }
 
 type clientTransportError struct {
@@ -385,6 +403,66 @@ func IsRetryablePreparationError(err error) bool {
 	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe)
 }
 
+// environmentRegistryRequestError marks a failure inside the environment
+// registry request. Registry failures keep their own bounded retry policy and
+// must not trigger the startup transport retry (Rust #62601).
+type environmentRegistryRequestError struct{ err error }
+
+func (e *environmentRegistryRequestError) Error() string {
+	if e == nil || e.err == nil {
+		return "environment registry request failed"
+	}
+	return e.err.Error()
+}
+
+func (e *environmentRegistryRequestError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+// shouldRetryStartupTransport reports whether a setup failure admits another
+// physical connection attempt. Registry failures are excluded because they
+// use their own bounded retry policy; transient transport, handshake and
+// initialization failures are retried.
+func shouldRetryStartupTransport(err error) bool {
+	if err == nil {
+		return false
+	}
+	var statusErr *remoteRegistryHTTPError
+	if errors.As(err, &statusErr) {
+		return false
+	}
+	var requestErr *environmentRegistryRequestError
+	if errors.As(err, &requestErr) {
+		return false
+	}
+	return IsRetryablePreparationError(err)
+}
+
+// waitStartupTransportRetry sleeps the next backoff delay inside the shared
+// startup window. It reports false when no further attempt may start.
+func waitStartupTransportRetry(ctx context.Context, deadline time.Time, retry int) (time.Time, bool) {
+	if deadline.IsZero() {
+		deadline = time.Now().Add(startupTransportRetryTimeout)
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return deadline, false
+	}
+	delay := registryRecoveryRetryDelay(retry)
+	if delay > remaining {
+		delay = remaining
+	}
+	select {
+	case <-ctx.Done():
+		return deadline, false
+	case <-time.After(delay):
+	}
+	return deadline, time.Now().Before(deadline)
+}
+
 func preparationReadError(err error) error {
 	if err == nil || !IsRetryablePreparationError(err) {
 		return err
@@ -440,8 +518,9 @@ type clientResponse struct {
 	ID     json.RawMessage `json:"id"`
 	Result json.RawMessage `json:"result"`
 	Error  *struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
+		Code    int             `json:"code"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
 	} `json:"error"`
 }
 
@@ -488,13 +567,23 @@ func DialClientWithOptions(ctx context.Context, url string, options DialClientOp
 		httpStreams:  map[string]*HTTPBodyStream{},
 		inboundIDs:   map[int64]struct{}{},
 		inboundSlots: make(chan struct{}, MaxInFlightServerRequests),
-		done:         make(chan struct{}),
+		// A stalled open must not hold the RPC capacity other work needs.
+		fileOpenSlots: make(chan struct{}, maxOpenFiles),
+		done:          make(chan struct{}),
 	}
-	client.open = func(ctx context.Context, resumeSessionID string, handleNotification func(string, json.RawMessage) error) (clientConnection, *InitializeResponse, clientConnectMetadata, error) {
-		conn, initialized, err := dialInitializedClientConnection(ctx, url, clientName, resumeSessionID, handleNotification, httpClient, headers, options.InitializeTimeout)
+	client.open = func(ctx context.Context, resumeSessionID string, handleNotification func(string, json.RawMessage) error, registryRetryAttempt *int) (clientConnection, *InitializeResponse, clientConnectMetadata, error) {
+		conn, initialized, err := dialInitializedClientConnection(ctx, url, clientName, resumeSessionID, handleNotification, httpClient, headers, options.InitializeTimeout, registryRetryAttempt)
 		return conn, initialized, clientConnectMetadata{}, err
 	}
-	conn, initialized, _, err := client.open(ctx, options.ResumeSessionID, client.handleNotification)
+	conn, initialized, _, err := client.open(ctx, options.ResumeSessionID, client.handleNotification, nil)
+	var retryDeadline time.Time
+	for retry := 0; err != nil && shouldRetryStartupTransport(err); retry++ {
+		var retryAllowed bool
+		if retryDeadline, retryAllowed = waitStartupTransportRetry(ctx, retryDeadline, retry); !retryAllowed {
+			break
+		}
+		conn, initialized, _, err = client.open(ctx, options.ResumeSessionID, client.handleNotification, nil)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -514,6 +603,7 @@ func dialInitializedClientConnection(
 	httpClient *http.Client,
 	headers http.Header,
 	initializeTimeout time.Duration,
+	registryRetryAttempt *int,
 ) (clientConnection, *InitializeResponse, error) {
 	dialOptions := &websocket.DialOptions{HTTPClient: httpClient}
 	if len(headers) > 0 {
@@ -535,9 +625,13 @@ func dialInitializedClientConnection(
 		wire = newWebSocketClientConnection(conn)
 	}
 	var initialized *InitializeResponse
+	busyRetryAttempt := registryRetryAttempt
+	if !isRendezvousHarnessURL(serverURL) {
+		busyRetryAttempt = nil
+	}
 	err = withInitializeTimeout(ctx, initializeTimeout, func(initializeCtx context.Context) error {
 		var initializeErr error
-		initialized, initializeErr = initializeClientConnection(initializeCtx, wire, clientName, resumeSessionID, handleNotification)
+		initialized, initializeErr = initializeClientConnectionWithBusyRetry(initializeCtx, wire, clientName, resumeSessionID, handleNotification, busyRetryAttempt)
 		return initializeErr
 	})
 	if err != nil {
@@ -628,8 +722,52 @@ func initializeClientConnection(
 	resumeSessionID string,
 	handleNotification func(string, json.RawMessage) error,
 ) (*InitializeResponse, error) {
-	return initializeClientConnectionAttempt(ctx, conn, clientName, resumeSessionID, handleNotification, false)
+	return initializeClientConnectionAttempt(ctx, conn, clientName, resumeSessionID, handleNotification, 1, false)
 }
+
+// initializeClientConnectionWithBusyRetry reuses an authenticated recovery
+// connection while the old transport is still detaching. Explicit resumes pass
+// a nil retry counter and retain the one-shot behavior.
+func initializeClientConnectionWithBusyRetry(
+	ctx context.Context,
+	conn clientConnection,
+	clientName string,
+	resumeSessionID string,
+	handleNotification func(string, json.RawMessage) error,
+	registryRetryAttempt *int,
+) (*InitializeResponse, error) {
+	requestID := int64(1)
+	waited := false
+	for {
+		initialized, err := initializeClientConnectionAttempt(ctx, conn, clientName, resumeSessionID, handleNotification, requestID, registryRetryAttempt != nil)
+		if err == nil {
+			return initialized, nil
+		}
+		if registryRetryAttempt == nil || strings.TrimSpace(resumeSessionID) == "" || !isSessionAlreadyAttachedError(err) {
+			if waited {
+				return nil, &busyResumeWaitedError{err: err}
+			}
+			return nil, err
+		}
+		delay := registryRecoveryRetryDelay(*registryRetryAttempt)
+		if deadline, ok := ctx.Deadline(); ok && delay >= time.Until(deadline) {
+			return nil, err
+		}
+		(*registryRetryAttempt)++
+		if !sleepWithContext(ctx, delay) {
+			return nil, ctx.Err()
+		}
+		waited = true
+		requestID++
+	}
+}
+
+// busyResumeWaitedError marks a connection failure that followed the busy
+// resume backoff. Recovery must not add a second delay before reconnecting.
+type busyResumeWaitedError struct{ err error }
+
+func (e *busyResumeWaitedError) Error() string { return e.err.Error() }
+func (e *busyResumeWaitedError) Unwrap() error { return e.err }
 
 // initializeClientConnectionAttempt runs the initialize/resume handshake. When
 // keepOpenOnAlreadyAttached is set, a resume the server rejects because the
@@ -641,6 +779,7 @@ func initializeClientConnectionAttempt(
 	clientName string,
 	resumeSessionID string,
 	handleNotification func(string, json.RawMessage) error,
+	requestID int64,
 	keepOpenOnAlreadyAttached bool,
 ) (*InitializeResponse, error) {
 	closeOnError := true
@@ -655,7 +794,7 @@ func initializeClientConnectionAttempt(
 	}
 	requestData, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
-		"id":      int64(1),
+		"id":      requestID,
 		"method":  MethodInitialize,
 		"params":  params,
 	})
@@ -688,7 +827,7 @@ func initializeClientConnectionAttempt(
 			continue
 		}
 		id, ok := clientResponseID(envelope.ID)
-		if !ok || id != 1 {
+		if !ok || id != requestID {
 			continue
 		}
 		var response clientResponse
@@ -1133,7 +1272,7 @@ func (c *Client) Start(ctx context.Context, params *ExecParams) (*ExecResponse, 
 		return nil, err
 	}
 	request.CWD = cwd
-	if err := c.ensureNetworkReviewCapability(ctx, &request); err != nil {
+	if err := c.ensureNetworkProxyCapabilities(ctx, &request); err != nil {
 		return nil, err
 	}
 	audit := networkPolicyAuditContextFromParams(&request)
@@ -1157,19 +1296,23 @@ func networkPolicyAuditContextFromParams(params *ExecParams) *networkPolicyAudit
 	}
 }
 
-// ensureNetworkReviewCapability rejects a launch whose proxy carries managed
-// review domains when the executor cannot enforce them, matching Rust
-// #56154's ExecServerClient::ensure_network_review_capability.
-func (c *Client) ensureNetworkReviewCapability(ctx context.Context, params *ExecParams) error {
-	if params == nil || params.NetworkProxy == nil || len(params.NetworkProxy.Proxy.ReviewDomains) == 0 {
+// ensureNetworkProxyCapabilities rejects a launch the executor cannot honor:
+// managed review domains (#56154) or transparent TCP capture (#61851).
+func (c *Client) ensureNetworkProxyCapabilities(ctx context.Context, params *ExecParams) error {
+	needsReview := params != nil && params.NetworkProxy != nil && len(params.NetworkProxy.Proxy.ReviewDomains) > 0
+	needsCapture := params.requestsTransparentTCP()
+	if !needsReview && !needsCapture {
 		return nil
 	}
 	info, err := c.cachedEnvironmentInfo(ctx)
 	if err != nil {
 		return err
 	}
-	if info == nil || !info.Capabilities.NetworkProxyReviewDomains {
+	if needsReview && (info == nil || !info.Capabilities.NetworkProxyReviewDomains) {
 		return errors.New("selected exec-server does not support managed network review domains")
+	}
+	if needsCapture && (info == nil || !info.Capabilities.NetworkProxyTransparentTCP) {
+		return errors.New("selected exec-server does not support transparent TCP")
 	}
 	return nil
 }
@@ -1518,10 +1661,11 @@ func (c *Client) FSReadFileStream(ctx context.Context, params *FSReadFileParams)
 		return nil, errors.New("fs/readFile params are required")
 	}
 	handleID := strings.ReplaceAll(uuid.NewString(), "-", "")
-	if _, err := c.FSOpen(ctx, &FSOpenParams{HandleID: handleID, Path: params.Path, Sandbox: params.Sandbox}); err != nil {
+	opened, err := c.openFileHandle(ctx, &FSOpenParams{HandleID: handleID, Path: params.Path, Sandbox: params.Sandbox})
+	if err != nil {
 		return nil, err
 	}
-	return &FileReadStream{client: c, handleID: handleID}, nil
+	return &FileReadStream{client: c, handleID: opened}, nil
 }
 
 func (s *FileReadStream) Next(ctx context.Context) ([]byte, bool, error) {
@@ -1703,7 +1847,7 @@ func (c *Client) WriteFileStream(ctx context.Context, path string, sandbox *File
 		return c.bufferAndWriteFile(ctx, normalized, sandbox, contents)
 	}
 
-	opened, err := c.FSOpen(ctx, &FSOpenParams{
+	handleID, err := c.openFileHandle(ctx, &FSOpenParams{
 		HandleID: strings.ReplaceAll(uuid.NewString(), "-", ""),
 		Path:     normalized,
 		Mode:     FSOpenModeReplace,
@@ -1712,7 +1856,6 @@ func (c *Client) WriteFileStream(ctx context.Context, path string, sandbox *File
 	if err != nil {
 		return 0, err
 	}
-	handleID := opened.HandleID
 	var written int64
 	for {
 		if err := ctx.Err(); err != nil {
@@ -1783,6 +1926,86 @@ func (c *Client) bufferAndWriteFile(ctx context.Context, path string, sandbox *F
 		return 0, err
 	}
 	return int64(len(data)), nil
+}
+
+// pendingFileOpenSlots reports this client's pending-open budget, mirroring
+// Rust #66615's per-client `file_open_slots`: remote reads and replacements
+// share one limit so a stalled open leaves RPC capacity for other work.
+func (c *Client) pendingFileOpenSlots() chan struct{} {
+	c.fileOpenSlotsOnce.Do(func() {
+		if c.fileOpenSlots == nil {
+			c.fileOpenSlots = make(chan struct{}, maxOpenFiles)
+		}
+	})
+	return c.fileOpenSlots
+}
+
+// acquireFileOpenSlot waits for one pending-open slot. Waiting is cancellable,
+// so an open the caller abandons here is never dispatched later, which matters
+// most for a replacement that would still truncate the file.
+func (c *Client) acquireFileOpenSlot(ctx context.Context) error {
+	select {
+	case c.pendingFileOpenSlots() <- struct{}{}:
+		return nil
+	case <-c.done:
+		return errors.New("exec server client is closed")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// releaseFileOpenSlot returns one pending-open slot.
+func (c *Client) releaseFileOpenSlot() {
+	<-c.pendingFileOpenSlots()
+}
+
+type fileOpenResult struct {
+	response *FSOpenResponse
+	err      error
+}
+
+// openFileHandle dispatches one `fs/open` through the bounded, cancellable path
+// and returns the handle the executor created. Rust #66615 keeps the open alive
+// after the caller stops waiting, so the slot stays held until that open
+// resolves and any handle it produced is closed first.
+func (c *Client) openFileHandle(ctx context.Context, params *FSOpenParams) (string, error) {
+	if c == nil {
+		return "", errors.New("exec server client is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := c.acquireFileOpenSlot(ctx); err != nil {
+		return "", err
+	}
+	completed := make(chan fileOpenResult, 1)
+	// The request context outlives the caller: an open that already reached the
+	// executor must produce a handle this client can close.
+	openCtx := context.WithoutCancel(ctx)
+	go func() {
+		response, err := c.FSOpen(openCtx, params)
+		completed <- fileOpenResult{response: response, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		go func() {
+			result := <-completed
+			if result.err == nil && result.response != nil && result.response.HandleID != "" {
+				c.closeFileHandleAfterFailure(ctx, result.response.HandleID)
+			}
+			c.releaseFileOpenSlot()
+		}()
+		return "", ctx.Err()
+	case result := <-completed:
+		c.releaseFileOpenSlot()
+		if result.err != nil {
+			return "", result.err
+		}
+		if result.response == nil {
+			return "", errors.New("fs/open returned no handle")
+		}
+		return result.response.HandleID, nil
+	}
 }
 
 // closeFileHandleAfterFailure gives a failed transfer one best-effort close on a
@@ -1861,6 +2084,51 @@ func (c *Client) FSGetMetadata(ctx context.Context, params *FSGetMetadataParams)
 		return c.fsGetMetadataUncoalesced(ctx, &normalized)
 	}
 	return c.fsGetMetadataCoalesced(ctx, &normalized)
+}
+
+// SupportsMetadataBatch reports whether the executor advertised ordered
+// per-path metadata results in one request (Rust #63266
+// ExecServerClient::supports_metadata_batch).
+func (c *Client) SupportsMetadataBatch(ctx context.Context) (bool, error) {
+	info, err := c.cachedEnvironmentInfo(ctx)
+	if err != nil {
+		return false, err
+	}
+	return info != nil && info.Capabilities.FSMetadataBatch, nil
+}
+
+// FSGetMetadataBatch resolves one metadata result per path in a single
+// request. Results keep the request order and each entry carries its own
+// error (Rust ExecServerClient::fs_get_metadata_batch).
+func (c *Client) FSGetMetadataBatch(ctx context.Context, params *FSGetMetadataBatchParams) (*FSGetMetadataBatchResponse, error) {
+	if params == nil {
+		return nil, errors.New("fs/getMetadataBatch params are required")
+	}
+	normalized := FSGetMetadataBatchParams{FollowSymlinks: params.FollowSymlinks}
+	normalized.Paths = make([]string, 0, len(params.Paths))
+	for _, raw := range params.Paths {
+		path, err := normalizeFSPathForWire(raw)
+		if err != nil {
+			return nil, fmt.Errorf("fs/getMetadataBatch path: %w", err)
+		}
+		normalized.Paths = append(normalized.Paths, path)
+	}
+	sandbox, err := normalizeFSSandboxForWire(params.Sandbox)
+	if err != nil {
+		return nil, fmt.Errorf("fs/getMetadataBatch: %w", err)
+	}
+	normalized.Sandbox = sandbox
+	if len(normalized.Paths) == 0 {
+		return &FSGetMetadataBatchResponse{}, nil
+	}
+	var response FSGetMetadataBatchResponse
+	if err := c.call(ctx, MethodFSGetMetadataBatch, &normalized, &response); err != nil {
+		return nil, err
+	}
+	if len(response.Results) != len(normalized.Paths) {
+		return nil, errors.New("fs/getMetadataBatch returned a mismatched result count")
+	}
+	return &response, nil
 }
 
 // WatchMissing registers an unsandboxed observation over the executor's own
@@ -2159,6 +2427,14 @@ func (c *Client) Close() error {
 	return err
 }
 
+// RetireConnection permanently retires this client's environment connection.
+// Go exposes the connected client directly rather than Rust's lazy Environment
+// wrapper, so terminal retirement is the same operation as closing the client:
+// no later call may reconnect or publish a replacement transport.
+func (c *Client) RetireConnection() error {
+	return c.Close()
+}
+
 func (c *Client) call(ctx context.Context, method string, params any, target any) error {
 	// Record before local admission so rejected, cancelled, timed-out, and
 	// transport-failed RPCs still count as attempts (Rust #42883).
@@ -2245,6 +2521,52 @@ func (c *Client) callWithTimeoutRecovery(ctx context.Context, method string, par
 	return timeoutErr
 }
 
+// callWithDeferredTimeoutRecovery issues the call right away and only starts
+// counting timeout once start is closed, so work that overlaps a slow host setup
+// keeps its full budget (Rust #65343 `mcp_discovery_with_timeout`).
+func (c *Client) callWithDeferredTimeoutRecovery(ctx context.Context, method string, params any, target any, start <-chan struct{}, timeout time.Duration) error {
+	if c == nil {
+		return errors.New("exec-server client is closed")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	callCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	fired := make(chan struct{})
+	go func() {
+		if start != nil {
+			select {
+			case <-start:
+			case <-callCtx.Done():
+				return
+			}
+		}
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-callCtx.Done():
+		case <-timer.C:
+			close(fired)
+			cancel()
+		}
+	}()
+	err := c.call(callCtx, method, params, target)
+	select {
+	case <-fired:
+		if ctx.Err() != nil {
+			return err
+		}
+		timeoutErr := &RPCTimedOutError{Method: method, Timeout: timeout}
+		if !c.reconnectDisabled {
+			c.retireProbedConnection(timeoutErr)
+		}
+		return timeoutErr
+	default:
+		return err
+	}
+}
+
 // clientRequestEnvelope builds the JSON-RPC envelope for an outbound
 // exec-server request, carrying the active trace context so the server can
 // continue the client's trace (Rust #39098 trace-parent propagation).
@@ -2323,8 +2645,9 @@ func (c *Client) recoverConnection(ctx context.Context) error {
 		defer cancel()
 	}
 	var lastErr error
+	registryRetryAttempt := 0
 	for {
-		conn, initialized, metadata, err := opener(recoveryCtx, sessionID, c.handleNotification)
+		conn, initialized, metadata, err := opener(recoveryCtx, sessionID, c.handleNotification, &registryRetryAttempt)
 		if err == nil && initialized.SessionID != sessionID {
 			_ = conn.CloseNow()
 			err = fmt.Errorf("exec-server initialized an unexpected session %s", initialized.SessionID)
@@ -2361,6 +2684,10 @@ func (c *Client) recoverConnection(ctx context.Context) error {
 			return nil
 		}
 		lastErr = err
+		var waited *busyResumeWaitedError
+		if errors.As(err, &waited) {
+			continue
+		}
 		timer := time.NewTimer(clientRecoveryRetry)
 		select {
 		case <-recoveryCtx.Done():

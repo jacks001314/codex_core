@@ -11,9 +11,12 @@ import (
 
 // ProxyRequirements is the transport-neutral form of managed network constraints.
 type ProxyRequirements struct {
-	Enabled                          *bool
-	HTTPPort                         *uint16
-	SOCKSPort                        *uint16
+	Enabled   *bool
+	HTTPPort  *uint16
+	SOCKSPort *uint16
+	// TransparentTCP overrides the controller's capture switch from managed
+	// requirements (Rust #61851).
+	TransparentTCP                   *bool
 	AllowUpstreamProxy               *bool
 	DangerouslyAllowNonLoopbackProxy *bool
 	DangerouslyAllowAllUnixSockets   *bool
@@ -145,6 +148,11 @@ func NewProxySpecForPlatformWithLocalBinding(config ProxyConfig, requirements *P
 	if requirements != nil {
 		config, constraints = applyProxyRequirements(config, requirements, managedSandboxActive, hardDeny)
 	}
+	// Rust #61851 build_config_state: transparent capture needs a managed
+	// SOCKS5 proxy to relay the intercepted connections.
+	if config.Network.TransparentTCP && !(config.Network.Enabled && config.Network.EnableSocks5) {
+		return nil, fmt.Errorf("transparent_tcp requires an enabled managed SOCKS5 proxy")
+	}
 	if !config.Network.AllowLocalBindingSet {
 		resolved := localBinding == LocalBindingRequireTrue
 		config.Network.AllowLocalBinding = resolved
@@ -170,7 +178,31 @@ func (s *ProxySpec) Config() ProxyConfig {
 	if s == nil {
 		return ProxyConfig{}
 	}
-	return cloneProxyConfig(s.config)
+	config := cloneProxyConfig(s.config)
+	config.Constraints = cloneProxyConstraints(s.constraints)
+	return config
+}
+
+// Clone returns a defensive copy of the managed constraints.
+func cloneProxyConstraints(constraints ProxyConstraints) ProxyConstraints {
+	clone := constraints
+	clone.Enabled = cloneBool(constraints.Enabled)
+	clone.AllowUpstreamProxy = cloneBool(constraints.AllowUpstreamProxy)
+	clone.DangerouslyAllowNonLoopbackProxy = cloneBool(constraints.DangerouslyAllowNonLoopbackProxy)
+	clone.DangerouslyAllowAllUnixSockets = cloneBool(constraints.DangerouslyAllowAllUnixSockets)
+	clone.AllowedDomains = cloneStringSlicePtrPtr(constraints.AllowedDomains)
+	clone.ReviewDomains = cloneStringSlicePtrPtr(constraints.ReviewDomains)
+	clone.AllowlistExpansionEnabled = cloneBool(constraints.AllowlistExpansionEnabled)
+	clone.DeniedDomains = cloneStringSlicePtrPtr(constraints.DeniedDomains)
+	clone.DenylistExpansionEnabled = cloneBool(constraints.DenylistExpansionEnabled)
+	clone.AllowUnixSockets = cloneStringSlicePtrPtr(constraints.AllowUnixSockets)
+	clone.AllowLocalBinding = cloneBool(constraints.AllowLocalBinding)
+	if constraints.Mode != nil {
+		mode := *constraints.Mode
+		clone.Mode = &mode
+	}
+	clone.HeaderInjections = cloneProxyHeaderInjections(constraints.HeaderInjections)
+	return clone
 }
 
 func (s *ProxySpec) HardDenyAllowlistMisses() bool {
@@ -183,14 +215,28 @@ func (s *ProxySpec) WithNetworkRules(rules []ProxyNetworkRule) (*ProxySpec, erro
 	}
 	next := *s
 	next.config = cloneProxyConfig(s.config)
+	allowed := make([]string, 0, len(rules))
+	denied := make([]string, 0, len(rules))
 	for _, rule := range rules {
 		switch rule.Permission {
-		case ProxyDomainAllow, ProxyDomainDeny:
-			next.config.Network.UpsertDomainPermission(rule.Host, rule.Permission, NormalizeProxyHost)
+		case ProxyDomainAllow:
+			allowed = append(allowed, rule.Host)
+		case ProxyDomainDeny:
+			denied = append(denied, rule.Host)
 		}
 	}
+	// Rust #60046 keeps saved denials effective even when a stale grant or a
+	// malformed batch arrives in the same file.
+	next.config.Network.ApplySavedDomainRules(allowed, denied)
 	if err := ValidateProxyPolicyAgainstConstraints(next.config, next.constraints); err != nil {
-		return nil, fmt.Errorf("network proxy constraints are invalid: %w", err)
+		// Rust #60046: a stale grant cannot invalidate saved denials. Fixed deny
+		// lists retain their configured set, so drop the saved grants and keep
+		// only the denials before failing.
+		next.config = cloneProxyConfig(s.config)
+		next.config.Network.ApplySavedDomainRules(nil, denied)
+		if retryErr := ValidateProxyPolicyAgainstConstraints(next.config, next.constraints); retryErr != nil {
+			return nil, fmt.Errorf("network proxy constraints are invalid: %w", retryErr)
+		}
 	}
 	return &next, nil
 }
@@ -210,6 +256,9 @@ func applyProxyRequirements(config ProxyConfig, requirements *ProxyRequirements,
 	}
 	if requirements.SOCKSPort != nil {
 		settings.SocksURL = fmt.Sprintf("http://127.0.0.1:%d", *requirements.SOCKSPort)
+	}
+	if requirements.TransparentTCP != nil {
+		settings.TransparentTCP = *requirements.TransparentTCP
 	}
 	if requirements.AllowUpstreamProxy != nil {
 		settings.AllowUpstreamProxy = *requirements.AllowUpstreamProxy
@@ -246,6 +295,9 @@ func applyProxyRequirements(config ProxyConfig, requirements *ProxyRequirements,
 
 	managedDenied, hasManagedDenied := proxyRequirementDomains(requirements.Domains, ProxyDomainDeny)
 	if hasManagedDenied {
+		// Rust #62882: the managed allowlist can carry a different spelling of a
+		// denied selector; deny that spelling explicitly for text-based executors.
+		managedDenied = carryDeniedSelectorSpellings(managedDenied, managedAllowed)
 		effective := managedDenied
 		if denyExpansion {
 			effective = mergeProxyDomainLists(managedDenied, settings.DeniedDomains())
@@ -537,7 +589,47 @@ func boolPtr(value bool) *bool {
 	return &value
 }
 
+func cloneStringSlicePtrPtr(values *[]string) *[]string {
+	if values == nil {
+		return nil
+	}
+	clone := append([]string(nil), (*values)...)
+	return &clone
+}
+
 func cloneStringSlicePtr(values []string) *[]string {
 	clone := append([]string(nil), values...)
 	return &clone
+}
+
+// carryDeniedSelectorSpellings appends every managed allowlist entry whose
+// canonical review identity matches a denied selector, so an equivalent spelling
+// cannot slip past a text-based executor policy.
+func carryDeniedSelectorSpellings(denied, allowed []string) []string {
+	if len(denied) == 0 || len(allowed) == 0 {
+		return denied
+	}
+	deniedIdentities := make(map[string]struct{}, len(denied))
+	present := make(map[string]struct{}, len(denied))
+	for _, pattern := range denied {
+		present[pattern] = struct{}{}
+		if identity, err := CanonicalDenyProxyPattern(pattern); err == nil {
+			deniedIdentities[identity] = struct{}{}
+		}
+	}
+	out := append([]string(nil), denied...)
+	for _, pattern := range allowed {
+		if _, ok := present[pattern]; ok {
+			continue
+		}
+		identity, err := CanonicalReviewProxyPattern(pattern)
+		if err != nil {
+			continue
+		}
+		if _, ok := deniedIdentities[identity]; ok {
+			out = append(out, pattern)
+			present[pattern] = struct{}{}
+		}
+	}
+	return out
 }

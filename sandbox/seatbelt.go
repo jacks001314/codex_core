@@ -30,6 +30,8 @@ type seatbeltParameter struct {
 // context that shapes the Seatbelt policy. Rust #45548 reads this policy from
 // the context for this command instead of falling back to a live proxy.
 type seatbeltManagedNetworkContext struct {
+	LoopbackPorts                  []uint16 `json:"loopbackPorts"`
+	AllowLocalBinding              bool     `json:"allowLocalBinding"`
 	AllowUnixSockets               []string `json:"allowUnixSockets"`
 	DangerouslyAllowAllUnixSockets bool     `json:"dangerouslyAllowAllUnixSockets"`
 }
@@ -127,6 +129,9 @@ func buildSeatbeltPolicyWithManagedNetwork(cwd string, profile *PermissionProfil
 		}
 	}
 
+	// deferredWriteDenies holds every deny that must outrank the write
+	// allowances above it (Rust appends root anchor denies after the allows).
+	var deferredWriteDenies []string
 	if !resolved.HasFullDiskWriteAccess {
 		lines = append(lines, "(deny file-write*)", `(allow file-write-data (literal "/dev/null"))`)
 		// macOS #40961: ordinary sandboxed processes keep system scratch
@@ -142,10 +147,20 @@ func buildSeatbeltPolicyWithManagedNetwork(cwd string, profile *PermissionProfil
 		// so they respect unreadable paths, read-only paths, and protected
 		// metadata. Scratch reads stay governed by the global deny-read policy,
 		// which Rust applies to the exclusion set as well.
+		// Seatbelt keeps the last matching rule, so every exclusion and protected
+		// path must be emitted after all write allowances. A later allowance for a
+		// broader root (a scratch alias such as /private/tmp) would otherwise reopen
+		// metadata an earlier root denied.
 		for _, excluded := range scratchExclusions {
+			// Seatbelt matches canonical system aliases; a raw /tmp deny does
+			// not protect the same inode granted through /private/tmp.
+			excluded, err = normalizeSeatbeltTopLevelAlias(excluded)
+			if err != nil {
+				return "", nil, err
+			}
 			name := fmt.Sprintf("SCRATCH_EXCLUDED_%d", len(parameters))
 			parameters = append(parameters, seatbeltParameter{Name: name, Value: excluded})
-			lines = append(lines, fmt.Sprintf(`(deny file-write* (subpath (param "%s")))`, name))
+			deferredWriteDenies = append(deferredWriteDenies, fmt.Sprintf(`(deny file-write* (subpath (param "%s")))`, name))
 		}
 		normalizedHome, err := normalizeSeatbeltAllowedHome(allowedSymlinkedCodexHome)
 		if err != nil {
@@ -166,13 +181,18 @@ func buildSeatbeltPolicyWithManagedNetwork(cwd string, profile *PermissionProfil
 			lines = append(lines, fmt.Sprintf(`(allow file-write* (%s (param "%s")))`, match, name))
 			// Rust #39599: a sandboxed process must not replace the writable
 			// root whose identity a later policy will reuse.
-			lines = append(lines, fmt.Sprintf(`(deny file-write-unlink (require-all (literal (param "%s")) (vnode-type DIRECTORY)))`, name))
+			deferredWriteDenies = append(deferredWriteDenies, fmt.Sprintf(`(deny file-write-unlink (require-all (literal (param "%s")) (vnode-type DIRECTORY)))`, name))
 			for _, protected := range append(append([]string(nil), root.ReadOnlySubpaths...), protectedMetadataPaths(root.Root, root.ProtectedMetadataNames)...) {
 				protectedName := fmt.Sprintf("PROTECTED_WRITE_%d", len(parameters))
-				parameters = append(parameters, seatbeltParameter{Name: protectedName, Value: cleanSeatbeltPath(protected)})
-				lines = append(lines, fmt.Sprintf(`(deny file-write* (subpath (param "%s")))`, protectedName))
+				normalizedProtected, err := normalizeSeatbeltTopLevelAlias(protected)
+				if err != nil {
+					return "", nil, err
+				}
+				parameters = append(parameters, seatbeltParameter{Name: protectedName, Value: normalizedProtected})
+				deferredWriteDenies = append(deferredWriteDenies, fmt.Sprintf(`(deny file-write* (subpath (param "%s")))`, protectedName))
 			}
 		}
+		lines = append(lines, deferredWriteDenies...)
 	}
 
 	// Rust #46583: deny XPC service lookups so sandboxed commands cannot reach
@@ -185,18 +205,9 @@ func buildSeatbeltPolicyWithManagedNetwork(cwd string, profile *PermissionProfil
 		lines = append(lines, fmt.Sprintf(`(deny file-read* (subpath (param "%s")))`, name))
 	}
 
-	if !profile.AllowsNetwork() {
-		lines = append(lines, "(deny network*)", "(deny system-socket)")
-	}
-	// Rust #48565: system libcurl needs the trust-evaluation service for TLS.
-	// Keep it out of network-disabled and Unix-socket-only profiles, which never
-	// reach this branch.
-	if profile.AllowsNetwork() {
-		lines = append(lines, seatbeltTLSTrustService)
-	}
-	socketLines, socketParameters := seatbeltUnixSocketRules(allowUnixSockets, managedNetwork)
-	lines = append(lines, socketLines...)
-	parameters = append(parameters, socketParameters...)
+	networkLines, networkParameters := seatbeltNetworkPolicy(profile, allowUnixSockets, managedNetwork)
+	lines = append(lines, networkLines...)
+	parameters = append(parameters, networkParameters...)
 	// Rust #45984: network grants and Unix-socket allowlists must never reopen
 	// the privileged app-server control socket to filesystem-restricted
 	// commands. Keep this after the allowlist so the deny wins.
@@ -229,7 +240,11 @@ func buildSeatbeltPolicyWithManagedNetwork(cwd string, profile *PermissionProfil
 	// no broader allowance can reopen the rename operation.
 	for index, ancestor := range seatbeltProtectedAncestors(resolved.WritableRoots) {
 		name := fmt.Sprintf("PROTECTED_ANCESTOR_%d", index)
-		parameters = append(parameters, seatbeltParameter{Name: name, Value: ancestor})
+		normalizedAncestor, err := normalizeSeatbeltTopLevelAlias(ancestor)
+		if err != nil {
+			return "", nil, err
+		}
+		parameters = append(parameters, seatbeltParameter{Name: name, Value: normalizedAncestor})
 		lines = append(lines, fmt.Sprintf(`(deny file-write-unlink (require-all (vnode-type DIRECTORY) (literal (param "%s"))))`, name))
 	}
 	// Rust #46500: these fcntls mutate files through read-only descriptors,
@@ -239,6 +254,45 @@ func buildSeatbeltPolicyWithManagedNetwork(cwd string, profile *PermissionProfil
 		lines = append(lines, `(deny system-fcntl (fcntl-command 80 110))`)
 	}
 	return strings.Join(lines, "\n") + "\n", parameters, nil
+}
+
+// seatbeltNetworkPolicy mirrors Rust's dynamic_network_policy_for_network
+// (sandboxing/src/seatbelt.rs, #45548/#62386). A prepared managed-network route
+// restricts IP egress to the route's loopback proxy endpoints instead of
+// inheriting the profile's unrestricted network grant, while a profile without
+// networking still denies IP traffic outright.
+func seatbeltNetworkPolicy(profile *PermissionProfile, allowUnixSockets []string, managedNetwork *seatbeltManagedNetworkContext) ([]string, []seatbeltParameter) {
+	if !profile.AllowsNetwork() {
+		lines := []string{"(deny network*)", "(deny system-socket)"}
+		socketLines, socketParameters := seatbeltUnixSocketRules(allowUnixSockets, managedNetwork)
+		return append(lines, socketLines...), socketParameters
+	}
+	// Rust #48565: system libcurl needs the trust-evaluation service for TLS.
+	if managedNetwork == nil {
+		lines := []string{seatbeltTLSTrustService}
+		socketLines, socketParameters := seatbeltUnixSocketRules(allowUnixSockets, nil)
+		return append(lines, socketLines...), socketParameters
+	}
+	// The prepared route replaces the profile's network grant. The deny comes
+	// first so each later loopback or Unix-socket allowance wins.
+	lines := []string{"(deny network*)"}
+	loopbackAllowed := managedNetwork.AllowLocalBinding || len(managedNetwork.LoopbackPorts) > 0
+	if managedNetwork.AllowLocalBinding {
+		lines = append(lines,
+			`(allow network-bind (local ip "*:*"))`,
+			`(allow network-inbound (local ip "localhost:*"))`,
+			`(allow network-outbound (remote ip "localhost:*"))`,
+		)
+	}
+	for _, port := range managedNetwork.LoopbackPorts {
+		lines = append(lines, fmt.Sprintf(`(allow network-outbound (remote ip "localhost:%d"))`, port))
+	}
+	if loopbackAllowed {
+		lines = append(lines, seatbeltTLSTrustService)
+	}
+	socketLines, socketParameters := seatbeltUnixSocketRules(allowUnixSockets, managedNetwork)
+	lines = append(lines, socketLines...)
+	return lines, socketParameters
 }
 
 // seatbeltUnixSocketRules mirrors Rust #45548's prepared-context precedence:
@@ -299,6 +353,10 @@ func seatbeltProtectedAncestors(roots []sandboxpath.WritableRoot) []string {
 	ancestors := []string{}
 	for _, root := range roots {
 		rootPath := cleanSeatbeltPath(root.Root)
+		comparisonRoot, err := normalizeSeatbeltTopLevelAlias(rootPath)
+		if err != nil {
+			continue
+		}
 		for _, protected := range root.ReadOnlySubpaths {
 			logical := cleanSeatbeltPath(protected)
 			paths := []string{logical}
@@ -307,7 +365,13 @@ func seatbeltProtectedAncestors(roots []sandboxpath.WritableRoot) []string {
 			}
 			for _, protectedPath := range paths {
 				ancestor := parentSeatbeltPath(protectedPath)
-				for ancestor != "" && seatbeltSubpathWithin(ancestor, rootPath) {
+				for ancestor != "" {
+					// Compare in the system-alias namespace without resolving any
+					// mutable nested component. Keep the logical deny path as well.
+					comparisonAncestor, err := normalizeSeatbeltTopLevelAlias(ancestor)
+					if err != nil || !seatbeltSubpathWithin(comparisonAncestor, comparisonRoot) {
+						break
+					}
 					if !seen[ancestor] {
 						seen[ancestor] = true
 						ancestors = append(ancestors, ancestor)
@@ -405,12 +469,20 @@ func normalizeSeatbeltWritableRoot(root string, allowedSymlinkedCodexHome string
 // opted-in home. Both the configured spelling and its resolved target count,
 // mirroring Rust's two starts_with checks.
 func seatbeltAllowedSymlinkHomeCovers(root string, home string) bool {
-	home = cleanSeatbeltPath(home)
-	if home == "" {
+	// An unset opt-in must not become "." and implicitly trust the working directory.
+	if strings.TrimSpace(home) == "" || strings.TrimSpace(root) == "" {
 		return false
 	}
-	root = cleanSeatbeltPath(root)
-	if root == "" {
+	// The configured home may already be canonical while the writable root
+	// still starts with /tmp or /var. Resolve only that system alias before
+	// testing coverage; nested writable links still need the explicit opt-in.
+	var err error
+	home, err = normalizeSeatbeltTopLevelAlias(home)
+	if err != nil || home == "" {
+		return false
+	}
+	root, err = normalizeSeatbeltTopLevelAlias(root)
+	if err != nil || root == "" {
 		return false
 	}
 	if seatbeltSubpathWithin(root, home) {

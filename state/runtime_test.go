@@ -39,7 +39,7 @@ func TestStateRuntimeOwnsRustDatabaseLifecycle(t *testing.T) {
 		db   *sql.DB
 		want int
 	}{
-		{name: "state", db: runtime.StateDB(), want: 62},
+		{name: "state", db: runtime.StateDB(), want: 64},
 		{name: "logs", db: runtime.LogsDB(), want: 2},
 		{name: "goals", db: runtime.GoalsDB(), want: 2},
 		{name: "memories", db: runtime.MemoriesDB(), want: 2},
@@ -285,11 +285,11 @@ CREATE TABLE _sqlx_migrations (
 
 func TestRuntimeMigrationInventoryMatchesFrozenRustCounts(t *testing.T) {
 	want := map[RuntimeDBKind]int{
-		RuntimeDBState:         62,
+		RuntimeDBState:         64,
 		RuntimeDBLogs:          2,
 		RuntimeDBGoals:         2,
 		RuntimeDBMemories:      2,
-		RuntimeDBThreadHistory: 8,
+		RuntimeDBThreadHistory: 11,
 	}
 	for kind, count := range want {
 		migrations, err := loadRuntimeMigrations(kind)

@@ -12,6 +12,7 @@ import (
 	codemodev1 "codex_core/codemode/grpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
 )
 
@@ -157,15 +158,34 @@ func ServeGrpcTCPHost(ctx context.Context, listener net.Listener) error {
 
 func newGrpcHostServer(ctx context.Context) (*grpc.Server, *singleConnListener) {
 	ensureGrpcZstdRegistered()
-	server := grpc.NewServer(
-		grpc.MaxRecvMsgSize(ProtocolMaxFrameBytes),
-		grpc.MaxSendMsgSize(ProtocolMaxFrameBytes),
-	)
+	server := grpc.NewServer(grpcHostServerOptions()...)
 	codemodev1.RegisterCodeModeHostServer(server, &grpcStdioHostServer{
 		ctx:     ctx,
 		metrics: newProcessMetricsSampler(defaultProcessMetricsCollector),
 	})
 	return server, &singleConnListener{done: make(chan struct{})}
+}
+
+// grpcHostServerOptions returns the host server options. The Rust host answers
+// HTTP/2 pings and never counts them (tonic/hyper enforce no minimum ping
+// interval), so the Go host must not apply gRPC-Go's default policy: that
+// policy answers a Rust-aligned 30s idle keepalive with GOAWAY too_many_pings
+// after two strikes and kills the transport mid-turn, which surfaces as
+// "code-mode remote host unavailable: ... ENHANCE_YOUR_CALM".
+func grpcHostServerOptions() []grpc.ServerOption {
+	return []grpc.ServerOption{
+		grpc.MaxRecvMsgSize(ProtocolMaxFrameBytes),
+		grpc.MaxSendMsgSize(ProtocolMaxFrameBytes),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+			// gRPC-Go replaces a zero MinTime with its five-minute default, which
+			// strikes every client keepalive long before the server has been idle
+			// that long. A one-second floor is still 30x below the 30s interval
+			// both implementations ping at, so an aligned client never strikes
+			// while a ping flood is still cut off.
+			MinTime:             time.Second,
+			PermitWithoutStream: true,
+		}),
+	}
 }
 
 // connectionCloseNotifier closes the single-connection listener when gRPC
@@ -214,7 +234,11 @@ func (s *grpcStdioHostServer) Transport(stream codemodev1.CodeModeHost_Transport
 	// Rust #57212: compress responses for clients that advertise zstd and keep
 	// identity responses for clients that do not.
 	_ = grpc.SetSendCompressor(stream.Context(), grpcZstdEncodingName)
-	ctx, cancel := context.WithCancel(s.ctx)
+	ctx, cancel := context.WithCancel(stream.Context())
+	if s.ctx != nil {
+		stop := context.AfterFunc(s.ctx, cancel)
+		defer stop()
+	}
 	defer cancel()
 	inbound := make(chan ClientToHost, outgoingChannelCapacity)
 	readErr := make(chan error, 1)
@@ -258,15 +282,19 @@ func (s *grpcStdioHostServer) Transport(stream codemodev1.CodeModeHost_Transport
 			return false, ctx.Err()
 		}
 	}
-	var writeMu sync.Mutex
-	write := func(message any) error {
-		data, err := json.Marshal(message)
-		if err != nil {
-			return err
-		}
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		return stream.Send(&codemodev1.FramedMessage{Payload: data})
+	writer := newGrpcHeartbeatWriter(ctx, stream.Send)
+	hostDone := make(chan error, 1)
+	go func() {
+		hostDone <- runCodemodeHost(ctx, read, writer.write, codemodeHostOptions{
+			enforceSessionDelegateLimits: true, sessionHeartbeat: writer.configure,
+		})
+	}()
+	select {
+	case err := <-hostDone:
+		return err
+	case err := <-writer.done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	return runCodemodeHost(ctx, read, write, codemodeHostOptions{enforceSessionDelegateLimits: true})
 }

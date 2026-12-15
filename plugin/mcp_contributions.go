@@ -9,12 +9,19 @@ import (
 )
 
 type MCPServerContribution struct {
-	Name              string
-	PluginID          string
+	Name     string
+	PluginID string
+	// RemotePluginID is the canonical catalog identity when it differs from the
+	// local executor installation key.
+	RemotePluginID    string
 	PluginDisplayName string
 	PluginRoot        string
 	Config            map[string]any
 	Order             int
+	// AgentPlugin reports whether the contribution came from an Agent Plugins
+	// manifest. Host-supplied shared launch directories skip these plugins
+	// (Rust #61444).
+	AgentPlugin bool
 }
 
 func (s *PluginService) EnabledMCPServerContributions() []MCPServerContribution {
@@ -48,6 +55,7 @@ func (s *PluginService) EnabledMCPServerContributions() []MCPServerContribution 
 				PluginRoot:        root,
 				Config:            configs[name],
 				Order:             order,
+				AgentPlugin:       pluginRootUsesAgentPluginManifest(root),
 			})
 		}
 	}

@@ -1,0 +1,16 @@
+{
+  "name": "ui-composer-long-draft",
+  "started_at": "2026-10-29T16:01:28.1195224+08:00",
+  "ended_at": "2026-10-29T16:01:28.1195224+08:00",
+  "env": {
+    "draft_chars": "2000"
+  },
+  "checks": [
+    {
+      "name": "ui.long_draft_p99",
+      "passed": true,
+      "detail": "p99=13.007ms budget=50.0ms draft=2000"
+    }
+  ],
+  "passed": true
+}

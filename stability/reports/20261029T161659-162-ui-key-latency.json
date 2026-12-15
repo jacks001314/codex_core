@@ -1,0 +1,23 @@
+{
+  "name": "ui-key-latency",
+  "commit": "d2355ac5",
+  "started_at": "2026-10-29T16:16:59.1624667+08:00",
+  "ended_at": "2026-10-29T16:16:59.8984963+08:00",
+  "env": {
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows",
+    "samples": "400"
+  },
+  "metrics": {
+    "ui.key_to_frame_p99_ms": 3.7404
+  },
+  "checks": [
+    {
+      "name": "ui.key_to_frame_p99",
+      "passed": true,
+      "detail": "p99=3.740ms budget=50.0ms"
+    }
+  ],
+  "passed": true
+}

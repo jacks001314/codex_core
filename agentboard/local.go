@@ -19,6 +19,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -92,6 +93,9 @@ type LocalAgentMessageBoard struct {
 	db        *sql.DB
 	host      Host
 	access    accessMode
+	// nestedJSONPointer enables decoded-JSON literal search on this live
+	// handle (Rust LocalAgentMessageBoard::nested_json_pointer, #62133).
+	nestedJSONPointer string
 }
 
 // storedPost mirrors Rust's StoredPost payload.
@@ -146,6 +150,16 @@ func (b *LocalAgentMessageBoard) Identity() string {
 		return ""
 	}
 	return b.identity
+}
+
+// StorageNamespace is the storage namespace this handle was opened in
+// (Rust AgentMessageBoard::storage_namespace). Guardian retrieval only accepts
+// the guardian namespace, so an ordinary board never qualifies.
+func (b *LocalAgentMessageBoard) StorageNamespace() string {
+	if b == nil {
+		return ""
+	}
+	return b.namespace
 }
 
 func localBoardDatabasePath(sqlite state.SqliteConfig, options LocalBoardOptions) (string, error) {
@@ -486,21 +500,41 @@ func (b *LocalAgentMessageBoard) UpsertChannel(ctx context.Context, caller strin
 // fanout finish even if the tool caller disconnects; delivery is attempted once
 // and a failed notice never fails the committed post.
 func (b *LocalAgentMessageBoard) Post(ctx context.Context, caller string, request PostRequest) (*PostMetadata, error) {
-	return b.writePost(ctx, caller, request, postDiscussion)
+	return b.writePost(ctx, caller, request, postDiscussion, nil)
 }
 
 // Append stores evidence without automatic subscriptions or notifications, even
 // on a discussion board. It uses the same access checks, caller-scoped request
 // IDs and durable write path as posting (Rust #56461).
 func (b *LocalAgentMessageBoard) Append(ctx context.Context, caller string, request AppendRequest) (*PostMetadata, error) {
-	return b.writePost(ctx, caller, PostRequest{
+	return b.writePost(ctx, caller, appendPostRequest(request), postSilentAppend, nil)
+}
+
+// AppendWithSubscribers stores evidence silently and also reports the agents
+// subscribed to the destination when the post was inserted, so a host consumer
+// can queue it without re-reading the board. Subscription state after the write
+// never decides delivery. A retry of the same request returns the original
+// metadata and no subscribers (Rust #62135).
+func (b *LocalAgentMessageBoard) AppendWithSubscribers(ctx context.Context, caller string, request AppendRequest) (*PostMetadata, []string, error) {
+	var subscribers []string
+	metadata, err := b.writePost(ctx, caller, appendPostRequest(request), postSilentAppendWithSubscribers, &subscribers)
+	if err != nil {
+		return nil, nil, err
+	}
+	return metadata, subscribers, nil
+}
+
+// appendPostRequest is the discussion request a silent append would have made,
+// so posts and appends share one durable shape.
+func appendPostRequest(request AppendRequest) PostRequest {
+	return PostRequest{
 		RequestID:   request.RequestID,
 		Destination: request.Destination,
 		Text:        request.Text,
-	}, postSilentAppend)
+	}
 }
 
-func (b *LocalAgentMessageBoard) writePost(ctx context.Context, caller string, request PostRequest, behavior postBehavior) (*PostMetadata, error) {
+func (b *LocalAgentMessageBoard) writePost(ctx context.Context, caller string, request PostRequest, behavior postBehavior, captured *[]string) (*PostMetadata, error) {
 	action := "channel.post"
 	if request.Destination.Kind == "thread" {
 		action = "channel.reply"
@@ -513,10 +547,10 @@ func (b *LocalAgentMessageBoard) writePost(ctx context.Context, caller string, r
 	}
 	// The write must not be aborted by the caller's cancellation (Rust posts on
 	// a detached task and awaits its handle).
-	return b.postInner(context.WithoutCancel(ctx), caller, request, behavior)
+	return b.postInner(context.WithoutCancel(ctx), caller, request, behavior, captured)
 }
 
-func (b *LocalAgentMessageBoard) postInner(ctx context.Context, caller string, request PostRequest, behavior postBehavior) (*PostMetadata, error) {
+func (b *LocalAgentMessageBoard) postInner(ctx context.Context, caller string, request PostRequest, behavior postBehavior, captured *[]string) (*PostMetadata, error) {
 	if err := validatePostRequest(request); err != nil {
 		return nil, err
 	}
@@ -532,7 +566,7 @@ func (b *LocalAgentMessageBoard) postInner(ctx context.Context, caller string, r
 	if err != nil {
 		return nil, err
 	}
-	if behavior == postSilentAppend {
+	if behavior != postDiscussion {
 		requestJSON = "[" + "\"append\"," + requestJSON + "]"
 	}
 	if existing, err := b.existingPost(ctx, b.db, requestID, requestJSON); err != nil {
@@ -572,13 +606,20 @@ func (b *LocalAgentMessageBoard) postInner(ctx context.Context, caller string, r
 	if err != nil {
 		return nil, err
 	}
-	if behavior == postDiscussion {
+	if behavior != postSilentAppend {
+		// Subscribers read inside the write transaction are the ones that decide
+		// delivery, so a later change cannot rewrite what this post owed.
 		subscribed, err := b.subscribedRecipients(ctx, tx, target)
 		if err != nil {
 			return nil, err
 		}
-		for _, recipient := range subscribed {
-			recipients[recipient] = struct{}{}
+		if captured != nil {
+			*captured = subscribed
+		}
+		if behavior == postDiscussion {
+			for _, recipient := range subscribed {
+				recipients[recipient] = struct{}{}
+			}
 		}
 	}
 	delete(recipients, caller)
@@ -611,7 +652,7 @@ func (b *LocalAgentMessageBoard) postInner(ctx context.Context, caller string, r
 	if err := tx.commit(ctx); err != nil {
 		return nil, err
 	}
-	if behavior == postSilentAppend {
+	if behavior != postDiscussion {
 		return &post.Metadata, nil
 	}
 	notifyRecipients(ctx, b.host, recipients, post.preview(previewChars))
@@ -746,175 +787,66 @@ func (b *LocalAgentMessageBoard) SetSubscription(ctx context.Context, caller str
 	}, nil
 }
 
-// SetSubscriptions replaces an agent's channel subscriptions atomically
-// (Rust #59998). The request names the complete membership, so the board first
-// proves every channel exists - a short membership fails the whole call and
-// writes nothing - and then applies only the difference between the stored
-// membership and the requested one in one transaction.
-func (b *LocalAgentMessageBoard) SetSubscriptions(ctx context.Context, caller string, request BulkSubscriptionsRequest) (*BulkSubscriptionsState, error) {
-	callerPath, err := b.host.AgentPath(ctx, caller)
-	if err != nil {
-		return nil, err
-	}
-	targetPath := callerPath
-	if request.TargetAgent != nil {
-		targetPath = *request.TargetAgent
-	}
-	targetAgent, err := b.host.ResolveAgent(ctx, targetPath)
-	if err != nil {
-		return nil, err
-	}
-	if targetAgent != caller {
-		if err := b.access.requireWrite(b.identity, "board.manage_subscriptions"); err != nil {
-			return nil, err
-		}
-	}
-	wanted := make([]string, 0, len(request.Channels))
-	requested := make(map[string]struct{}, len(request.Channels))
-	for _, name := range request.Channels {
-		if err := validateChannelName(name); err != nil {
-			return nil, err
-		}
-		if _, ok := requested[name]; ok {
-			return nil, invalid("bulk subscriptions must not repeat a channel")
-		}
-		requested[name] = struct{}{}
-		wanted = append(wanted, name)
-	}
-	sort.Strings(wanted)
-
-	tx, err := b.beginWrite(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.rollback(ctx)
-
-	// Full validation first: membership.len() != channels.len() means the request
-	// named a channel this board does not have, and the whole call fails.
-	known, err := b.channelMembership(ctx, tx, wanted)
-	if err != nil {
-		return nil, err
-	}
-	if len(known) != len(wanted) {
-		for _, name := range wanted {
-			if _, ok := known[name]; !ok {
-				return nil, invalid(fmt.Sprintf("channel %q is not in this board", name))
-			}
-		}
-	}
-	current, err := b.subscribedChannelNames(ctx, tx, targetAgent)
-	if err != nil {
-		return nil, err
-	}
-	currentSet := make(map[string]struct{}, len(current))
-	for _, name := range current {
-		currentSet[name] = struct{}{}
-	}
-	// Only the difference is written, so a channel that stays subscribed never
-	// loses its row (and its place in the timeline).
-	for _, name := range wanted {
-		if _, ok := currentSet[name]; ok {
-			continue
-		}
-		key, err := subscriptionTargetKey(SubscriptionTarget{Kind: "channel", ChannelName: name})
-		if err != nil {
-			return nil, err
-		}
-		if _, err := tx.conn.ExecContext(ctx, "DELETE FROM subscription_opt_outs WHERE board=? AND target=? AND agent=?", b.identity, key, targetAgent); err != nil {
-			return nil, err
-		}
-		if _, err := tx.conn.ExecContext(ctx, "INSERT OR IGNORE INTO subscriptions(board,target,agent) VALUES(?,?,?)", b.identity, key, targetAgent); err != nil {
-			return nil, err
-		}
-	}
-	for _, name := range current {
-		if _, ok := requested[name]; ok {
-			continue
-		}
-		key, err := subscriptionTargetKey(SubscriptionTarget{Kind: "channel", ChannelName: name})
-		if err != nil {
-			return nil, err
-		}
-		if _, err := tx.conn.ExecContext(ctx, "DELETE FROM subscriptions WHERE board=? AND target=? AND agent=?", b.identity, key, targetAgent); err != nil {
-			return nil, err
-		}
-		// The opt-out keeps the channel from being re-subscribed implicitly.
-		if _, err := tx.conn.ExecContext(ctx, "INSERT OR IGNORE INTO subscription_opt_outs(board,target,agent) VALUES(?,?,?)", b.identity, key, targetAgent); err != nil {
-			return nil, err
-		}
-	}
-	if err := tx.commit(ctx); err != nil {
-		return nil, err
-	}
-	return &BulkSubscriptionsState{Channels: wanted, TargetAgent: targetPath}, nil
-}
-
-// channelMembership returns the requested channel names this board actually has.
-func (b *LocalAgentMessageBoard) channelMembership(ctx context.Context, tx *localBoardWrite, names []string) (map[string]struct{}, error) {
-	known := make(map[string]struct{}, len(names))
-	if len(names) == 0 {
-		return known, nil
-	}
-	rows, err := tx.conn.QueryContext(ctx, "SELECT name FROM channels WHERE board=?", b.identity)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	wanted := make(map[string]struct{}, len(names))
-	for _, name := range names {
-		wanted[name] = struct{}{}
-	}
-	for rows.Next() {
-		name := ""
-		if err := rows.Scan(&name); err != nil {
-			return nil, err
-		}
-		if _, ok := wanted[name]; ok {
-			known[name] = struct{}{}
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return known, nil
-}
-
-// subscribedChannelNames lists the channel subscriptions one agent holds on this
-// board, in name order. Thread subscriptions are not channel memberships.
-func (b *LocalAgentMessageBoard) subscribedChannelNames(ctx context.Context, tx *localBoardWrite, targetAgent string) ([]string, error) {
-	rows, err := tx.conn.QueryContext(ctx,
-		"SELECT json_extract(target, '$.Channel') FROM subscriptions WHERE board=? AND agent=? AND json_extract(target, '$.Channel') IS NOT NULL ORDER BY 1",
-		b.identity, targetAgent)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	names := []string{}
-	for rows.Next() {
-		name := ""
-		if err := rows.Scan(&name); err != nil {
-			return nil, err
-		}
-		names = append(names, name)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return names, nil
-}
-
 // ReadPost reads a bounded slice of one post; offsets count Unicode characters.
-func (b *LocalAgentMessageBoard) ReadPost(ctx context.Context, caller string, request ReadPostRequest) (*PostContent, error) {
-	return b.readPostAt(ctx, caller, request, nil)
-}
-
-// readPostAt is ReadPost bounded by a captured view. Membership, not content,
-// is decided by the cutoff: a post appended after the capture is not found.
-func (b *LocalAgentMessageBoard) readPostAt(ctx context.Context, caller string, request ReadPostRequest, scope *boardReadScope) (*PostContent, error) {
+// ReadPostTextsByID reads whole post bodies for the given IDs in the caller's
+// order. It is the batch read a host consumer uses to admit queued evidence, so
+// it accepts at most one board page and fails rather than dropping an unknown
+// post (Rust #62136).
+func (b *LocalAgentMessageBoard) ReadPostTextsByID(ctx context.Context, caller string, ids []string) ([]string, error) {
 	if _, err := b.host.AgentPath(ctx, caller); err != nil {
 		return nil, err
 	}
-	post, err := b.loadPostAt(ctx, b.db, request.MessageID, scope)
+	if len(ids) > DefaultPageLimit {
+		return nil, invalid("requested posts exceed one board page")
+	}
+	if len(ids) == 0 {
+		return []string{}, nil
+	}
+	placeholders := make([]string, len(ids))
+	arguments := make([]any, 0, len(ids)+1)
+	arguments = append(arguments, b.identity)
+	for index, id := range ids {
+		placeholders[index] = "?"
+		arguments = append(arguments, id)
+	}
+	rows, err := b.db.QueryContext(ctx,
+		"SELECT id, json_extract(payload, '$.text') FROM posts WHERE board=? AND id IN ("+strings.Join(placeholders, ",")+")",
+		arguments...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	texts := make(map[string]string, len(ids))
+	for rows.Next() {
+		var id string
+		var text sql.NullString
+		if err := rows.Scan(&id, &text); err != nil {
+			return nil, err
+		}
+		texts[id] = text.String
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	ordered := make([]string, len(ids))
+	for index, id := range ids {
+		text, ok := texts[id]
+		if !ok {
+			return nil, invalid("post not found in this board")
+		}
+		ordered[index] = text
+	}
+	return ordered, nil
+}
+
+// ReadPost reads one post's body. A reviewer reads the live board, so a post
+// that arrives during a review is visible (Rust #62133/#62137).
+func (b *LocalAgentMessageBoard) ReadPost(ctx context.Context, caller string, request ReadPostRequest) (*PostContent, error) {
+	if _, err := b.host.AgentPath(ctx, caller); err != nil {
+		return nil, err
+	}
+	post, err := b.loadPost(ctx, b.db, request.MessageID)
 	if err != nil {
 		return nil, err
 	}
@@ -941,6 +873,27 @@ func (b *LocalAgentMessageBoard) readPostAt(ctx context.Context, caller string, 
 		NChars:          len(text),
 		NextOffsetChars: offset + len([]rune(slice)),
 	}, nil
+}
+
+// ChannelDescription reads one exact channel's stored description (Rust
+// AgentMessageBoard::channel_description, #65335). A missing channel and a
+// channel without a description both report false.
+func (b *LocalAgentMessageBoard) ChannelDescription(ctx context.Context, caller string, name string) (string, bool, error) {
+	if _, err := b.host.AgentPath(ctx, caller); err != nil {
+		return "", false, err
+	}
+	var description sql.NullString
+	row := b.db.QueryRowContext(ctx, "SELECT description FROM channels WHERE board=? AND name=? AND description IS NOT NULL", b.identity, name)
+	switch err := row.Scan(&description); {
+	case errors.Is(err, sql.ErrNoRows):
+		return "", false, nil
+	case err != nil:
+		return "", false, err
+	}
+	if !description.Valid {
+		return "", false, nil
+	}
+	return description.String, true, nil
 }
 
 func (b *LocalAgentMessageBoard) ListChannels(ctx context.Context, caller string, query ChannelQuery) (*ChannelPage, error) {
@@ -1032,14 +985,9 @@ func (b *LocalAgentMessageBoard) SubscribedChannels(ctx context.Context, caller 
 	return finishBoardPage(offset, limit, names)
 }
 
+// ListThreads lists a channel's threads on the live board
+// (Rust local/queries.rs list_threads).
 func (b *LocalAgentMessageBoard) ListThreads(ctx context.Context, caller string, query ThreadQuery) (*Page[ThreadSummary], error) {
-	return b.listThreadsAt(ctx, caller, query, nil)
-}
-
-// listThreadsAt is ListThreads bounded by a captured view: roots, reply counts
-// and the latest-reply probe all read at or below the cutoff, and the channel
-// must be part of the frozen catalog (Rust local/queries.rs list_threads).
-func (b *LocalAgentMessageBoard) listThreadsAt(ctx context.Context, caller string, query ThreadQuery, scope *boardReadScope) (*Page[ThreadSummary], error) {
 	if _, err := b.host.AgentPath(ctx, caller); err != nil {
 		return nil, err
 	}
@@ -1047,7 +995,7 @@ func (b *LocalAgentMessageBoard) listThreadsAt(ctx context.Context, caller strin
 	if err != nil {
 		return nil, err
 	}
-	if !exists || !scope.hasChannel(query.ChannelName) {
+	if !exists {
 		return nil, invalid("channel not found in this board")
 	}
 	offset, limit, err := boardWindow(query.Page)
@@ -1057,32 +1005,15 @@ func (b *LocalAgentMessageBoard) listThreadsAt(ctx context.Context, caller strin
 	order := boardOrder(query.Direction)
 	sortExpression := "p.timestamp"
 	if query.Sort == ThreadSortActivity {
-		if scope == nil {
-			sortExpression = "(SELECT MAX(r.timestamp) FROM posts r WHERE r.board=p.board AND r.root=p.id)"
-		} else {
-			sortExpression = "(SELECT MAX(r.timestamp) FROM visible_by_time r WHERE r.board=p.board AND r.root=p.id)"
-		}
+		sortExpression = "(SELECT MAX(r.timestamp) FROM posts r WHERE r.board=p.board AND r.root=p.id)"
 	}
-	// A sequence cutoff makes SQLite scan and sort a whole channel or thread, so
-	// keep the ordered root and activity indexes and let only the reply count use
-	// the plain sequence range (Rust's visible_roots/visible_by_time/visible_posts).
-	cte := "WITH "
-	roots, byTime, forCount := "posts", "posts", "posts"
-	args := []any{}
-	if scope != nil {
-		roots, byTime, forCount = "visible_roots", "visible_by_time", "visible_posts"
-		cte += "visible_roots AS NOT MATERIALIZED (SELECT * FROM posts INDEXED BY posts_roots_created WHERE id=root AND seq<=?), " +
-			"visible_by_time AS NOT MATERIALIZED (SELECT * FROM posts INDEXED BY posts_board_root_timestamp WHERE seq<=?), " +
-			"visible_posts AS NOT MATERIALIZED (SELECT * FROM posts WHERE seq<=?), "
-		args = append(args, scope.cutoff, scope.cutoff, scope.cutoff)
-	}
-	sqlText := cte + "page AS MATERIALIZED (SELECT p.board,p.id,p.payload,p.seq," + sortExpression + " AS sort_timestamp " +
-		"FROM " + roots + " p WHERE p.board=? AND p.channel=? AND p.id=p.root ORDER BY sort_timestamp " + order + ",p.seq " + order +
+	sqlText := "WITH page AS MATERIALIZED (SELECT p.board,p.id,p.payload,p.seq," + sortExpression + " AS sort_timestamp " +
+		"FROM posts p WHERE p.board=? AND p.channel=? AND p.id=p.root ORDER BY sort_timestamp " + order + ",p.seq " + order +
 		" LIMIT ? OFFSET ?) " +
-		"SELECT p.payload, (SELECT COUNT(*) FROM " + forCount + " r WHERE r.board=p.board AND r.root=p.id AND r.id<>r.root), " +
-		"(SELECT r.payload FROM " + byTime + " r WHERE r.board=p.board AND r.root=p.id AND r.id<>r.root ORDER BY r.timestamp DESC,r.seq DESC LIMIT 1) " +
+		"SELECT p.payload, (SELECT COUNT(*) FROM posts r WHERE r.board=p.board AND r.root=p.id AND r.id<>r.root), " +
+		"(SELECT r.payload FROM posts r WHERE r.board=p.board AND r.root=p.id AND r.id<>r.root ORDER BY r.timestamp DESC,r.seq DESC LIMIT 1) " +
 		"FROM page p ORDER BY p.sort_timestamp " + order + ",p.seq " + order
-	args = append(args, b.identity, query.ChannelName, int64(limit+1), int64(offset))
+	args := []any{b.identity, query.ChannelName, int64(limit + 1), int64(offset)}
 	rows, err := b.db.QueryContext(ctx, sqlText, args...)
 	if err != nil {
 		return nil, err
@@ -1145,14 +1076,9 @@ func (b *LocalAgentMessageBoard) listThreadsAt(ctx context.Context, caller strin
 	return finishBoardPage(offset, limit, threads)
 }
 
+// SearchPosts searches the live board, including text inside the JSON-encoded
+// arguments this handle was opened to match.
 func (b *LocalAgentMessageBoard) SearchPosts(ctx context.Context, caller string, query PostQuery) (*Page[PostPreview], error) {
-	return b.searchPostsAt(ctx, caller, query, nil)
-}
-
-// searchPostsAt is SearchPosts bounded by a captured view's post cutoff. The
-// cutoff also bounds the `after` cursor lookup, so a post appended after the
-// capture cannot restart paging inside the frozen window.
-func (b *LocalAgentMessageBoard) searchPostsAt(ctx context.Context, caller string, query PostQuery, scope *boardReadScope) (*Page[PostPreview], error) {
 	if _, err := b.host.AgentPath(ctx, caller); err != nil {
 		return nil, err
 	}
@@ -1164,12 +1090,7 @@ func (b *LocalAgentMessageBoard) searchPostsAt(ctx context.Context, caller strin
 	if query.AfterMessageID != nil {
 		var timestamp int64
 		var sequence int64
-		var row *sql.Row
-		if scope == nil {
-			row = b.db.QueryRowContext(ctx, "SELECT timestamp,seq FROM posts WHERE board=? AND id=?", b.identity, *query.AfterMessageID)
-		} else {
-			row = b.db.QueryRowContext(ctx, "SELECT timestamp,seq FROM posts WHERE seq<=? AND board=? AND id=?", scope.cutoff, b.identity, *query.AfterMessageID)
-		}
+		row := b.db.QueryRowContext(ctx, "SELECT timestamp,seq FROM posts WHERE board=? AND id=?", b.identity, *query.AfterMessageID)
 		if err := row.Scan(&timestamp, &sequence); err != nil {
 			if err == sql.ErrNoRows {
 				return nil, invalid("post not found in this board")
@@ -1178,18 +1099,8 @@ func (b *LocalAgentMessageBoard) searchPostsAt(ctx context.Context, caller strin
 		}
 		after = &[2]int64{timestamp, sequence}
 	}
-	// A frozen channel page scans in result order so SQLite keeps the timestamp
-	// index instead of sorting the whole channel for the cutoff.
-	statement := "SELECT payload FROM posts"
-	if scope != nil && query.ChannelName != nil {
-		statement += " INDEXED BY posts_board_channel_timestamp"
-	}
-	statement += " WHERE board=?"
+	statement := "SELECT payload FROM posts WHERE board=?"
 	args := []any{b.identity}
-	if scope != nil {
-		statement += " AND seq<=?"
-		args = append(args, scope.cutoff)
-	}
 	if query.ChannelName != nil {
 		statement += " AND channel=?"
 		args = append(args, *query.ChannelName)
@@ -1198,16 +1109,29 @@ func (b *LocalAgentMessageBoard) searchPostsAt(ctx context.Context, caller strin
 		statement += " AND author=?"
 		args = append(args, string(*query.Author))
 	}
+	needle := ""
 	if query.Query != nil {
+		needle = foldCase(*query.Query)
+	}
+	jsonPointer := b.nestedJSONPointer
+	// A JSON-search handle also matches decoded JSON literals, which the folded
+	// body_search column cannot express (Rust local/json_search.rs). The rows are
+	// filtered in Go, so the offset and the one-item lookahead move into
+	// jsonSearchPostPage.
+	jsonSearch := jsonPointer != "" && needle != ""
+	if query.Query != nil && !jsonSearch {
 		statement += " AND instr(body_search, ?)>0"
-		args = append(args, foldCase(*query.Query))
+		args = append(args, needle)
 	}
 	if after != nil {
 		statement += " AND (timestamp,seq)>(?,?)"
 		args = append(args, after[0], after[1])
 	}
-	statement += " ORDER BY timestamp DESC,seq DESC LIMIT ? OFFSET ?"
-	args = append(args, int64(limit+1), int64(offset))
+	statement += " ORDER BY timestamp DESC,seq DESC"
+	if !jsonSearch {
+		statement += " LIMIT ? OFFSET ?"
+		args = append(args, int64(limit+1), int64(offset))
+	}
 	rows, err := b.db.QueryContext(ctx, statement, args...)
 	if err != nil {
 		return nil, err
@@ -1215,6 +1139,9 @@ func (b *LocalAgentMessageBoard) searchPostsAt(ctx context.Context, caller strin
 	posts, err := decodeStoredPosts(rows)
 	if err != nil {
 		return nil, err
+	}
+	if jsonSearch {
+		posts = jsonSearchPostPage(posts, jsonPointer, needle, offset, limit)
 	}
 	chars := searchPreviewChars(query.MaxCharsPerPost, minInt(len(posts), limit))
 	previews := make([]PostPreview, 0, len(posts))
@@ -1224,17 +1151,12 @@ func (b *LocalAgentMessageBoard) searchPostsAt(ctx context.Context, caller strin
 	return finishBoardPage(offset, limit, previews)
 }
 
+// ReadThread reads one thread on the live board.
 func (b *LocalAgentMessageBoard) ReadThread(ctx context.Context, caller string, request ReadThreadRequest) (*ThreadPage, error) {
-	return b.readThreadAt(ctx, caller, request, nil)
-}
-
-// readThreadAt is ReadThread bounded by a captured view: the root lookup and
-// the reply page both read at or below the cutoff.
-func (b *LocalAgentMessageBoard) readThreadAt(ctx context.Context, caller string, request ReadThreadRequest, scope *boardReadScope) (*ThreadPage, error) {
 	if _, err := b.host.AgentPath(ctx, caller); err != nil {
 		return nil, err
 	}
-	root, err := b.loadPostAt(ctx, b.db, request.ThreadID, scope)
+	root, err := b.loadPost(ctx, b.db, request.ThreadID)
 	if err != nil {
 		return nil, err
 	}
@@ -1247,11 +1169,6 @@ func (b *LocalAgentMessageBoard) readThreadAt(ctx context.Context, caller string
 	}
 	repliesSQL := "SELECT payload FROM posts WHERE board=? AND root=? AND id<>root ORDER BY timestamp DESC,seq DESC LIMIT ? OFFSET ?"
 	repliesArgs := []any{b.identity, request.ThreadID, int64(limit + 1), int64(offset)}
-	if scope != nil {
-		repliesSQL = "SELECT payload FROM posts INDEXED BY posts_board_root_timestamp " +
-			"WHERE seq<=? AND board=? AND root=? AND id<>root ORDER BY timestamp DESC,seq DESC LIMIT ? OFFSET ?"
-		repliesArgs = []any{scope.cutoff, b.identity, request.ThreadID, int64(limit + 1), int64(offset)}
-	}
 	rows, err := b.db.QueryContext(ctx, repliesSQL, repliesArgs...)
 	if err != nil {
 		return nil, err
@@ -1388,18 +1305,8 @@ func (b *LocalAgentMessageBoard) subscribedRecipients(ctx context.Context, tx *l
 }
 
 func (b *LocalAgentMessageBoard) loadPost(ctx context.Context, querier queryRower, id string) (storedPost, error) {
-	return b.loadPostAt(ctx, querier, id, nil)
-}
-
-// loadPostAt is loadPost bounded by a captured view's post cutoff.
-func (b *LocalAgentMessageBoard) loadPostAt(ctx context.Context, querier queryRower, id string, scope *boardReadScope) (storedPost, error) {
 	var payload string
-	var err error
-	if scope == nil {
-		err = querier.QueryRowContext(ctx, "SELECT payload FROM posts WHERE board=? AND id=?", b.identity, id).Scan(&payload)
-	} else {
-		err = querier.QueryRowContext(ctx, "SELECT payload FROM posts WHERE seq<=? AND board=? AND id=?", scope.cutoff, b.identity, id).Scan(&payload)
-	}
+	err := querier.QueryRowContext(ctx, "SELECT payload FROM posts WHERE board=? AND id=?", b.identity, id).Scan(&payload)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return storedPost{}, invalid("post not found in this board")
@@ -1551,7 +1458,7 @@ func marshalWireJSON(value any) (string, error) {
 // validateChannelName mirrors Rust's validate_channel.
 func validateChannelName(name string) error {
 	if name == "" || len(name) > maxChannelNameBytes || strings.TrimSpace(name) != name || containsControlChar(name) {
-		return invalid("channel names must contain 1–128 bytes without edge whitespace or control characters")
+		return invalid(fmt.Sprintf("channel names must contain 1–%d bytes without edge whitespace or control characters", maxChannelNameBytes))
 	}
 	return nil
 }
@@ -1613,3 +1520,20 @@ func minInt(left int, right int) int {
 }
 
 var _ Board = (*LocalAgentMessageBoard)(nil)
+var _ AgentMessageBoard = (*LocalAgentMessageBoard)(nil)
+
+// WithJSONSearch returns a live handle whose post searches also match decoded
+// JSON literals at pointer. Other handles keep their existing search behavior
+// (Rust AgentMessageBoard::with_json_search, local/queries.rs).
+func (b *LocalAgentMessageBoard) WithJSONSearch(pointer string) (AgentMessageBoard, error) {
+	if b == nil || b.db == nil {
+		return nil, errors.New("message board is unavailable")
+	}
+	pointer = strings.TrimSpace(pointer)
+	if pointer == "" {
+		return nil, errors.New("JSON search requires a pointer")
+	}
+	clone := *b
+	clone.nestedJSONPointer = pointer
+	return &clone, nil
+}

@@ -20,6 +20,11 @@ const (
 	// exec outputs the host selected by nested tool name so they receive their
 	// own reservation and entry cap (Rust #60914). Omitted, it reserves zero.
 	GuardianElasticSectionTranscriptSelectedExecResults GuardianElasticSection = "transcript_selected_exec_results"
+	// GuardianElasticSectionTranscriptAudio isolates completed speech from user
+	// recordings and tool results when a reviewer configures it (Rust #63368).
+	// Omitted, user audio uses the message group and tool audio the tool group,
+	// and the group reserves zero.
+	GuardianElasticSectionTranscriptAudio GuardianElasticSection = "transcript_audio"
 	// Round 1017 (#58388) renamed the remaining groups for the source section
 	// that owns their evidence.
 	GuardianElasticSectionRootConversationMessages GuardianElasticSection = "root_conversation_messages"
@@ -84,10 +89,9 @@ type GuardianElasticLimitsError string
 func (e GuardianElasticLimitsError) Error() string { return string(e) }
 
 const (
-	GuardianElasticLimitsZeroTokens           GuardianElasticLimitsError = "elastic section token limits must be greater than zero"
-	GuardianElasticLimitsEntryExceedsMinimum  GuardianElasticLimitsError = "min_total_section_tokens must be at least max_section_entry_tokens"
-	GuardianElasticLimitsEntryExceedsDelivery GuardianElasticLimitsError = "max_section_entry_tokens must not exceed the delivered text-part limit"
-	GuardianElasticLimitsMaximumBelowMinimum  GuardianElasticLimitsError = "max_total_section_tokens must be at least min_total_section_tokens"
+	GuardianElasticLimitsZeroTokens          GuardianElasticLimitsError = "elastic section token limits must be greater than zero"
+	GuardianElasticLimitsEntryExceedsMinimum GuardianElasticLimitsError = "min_total_section_tokens must be at least max_section_entry_tokens"
+	GuardianElasticLimitsMaximumBelowMinimum GuardianElasticLimitsError = "max_total_section_tokens must be at least min_total_section_tokens"
 )
 
 // GuardianElasticSectionLimits is the demand-capped minimum allocation and
@@ -102,16 +106,16 @@ type GuardianElasticSectionLimits struct {
 	MaxTotalSectionTokens *int
 }
 
-// NewGuardianElasticSectionLimits validates one limits pair.
+// NewGuardianElasticSectionLimits validates one limits pair. A section must
+// reserve room for at least one capped entry; that entry may span several
+// bounded text parts at delivery, so the entry cap is not limited by the part
+// size (Rust #65071).
 func NewGuardianElasticSectionLimits(minTotalSectionTokens int, maxSectionEntryTokens int) (GuardianElasticSectionLimits, error) {
 	if minTotalSectionTokens <= 0 || maxSectionEntryTokens <= 0 {
 		return GuardianElasticSectionLimits{}, GuardianElasticLimitsZeroTokens
 	}
 	if maxSectionEntryTokens > minTotalSectionTokens {
 		return GuardianElasticSectionLimits{}, GuardianElasticLimitsEntryExceedsMinimum
-	}
-	if maxSectionEntryTokens > GuardianMaxTextPartEstimatedTokens {
-		return GuardianElasticSectionLimits{}, GuardianElasticLimitsEntryExceedsDelivery
 	}
 	return GuardianElasticSectionLimits{
 		MinTotalSectionTokens: minTotalSectionTokens,
@@ -174,6 +178,64 @@ type GuardianElasticBudgetConfig struct {
 	Sections              map[GuardianElasticSection]GuardianElasticSectionLimits
 }
 
+// GuardianSynchronousElasticBudget mirrors Rust's built-in
+// `ElasticBudgetConfig::synchronous` (#66443): the per-section policy a
+// synchronous Guardian review uses when the host does not override it. The
+// minimums total exactly GuardianElasticDefaultMaxInputTokens, so the policy
+// validates by construction.
+func GuardianSynchronousElasticBudget() (GuardianElasticBudgetConfig, error) {
+	sections := make(map[GuardianElasticSection]GuardianElasticSectionLimits, len(guardianElasticSectionOrder))
+	// Total-bounded groups: the reservation is also the section ceiling.
+	for _, spec := range []struct {
+		section GuardianElasticSection
+		total   int
+		entry   int
+	}{
+		{GuardianElasticSectionTranscriptMessages, 20_000, 5_000},
+		{GuardianElasticSectionTranscriptTools, 10_000, 1_000},
+		{GuardianElasticSectionRootConversationMessages, 16_000, 1_000},
+		{GuardianElasticSectionNodeReplEvidence, 12_000, 6_000},
+	} {
+		limits, err := NewGuardianElasticSectionLimits(spec.total, spec.entry)
+		if err != nil {
+			return GuardianElasticBudgetConfig{}, err
+		}
+		limits, err = limits.WithMaxTotalSectionTokens(spec.total)
+		if err != nil {
+			return GuardianElasticBudgetConfig{}, err
+		}
+		sections[spec.section] = limits
+	}
+	// Demand-only groups: the reservation is a minimum the demand-capped
+	// allocator may grow from unused required evidence.
+	for _, spec := range []struct {
+		section GuardianElasticSection
+		total   int
+		entry   int
+	}{
+		{GuardianElasticSectionRetainedUserInstructions, 16_000, 900},
+		{GuardianElasticSectionTrustedUserAnswers, 8_000, 8_000},
+		{GuardianElasticSectionSenderUserMessages, 8_000, 8_000},
+		{GuardianElasticSectionPlannedAction, 4_000, 4_000},
+		{GuardianElasticSectionPreviousReviews, 8_000, 8_000},
+		{GuardianElasticSectionTrustedTools, 2_000, 2_000},
+		{GuardianElasticSectionTrustedSkills, 2_000, 2_000},
+		{GuardianElasticSectionTranscriptImages, 20_000, 9_000},
+		{GuardianElasticSectionPermissionContext, 2_000, 2_000},
+	} {
+		limits, err := NewGuardianElasticSectionLimits(spec.total, spec.entry)
+		if err != nil {
+			return GuardianElasticBudgetConfig{}, err
+		}
+		sections[spec.section] = limits
+	}
+	config := GuardianElasticBudgetConfig{Sections: sections}
+	if err := config.Validate(); err != nil {
+		return GuardianElasticBudgetConfig{}, err
+	}
+	return config, nil
+}
+
 // GuardianElasticDefaultInstructionTokens mirrors Rust's MAX_INSTRUCTION_TOKENS
 // (guardian-context/src/preparation/mod.rs): the synchronous entry cap used as
 // the default reservation for every group that is not transcript messages or
@@ -182,18 +244,19 @@ const GuardianElasticDefaultInstructionTokens = 900
 
 // GuardianElasticDefaultMaxInputTokens mirrors Rust's DEFAULT_MAX_INPUT_TOKENS
 // (guardian-context/src/budget.rs): the nominal Guardian input budget that the
-// section minimums must reserve exactly (Rust #58935).
+// section minimums cannot exceed (Rust #58935, relaxed by #66470).
 const GuardianElasticDefaultMaxInputTokens = 128_000
 
-// GuardianElasticSectionMinimumTotalMismatch reports that the section minimums,
-// including fallback policies for groups omitted from the map, do not add up to
-// GuardianElasticDefaultMaxInputTokens.
-type GuardianElasticSectionMinimumTotalMismatch struct{ Total int }
+// GuardianElasticSectionMinimumTotalExceeded reports that the section minimums,
+// including fallback policies for groups omitted from the map, reserve more than
+// GuardianElasticDefaultMaxInputTokens. Lowering one section's reservation no
+// longer requires raising another by the same amount (#66470).
+type GuardianElasticSectionMinimumTotalExceeded struct{ Total int }
 
-func (e GuardianElasticSectionMinimumTotalMismatch) Error() string {
+func (e GuardianElasticSectionMinimumTotalExceeded) Error() string {
 	return fmt.Sprintf(
-		"elastic section minimums must sum to DEFAULT_MAX_INPUT_TOKENS (%d), got %d",
-		GuardianElasticDefaultMaxInputTokens, e.Total,
+		"elastic section minimums total %d tokens, exceeding the limit of %d",
+		e.Total, GuardianElasticDefaultMaxInputTokens,
 	)
 }
 
@@ -207,13 +270,13 @@ func (c GuardianElasticBudgetConfig) TotalMinimumTokens() int {
 	return total
 }
 
-// Validate requires the effective section minimums to reserve exactly the
-// nominal Guardian input budget (Rust ElasticBudgetConfig::validate, #58935).
-// Unused required reservations fund optional evidence up to each section
-// maximum once the budget is complete.
+// Validate requires the effective section minimums to reserve at most the
+// nominal Guardian input budget (Rust ElasticBudgetConfig::validate, #58935,
+// relaxed by #66470). Unused required reservations fund optional evidence up to
+// each section maximum.
 func (c GuardianElasticBudgetConfig) Validate() error {
-	if total := c.TotalMinimumTokens(); total != GuardianElasticDefaultMaxInputTokens {
-		return GuardianElasticSectionMinimumTotalMismatch{Total: total}
+	if total := c.TotalMinimumTokens(); total > GuardianElasticDefaultMaxInputTokens {
+		return GuardianElasticSectionMinimumTotalExceeded{Total: total}
 	}
 	return nil
 }
@@ -233,8 +296,9 @@ func (c GuardianElasticBudgetConfig) SectionLimits(section GuardianElasticSectio
 		tokens = entries.MessageTokens
 	case GuardianElasticSectionTranscriptTools:
 		tokens = entries.ToolTokens
-	case GuardianElasticSectionTranscriptSelectedExecResults:
-		// Rust #60914: selected exec results reserve nothing unless configured.
+	case GuardianElasticSectionTranscriptSelectedExecResults, GuardianElasticSectionTranscriptAudio:
+		// Rust #60914/#63368: selected exec results and audio transcripts use
+		// their dedicated groups only when configured.
 		return GuardianElasticSectionLimits{}
 	}
 	if tokens <= 0 {

@@ -180,10 +180,28 @@ type CloudConfigLoadError struct {
 	Code       CloudConfigLoadErrorCode
 	Message    string
 	StatusCode *int
+	// LoginRequired marks an auth failure that a browser sign-in can resolve
+	// (Rust CloudConfigBundleLoadError::login_required, #62867).
+	LoginRequired bool
 }
 
 func NewCloudConfigLoadError(code CloudConfigLoadErrorCode, statusCode *int, message string) *CloudConfigLoadError {
 	return &CloudConfigLoadError{Code: code, StatusCode: statusCode, Message: message}
+}
+
+// NewCloudConfigLoginRequiredError mirrors Rust's login_required constructor: an
+// auth failure without a status whose remedy is a fresh sign-in.
+func NewCloudConfigLoginRequiredError(message string) *CloudConfigLoadError {
+	return &CloudConfigLoadError{Code: CloudConfigLoadAuth, Message: message, LoginRequired: true}
+}
+
+// RequiresLogin mirrors Rust CloudConfigBundleLoadError::requires_login: an
+// explicit login-required failure or an auth response with HTTP 401.
+func (e *CloudConfigLoadError) RequiresLogin() bool {
+	if e == nil {
+		return false
+	}
+	return e.LoginRequired || (e.Code == CloudConfigLoadAuth && e.StatusCode != nil && *e.StatusCode == 401)
 }
 
 func (e *CloudConfigLoadError) Error() string {
@@ -610,6 +628,12 @@ func applyCloudConfigBundleWithFilesystemSource(values map[string]any, requireme
 
 	managedRequirementValues := map[string]any{}
 	cloudFilesystem := false
+	networkFragments := []string{}
+	networkFragmentSeen := map[string]bool{}
+	// Rust #62882: managed network requirements compose across sources instead
+	// of the highest layer replacing the whole table.
+	var cloudNetworkLayers []managedNetworkRequirementLayer
+	hasCloudNetwork := false
 	for _, layer := range layers.EnterpriseManagedRequirements {
 		parsed, err := parseRequirementsTOMLValues([]byte(layer.RawTOML))
 		if err != nil {
@@ -619,10 +643,74 @@ func applyCloudConfigBundleWithFilesystemSource(values map[string]any, requireme
 		if err := normalizeNetworkRequirementAliases(parsed); err != nil {
 			return nil, false, fmt.Errorf("%w: invalid cloud requirements: %s", ErrInvalidCloudConfig, err)
 		}
+		// Rust #62882 validates every fragment's network table before
+		// composition, so a conflicting mirror or mixed list/map shape names the
+		// offending fragment.
+		if table, ok := parsed["network_proxy"].(map[string]any); ok {
+			if err := validateNetworkRequirementsTOML(table); err != nil {
+				return nil, false, fmt.Errorf("%w: invalid cloud requirements: %s (%s)", ErrInvalidCloudConfig, err, layer.Source.Name)
+			}
+			hasCloudNetwork = true
+			cloudNetworkLayers = append(cloudNetworkLayers, managedNetworkRequirementLayer{
+				Name:   layer.Source.Name,
+				Values: managedNetworkRequirementLayerValues(parsed),
+			})
+		}
+		if permissions, ok := parsed["permissions"].(map[string]any); ok {
+			if _, ok := permissions["network"].(map[string]any); ok {
+				hasCloudNetwork = true
+				cloudNetworkLayers = append(cloudNetworkLayers, managedNetworkRequirementLayer{
+					Name:   layer.Source.Name,
+					Values: managedNetworkRequirementLayerValues(parsed),
+				})
+			}
+		}
+		// Rust #61391: the two managed-network spellings are normalized per
+		// fragment, and a fragment that publishes both must describe one
+		// policy.
+		if topLevel, ok := parsed["network_proxy"].(map[string]any); ok {
+			if permissions, ok := parsed["permissions"].(map[string]any); ok {
+				if nested, ok := permissions["network"].(map[string]any); ok && !networkRequirementsDescribeSamePolicy(topLevel, nested) {
+					return nil, false, fmt.Errorf("%w: invalid cloud requirements: legacy and permissions.network requirements must describe the same network policy (%s)", ErrInvalidCloudConfig, layer.Source.Name)
+				}
+			}
+			if !networkFragmentSeen[layer.Source.Name] {
+				networkFragmentSeen[layer.Source.Name] = true
+				networkFragments = append(networkFragments, layer.Source.Name)
+			}
+		} else if permissions, ok := parsed["permissions"].(map[string]any); ok {
+			if _, ok := permissions["network"].(map[string]any); ok && !networkFragmentSeen[layer.Source.Name] {
+				networkFragmentSeen[layer.Source.Name] = true
+				networkFragments = append(networkFragments, layer.Source.Name)
+			}
+		}
+		// Rust #62110: a managed OTel headers helper must come from the machine
+		// own requirements, so fetched policy may never install one.
+		if otelTable, ok := parsed["otel"].(map[string]any); ok {
+			for _, key := range []string{"headers_helper", "headersHelper", "headers_helper_refresh_interval_ms", "headersHelperRefreshIntervalMs"} {
+				if _, ok := otelTable[key]; ok {
+					return nil, false, fmt.Errorf("%w: invalid cloud requirements: OTel headers helpers may only be configured in local managed requirements", ErrInvalidCloudConfig)
+				}
+			}
+		}
+		// Rust #62690: daemon updates are a machine-level policy, so fetched
+		// requirements may never set features.daemon_updates.
+		for _, key := range []string{"features", "feature_requirements"} {
+			if features, ok := parsed[key].(map[string]any); ok {
+				if _, ok := features["daemon_updates"]; ok {
+					return nil, false, fmt.Errorf("%w: invalid cloud requirements: features.daemon_updates may only be configured in local managed requirements", ErrInvalidCloudConfig)
+				}
+			}
+		}
 		// Rust #56055: config_server selects which server the local machine
 		// trusts, so a fetched policy may never supply it.
 		if _, ok := mapAnyKey(parsed, "config_server", "configServer"); ok {
 			return nil, false, fmt.Errorf("%w: config_server cannot be supplied by fetched policy", ErrInvalidCloudConfig)
+		}
+		// Rust #63476: `[gateway]` bundles a config server and provider
+		// enrollment, so it is local-managed-only for the same reason.
+		if _, ok := mapAnyKey(parsed, "gateway"); ok {
+			return nil, false, fmt.Errorf("%w: gateway may only be configured in local managed requirements", ErrInvalidCloudConfig)
 		}
 		if permissions, ok := parsed["permissions"].(map[string]any); ok {
 			if _, ok := permissions["filesystem"]; ok {
@@ -641,14 +729,45 @@ func applyCloudConfigBundleWithFilesystemSource(values map[string]any, requireme
 		}
 		mergeConfigMaps(managedRequirementValues, parsed)
 	}
+	var composedNetworkTable map[string]any
+	if hasCloudNetwork {
+		networkLayers := make([]managedNetworkRequirementLayer, 0, len(cloudNetworkLayers)+1)
+		if requirements != nil && len(requirements.networkRequirementLayerValues) > 0 {
+			networkLayers = append(networkLayers, managedNetworkRequirementLayer{
+				Name:   localManagedNetworkRequirementSource,
+				Values: requirements.networkRequirementLayerValues,
+			})
+		}
+		networkLayers = append(networkLayers, cloudNetworkLayers...)
+		composed, composeErr := composeManagedNetworkRequirementLayers(networkLayers)
+		if composeErr != nil {
+			if len(networkFragments) > 0 {
+				return nil, false, fmt.Errorf("%w: invalid cloud requirements: %s (%s)", ErrInvalidCloudConfig, composeErr, strings.Join(networkFragments, ", "))
+			}
+			return nil, false, fmt.Errorf("%w: invalid cloud requirements: %s", ErrInvalidCloudConfig, composeErr)
+		}
+		composedNetworkTable = composed
+		removeManagedNetworkRequirementTables(managedRequirementValues)
+		if composed != nil {
+			managedRequirementValues["network_proxy"] = composed
+		}
+	}
 	managedRequirements, err := configRequirementsFromValidatedMap(managedRequirementValues)
 	if err != nil {
+		if strings.Contains(err.Error(), "same network policy") && len(networkFragments) > 0 {
+			return nil, false, fmt.Errorf("%w: invalid cloud requirements: %s (%s)", ErrInvalidCloudConfig, err, strings.Join(networkFragments, ", "))
+		}
 		return nil, false, fmt.Errorf("%w: invalid cloud requirements: %s", ErrInvalidCloudConfig, err)
 	}
 	// Rust 0f21cb3413 (#39043): cli_auth_credentials_store and chatgpt_base_url
 	// are local-only authentication requirements and are ignored in
 	// cloud-managed requirement layers.
 	if managedRequirements != nil {
+		if requirements != nil && requirements.gatewayEnrollment {
+			if _, conflicts := managedRequirements.ModelProviders["gateway"]; conflicts {
+				return nil, false, fmt.Errorf("%w: invalid cloud requirements: [gateway] supplies model_providers.gateway; remove the separate requirement", ErrInvalidCloudConfig)
+			}
+		}
 		managedRequirements.CliAuthCredentialsStore = nil
 		managedRequirements.ChatgptBaseURL = nil
 		// Rust ConfigRequirementsToml.config_server is local-only: cloud
@@ -656,6 +775,11 @@ func applyCloudConfigBundleWithFilesystemSource(values map[string]any, requireme
 		managedRequirements.ConfigServer = nil
 	}
 
+	if composedNetworkTable != nil && requirements != nil {
+		// The composed network table already includes this requirements layer's
+		// contribution, so the overlay must replace it wholesale.
+		requirements.Network = nil
+	}
 	// Permission profiles in requirements are executable policy definitions,
 	// while the remaining fields constrain which config values may be selected.
 	if rawProfiles, ok := managedRequirementValues["permissions"].(map[string]any); ok {
@@ -737,6 +861,9 @@ func mergeConfigRequirements(base, overlay *ConfigRequirements) *ConfigRequireme
 	if overlay.AllowRemoteControl != nil {
 		out.AllowRemoteControl = cloneBoolPtr(overlay.AllowRemoteControl)
 	}
+	if overlay.AllowLocal != nil {
+		out.AllowLocal = cloneBoolPtr(overlay.AllowLocal)
+	}
 	if overlay.ComputerUse != nil {
 		out.ComputerUse = cloneComputerUse(overlay.ComputerUse)
 	}
@@ -777,6 +904,33 @@ func mergeConfigRequirements(base, overlay *ConfigRequirements) *ConfigRequireme
 	}
 	if overlay.Models != nil {
 		out.Models = cloneModels(overlay.Models)
+	}
+	if overlay.ModelProvider != nil {
+		out.ModelProvider = cloneStringPtr(overlay.ModelProvider)
+		out.gatewayImplicitProviderPin = false
+	}
+	if overlay.AllowedModelProviders != nil && (!out.gatewayEnrollment || !out.gatewayExplicitAllowedProviders) {
+		out.AllowedModelProviders = stringSliceOrNil(overlay.AllowedModelProviders)
+	}
+	if overlay.ModelProviders != nil {
+		if out.ModelProviders == nil {
+			out.ModelProviders = map[string]any{}
+		}
+		for id, definition := range overlay.ModelProviders {
+			out.ModelProviders[id] = cloneManagedProviderDefinition(definition)
+		}
+	}
+	if out.gatewayEnrollment {
+		out.AllowedModelProviders = prependUniqueString("gateway", out.AllowedModelProviders)
+		if out.gatewayImplicitProviderPin && len(out.AllowedModelProviders) > 1 {
+			out.ModelProvider = nil
+			out.gatewayImplicitProviderPin = false
+		}
+		if out.ModelProvider == nil && len(out.AllowedModelProviders) == 1 {
+			provider := "gateway"
+			out.ModelProvider = &provider
+			out.gatewayImplicitProviderPin = true
+		}
 	}
 	if overlay.MCPServers != nil {
 		out.MCPServers = cloneMCPServerRequirements(overlay.MCPServers)
@@ -969,5 +1123,25 @@ func reverseCloudConfigLayers(values []CloudConfigLayer) {
 func reverseCloudConfigRequirements(values []CloudConfigRequirementsLayer) {
 	for i, j := 0, len(values)-1; i < j; i, j = i+1, j-1 {
 		values[i], values[j] = values[j], values[i]
+	}
+}
+
+// localManagedNetworkRequirementSource names the machine-owned requirements
+// layer when it composes with cloud-managed network policy.
+const localManagedNetworkRequirementSource = "system"
+
+// removeManagedNetworkRequirementTables drops every raw managed-network
+// spelling from composed requirement values before the composed table is set.
+func removeManagedNetworkRequirementTables(values map[string]any) {
+	if values == nil {
+		return
+	}
+	delete(values, "network_proxy")
+	delete(values, "experimental_network")
+	if permissions, ok := values["permissions"].(map[string]any); ok {
+		delete(permissions, "network")
+		if len(permissions) == 0 {
+			delete(values, "permissions")
+		}
 	}
 }

@@ -76,6 +76,12 @@ type ResolvedServer struct {
 	PluginAttribution *PluginAttribution
 	Config            ServerConfig
 	CredentialPolicy  CredentialPolicy
+	// RequestAuthProvider is the provider carried by the winning registration
+	// (Rust #63532). It is nil for every registration that did not set one.
+	RequestAuthProvider *McpRequestAuthProvider
+	// RequestHook is the request hook carried by the winning registration
+	// (Rust #65608). It is nil for every registration that did not set one.
+	RequestHook *McpRequestHookProvider
 }
 
 // CatalogConflict represents a same-tier name collision and the final outcome.
@@ -94,6 +100,10 @@ type ResolvedCatalog struct {
 	// subsequent builds (Rust #56266). Only a trusted host-owned Apps
 	// registration may replace one of these names.
 	RequirementsDisabledServerNames map[string]string
+}
+
+func catalogServerKey(action CatalogAction) string {
+	return ServerRegistrationKey(action.Name, action.Config.EffectiveEnvironmentID())
 }
 
 // ResolveCatalog resolves MCP server registrations from multiple sources into
@@ -141,20 +151,21 @@ func ResolveCatalogWithState(initialDisabled map[string]bool, initialRequirement
 
 	// Track conflicts: same name, same tier
 	type tierKey struct {
-		name string
-		tier int
+		serverKey string
+		tier      int
 	}
 	byTier := map[tierKey][]CatalogAction{}
 	for _, action := range actions {
-		key := tierKey{name: action.Name, tier: CatalogSourcePriority(action.Source)}
+		key := tierKey{serverKey: catalogServerKey(action), tier: CatalogSourcePriority(action.Source)}
 		byTier[key] = append(byTier[key], action)
 	}
 
-	// Build winners per name across all tiers. Since actions are sorted ascending,
-	// each subsequent action overwrites the previous winner for the same name.
+	// Build winners per registration key across all tiers. Local servers keep
+	// their bare name; same-named servers contributed by different environments
+	// have distinct keys and can coexist (Rust #60905).
 	winners := map[string]CatalogAction{}
 	for _, action := range actions {
-		winners[action.Name] = action
+		winners[catalogServerKey(action)] = action
 	}
 
 	// Collect conflicts (same name, same tier, more than one action).
@@ -163,7 +174,7 @@ func ResolveCatalogWithState(initialDisabled map[string]bool, initialRequirement
 		if len(tierActions) < 2 {
 			continue
 		}
-		outcome, exists := winners[tierActions[0].Name]
+		outcome, exists := winners[catalogServerKey(tierActions[0])]
 		if !exists {
 			continue
 		}
@@ -176,10 +187,11 @@ func ResolveCatalogWithState(initialDisabled map[string]bool, initialRequirement
 
 	// Build final server map, applying removal actions and disabled vetos.
 	servers := make(map[string]ResolvedServer, len(winners))
-	for name, action := range winners {
+	for serverKey, action := range winners {
 		if action.Remove {
 			continue
 		}
+		name := action.Name
 		config := action.Config
 		persistDisabled := DisabledRegistrationIsNameVeto(action.Source)
 		if !config.Enabled && persistDisabled {
@@ -203,11 +215,13 @@ func ResolveCatalogWithState(initialDisabled map[string]bool, initialRequirement
 				disableServerConfigByRequirements(&config)
 			}
 		}
-		servers[name] = ResolvedServer{
-			Source:            action.Source,
-			PluginAttribution: action.PluginAttribution,
-			Config:            config,
-			CredentialPolicy:  EffectiveCredentialPolicy(action.CredentialPolicy),
+		servers[serverKey] = ResolvedServer{
+			Source:              action.Source,
+			PluginAttribution:   action.PluginAttribution,
+			Config:              config,
+			CredentialPolicy:    EffectiveCredentialPolicy(action.CredentialPolicy),
+			RequestAuthProvider: config.RequestAuthProvider,
+			RequestHook:         config.RequestHook,
 		}
 	}
 
@@ -217,6 +231,68 @@ func ResolveCatalogWithState(initialDisabled map[string]bool, initialRequirement
 		DisabledServerNames:             disabled,
 		RequirementsDisabledServerNames: requirementsDisabled,
 	}
+}
+
+// WithMaterializedServers replaces the resolved server set with live
+// configurations while preserving each name's winning source, plugin
+// attribution and credential policy (Rust
+// McpResolvedCatalog::with_materialized_servers). Names that have no existing
+// registration are ignored.
+//
+// A provider- or hook-backed registration carries its in-process provider and
+// request hook only while the transport is unchanged: a materialized
+// registration cannot retarget either, so a changed transport disables it
+// instead (Rust #63532, #65608).
+func (c *ResolvedCatalog) WithMaterializedServers(servers map[string]ServerConfig) *ResolvedCatalog {
+	if c == nil {
+		return nil
+	}
+	keys := make([]string, 0, len(servers))
+	inputKeys := make(map[string]string, len(servers))
+	for key, config := range servers {
+		previousKey := key
+		if _, ok := c.Servers[previousKey]; !ok {
+			previousKey = ServerRegistrationKey(displayMCPServerName(key), config.EffectiveEnvironmentID())
+		}
+		if _, ok := c.Servers[previousKey]; !ok {
+			continue
+		}
+		keys = append(keys, previousKey)
+		inputKeys[previousKey] = key
+	}
+	sort.Strings(keys)
+	actions := make([]CatalogAction, 0, len(keys))
+	for i, previousKey := range keys {
+		previous := c.Servers[previousKey]
+		config := servers[inputKeys[previousKey]]
+		name, environmentID := SplitServerRegistrationKey(previousKey)
+		if strings.TrimSpace(config.EnvironmentID) == "" && environmentID != DefaultMCPServerEnvironmentID {
+			config.EnvironmentID = environmentID
+		}
+		if previous.RequestAuthProvider != nil || previous.RequestHook != nil {
+			if mcpServerTransportEqual(previous.Config, config) {
+				config.RequestAuthProvider = previous.RequestAuthProvider
+				config.RequestHook = previous.RequestHook
+				if config.RequestAuthSession == nil {
+					config.RequestAuthSession = previous.Config.RequestAuthSession
+				}
+			} else {
+				config.Enabled = false
+				config.RequestAuthProvider = nil
+				config.RequestHook = nil
+				config.RequestAuthSession = nil
+			}
+		}
+		actions = append(actions, CatalogAction{
+			Name:              name,
+			Source:            previous.Source,
+			PluginAttribution: previous.PluginAttribution,
+			Config:            config,
+			RegistrationOrder: i,
+			CredentialPolicy:  previous.CredentialPolicy,
+		})
+	}
+	return ResolveCatalogWithState(c.DisabledServerNames, c.RequirementsDisabledServerNames, actions)
 }
 
 // isHostOwnedAppsSource mirrors McpServerSource::is_host_owned_apps for a

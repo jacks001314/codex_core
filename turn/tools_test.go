@@ -854,7 +854,7 @@ func TestBuildToolRegistryAppliesIndirectDescriptionPrefixesLikeRust(t *testing.
 	if !ok || direct.Description != "Search Drive." || direct.NamespaceDescription != "Drive tools." {
 		t.Fatalf("direct MCP spec was changed = %#v", direct)
 	}
-	resolved, err := tool.NewIndirectNamespacePrefixes(options.IndirectDescriptionPrefixes, registry.MCPServerNamespaces())
+	resolved, err := tool.NewIndirectNamespacePrefixes(options.IndirectDescriptionPrefixes, registry.MCPServerNamespaces(), registry.BuiltinToolNamespaces())
 	if err != nil {
 		t.Fatalf("NewIndirectNamespacePrefixes() error = %v", err)
 	}
@@ -2516,5 +2516,32 @@ func TestShellSnapshotTelemetryModeLikeRust(t *testing.T) {
 		if got := ShellSnapshotTelemetryMode(settings); got != tc.want {
 			t.Fatalf("v1=%v v2=%v mode = %q, want %q", tc.v1, tc.v2, got, tc.want)
 		}
+	}
+}
+
+// Rust #65401: the free-form async message tool takes its description and
+// parameter schema from the model catalog send_message_to_user_async entry,
+// while the legacy key keeps configuring request_user_input_async.
+func TestBuildToolRegistryAppliesSendMessageToUserAsyncCatalogLikeRust(t *testing.T) {
+	options := DefaultToolRegistryOptions(t.TempDir())
+	options.ExperimentalSupportedTools = []string{tool.DefaultSendMessageToUserAsyncToolName}
+	description := "Catalog description."
+	schema := "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"],\"additionalProperties\":false}"
+	options.SendMessageToUserAsyncDescription = &description
+	options.SendMessageToUserAsyncParameters = &schema
+	registry, err := BuildToolRegistry(options)
+	if err != nil {
+		t.Fatalf("BuildToolRegistry(free-form async) error = %v", err)
+	}
+	spec, ok := registry.Spec(tool.PlainName(tool.DefaultSendMessageToUserAsyncToolName))
+	if !ok {
+		t.Fatal("send_message_to_user_async tool missing")
+	}
+	if spec.Description != description {
+		t.Fatalf("description = %q, want %q", spec.Description, description)
+	}
+	props, ok := spec.InputSchema["properties"].(map[string]any)
+	if !ok || props["text"] == nil {
+		t.Fatalf("input schema = %#v, want the catalog schema", spec.InputSchema)
 	}
 }

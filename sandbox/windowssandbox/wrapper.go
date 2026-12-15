@@ -32,6 +32,8 @@ const (
 	sandboxLevelFlag                     = "--windows-sandbox-level"
 	writeRootsJSONFlag                   = "--write-roots-json"
 	workspaceRootFlag                    = "--workspace-root"
+	emptyWorkspaceRootsFlag              = "--empty-workspace-roots"
+	stdinOpenFlag                        = "--stdin-open"
 )
 
 type WindowsSandboxLevel string
@@ -61,6 +63,9 @@ type WindowsSandboxCommandArgsRequest struct {
 	CodexHome                        string
 	PrivateDesktopName               string
 	PreparePrivateDesktop            bool
+	// StdinOpen keeps the sandboxed child's stdin piped and forwards this
+	// process's stdin to it, which a filesystem helper needs for its request.
+	StdinOpen bool
 }
 
 type WindowsSandboxWrapperRequest struct {
@@ -108,8 +113,11 @@ func CreateWindowsSandboxCommandArgsForPermissionProfile(req WindowsSandboxComma
 		string(req.WindowsSandboxLevel),
 	}
 	workspaceRoots := req.WorkspaceRoots
-	if len(workspaceRoots) == 0 {
+	if workspaceRoots == nil {
 		workspaceRoots = []string{req.CommandCWD}
+	} else if len(workspaceRoots) == 0 {
+		// Preserve an explicit empty selection across the wrapper process.
+		args = append(args, emptyWorkspaceRootsFlag)
 	}
 	for _, root := range workspaceRoots {
 		args = append(args, workspaceRootFlag, root)
@@ -123,6 +131,9 @@ func CreateWindowsSandboxCommandArgsForPermissionProfile(req WindowsSandboxComma
 		return nil, err
 	} else if name != "" {
 		args = append(args, privateDesktopNameFlag, name)
+	}
+	if req.StdinOpen {
+		args = append(args, stdinOpenFlag)
 	}
 	if req.ProxyEnforced {
 		args = append(args, proxyEnforcedFlag)
@@ -196,6 +207,10 @@ func ParseWindowsSandboxWrapperArgs(args []string) (*WindowsSandboxWrapperReques
 				return nil, err
 			}
 			req.CommandCWD, i = value, next
+		case emptyWorkspaceRootsFlag:
+			if req.WorkspaceRoots == nil {
+				req.WorkspaceRoots = []string{}
+			}
 		case workspaceRootFlag:
 			value, next, err := nextFlagValue(args, i, arg)
 			if err != nil {
@@ -242,6 +257,8 @@ func ParseWindowsSandboxWrapperArgs(args []string) (*WindowsSandboxWrapperReques
 				return nil, err
 			}
 			req.PrivateDesktopName, i = value, next
+		case stdinOpenFlag:
+			req.StdinOpen = true
 		case proxyEnforcedFlag:
 			req.ProxyEnforced = true
 		case preserveProxySettingsFlag:
@@ -376,13 +393,17 @@ func RunWindowsSandboxWrapperRequest(req *WindowsSandboxWrapperRequest, stdin io
 	case WindowsSandboxLevelDisabled:
 		return runWrapperCommandDirect(req, stdin, stdout, stderr)
 	case WindowsSandboxLevelRestrictedToken:
-		result, err := RunWindowsSandboxCaptureWithFilesystemOverrides(wrapperCaptureRequest(req))
+		capture := wrapperCaptureRequest(req)
+		capture.Stdin = stdin
+		result, err := RunWindowsSandboxCaptureWithFilesystemOverrides(capture)
 		if err != nil {
 			return 1, err
 		}
 		return writeCaptureResult(result, stdout, stderr)
 	case WindowsSandboxLevelElevated:
-		result, err := RunWindowsSandboxCaptureForPermissionProfileElevated(&ElevatedSandboxProfileCaptureRequest{Capture: *wrapperCaptureRequest(req)})
+		elevated := wrapperCaptureRequest(req)
+		elevated.Stdin = stdin
+		result, err := RunWindowsSandboxCaptureForPermissionProfileElevated(&ElevatedSandboxProfileCaptureRequest{Capture: *elevated})
 		if err != nil {
 			return 1, err
 		}
@@ -399,6 +420,7 @@ func wrapperCaptureRequest(req *WindowsSandboxWrapperRequest) *CaptureRequest {
 		CodexHome:                        req.CodexHome,
 		Command:                          cloneStrings(req.Command),
 		CWD:                              req.CommandCWD,
+		StdinOpen:                        req.StdinOpen,
 		Env:                              cloneEnv(req.Env),
 		ProxyEnforced:                    req.ProxyEnforced,
 		ProxySettingsMode:                req.ProxySettingsMode,
@@ -525,7 +547,7 @@ func (r *WindowsSandboxCommandArgsRequest) validateParsed() error {
 			return fmt.Errorf("%s must be absolute: %s", workspaceRootFlag, root)
 		}
 	}
-	if len(r.WorkspaceRoots) == 0 {
+	if r.WorkspaceRoots == nil {
 		r.WorkspaceRoots = []string{filepath.Clean(r.CommandCWD)}
 	}
 	return nil

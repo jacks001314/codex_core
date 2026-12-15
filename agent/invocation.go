@@ -211,15 +211,33 @@ type PreparedChildCapabilityRoot struct {
 // child's name, role, and history, and applies the requested child settings;
 // repository instructions are discovered at the destination.
 type PreparedChildContext struct {
-	Originator string
+	// MultiAgentVersion is the invoking turn's tool version. The destination
+	// starts the child with this version instead of re-resolving it from its own
+	// configuration (Rust #64735 `PreparedChildContext::multi_agent_version` ->
+	// `StartThreadOptions::inherited_multi_agent_version`), so a V3 parent keeps
+	// the V3 tool set even when the destination resolves the runtime afresh.
+	MultiAgentVersion MultiAgentVersion
+	// ServiceTier captures the asynchronous host selection; nil means no host provider.
+	// The explicit default marker distinguishes a host default from configured fallback.
+	ServiceTier *string
+	Originator  string
 	// UserInstructions and ThreadInstructions collapse into Go's single
 	// captured developer-instruction field because a live Go step has no
 	// separate AGENTS.md instruction providers; the destination rediscovers
 	// repository instructions.
 	UserInstructions   string
 	ThreadInstructions string
-	CWD                string
-	Environments       []map[string]any
+	// BaseInstructions are the parent's effective base instructions. A host
+	// applies both the text and its provenance to the destination config so
+	// model-owned instructions keep their model-switch behavior, then applies
+	// the requested child overrides (Rust #62128).
+	BaseInstructions PreparedChildBaseInstructions
+	// DeveloperInstructions are the developer instructions a native child
+	// inherits, including the configured V2 subagent override. Requested child
+	// role overrides apply after this inherited value (Rust #62128).
+	DeveloperInstructions *string
+	CWD                   string
+	Environments          []map[string]any
 	// SelectedCapabilityRoots are the roots visible to the invoking step.
 	SelectedCapabilityRoots []PreparedChildCapabilityRoot
 	// ResolvedPermissionProfile is the parent's resolved permission profile at
@@ -237,4 +255,20 @@ type PreparedChildContext struct {
 	// inherit. The host supplies their execution route.
 	DynamicTools      []json.RawMessage
 	DisabledPluginIDs []string
+}
+
+// PreparedChildBaseInstructions is the parent's effective base instructions
+// with the provenance a destination needs before choosing child overrides
+// (Rust BaseInstructions).
+type PreparedChildBaseInstructions struct {
+	Text       string
+	Provenance *PreparedChildBaseInstructionsProvenance
+}
+
+// PreparedChildBaseInstructionsProvenance records whether the parent's base
+// instructions are custom text or were generated for a model (Rust
+// BaseInstructionsProvenance).
+type PreparedChildBaseInstructionsProvenance struct {
+	Type  string
+	Model string
 }

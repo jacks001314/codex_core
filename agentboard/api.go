@@ -8,6 +8,7 @@ package agentboard
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 
 	"codex_core/agent"
 )
@@ -44,14 +45,54 @@ type Board interface {
 	// an error. Backends without silent-write support reject it rather than
 	// falling back to posting (Rust #56461).
 	Append(ctx context.Context, caller string, request AppendRequest) (*PostMetadata, error)
+	// AppendWithSubscribers is a silent append that also returns the agents
+	// subscribed to the destination at the moment of insertion, so a trusted
+	// host consumer can queue evidence without re-reading the board. An
+	// idempotent retry returns the original metadata and no subscribers
+	// (Rust #62135).
+	AppendWithSubscribers(ctx context.Context, caller string, request AppendRequest) (*PostMetadata, []string, error)
 	ListThreads(ctx context.Context, caller string, query ThreadQuery) (*Page[ThreadSummary], error)
 	SearchPosts(ctx context.Context, caller string, query PostQuery) (*Page[PostPreview], error)
 	ReadThread(ctx context.Context, caller string, request ReadThreadRequest) (*ThreadPage, error)
 	ReadPost(ctx context.Context, caller string, request ReadPostRequest) (*PostContent, error)
+	// ReadPostTextsByID loads whole post bodies in caller-supplied ID order,
+	// bounded to one board page, so a trusted host consumer can admit evidence
+	// without rebuilding paged previews. A missing post fails the whole read
+	// (Rust #62136).
+	ReadPostTextsByID(ctx context.Context, caller string, ids []string) ([]string, error)
 	// SetSubscription changes a channel subscription (new roots) or a thread
 	// subscription (replies). Any member may change another member's
 	// subscription.
 	SetSubscription(ctx context.Context, caller string, request SubscriptionRequest) (*SubscriptionState, error)
+}
+
+// AgentMessageBoard is the full backend surface Guardian's reviewer preparation
+// needs: the ordinary board plus its storage namespace, a fixed capture, the
+// caller's subscription listing and one atomic membership replacement.
+//
+// Rust parity: codex-rs/message-board/src/api.rs AgentMessageBoard. Guardian only
+// accepts the namespace returned here, so an ordinary board is rejected before
+// any capture or write happens.
+type AgentMessageBoard interface {
+	Board
+	// StorageNamespace is the durable namespace this board was opened in.
+	StorageNamespace() string
+	// WithJSONSearch returns a live handle whose searches also match decoded
+	// JSON literals at the pointer, leaving other handles unchanged (Rust
+	// AgentMessageBoard::with_json_search, #62133).
+	WithJSONSearch(pointer string) (AgentMessageBoard, error)
+	// SubscribedChannels lists the caller's live channel memberships.
+	SubscribedChannels(ctx context.Context, caller string, page PageRequest) (*Page[string], error)
+}
+
+// ChannelDescriptionReader reads the stored description of one exact channel
+// (Rust AgentMessageBoard::channel_description, #65335). Rust's trait default
+// reports the operation as unsupported, so a board that does not implement this
+// interface simply contributes no description to a subscription response.
+type ChannelDescriptionReader interface {
+	// ChannelDescription returns the channel's description; a missing channel or
+	// a channel without a description reports false.
+	ChannelDescription(ctx context.Context, caller string, name string) (string, bool, error)
 }
 
 // PageRequest is a cursor plus a limit.
@@ -89,7 +130,7 @@ const (
 // host can serialize these request types).
 type CreateChannelRequest struct {
 	ChannelName string `json:"channel_name"`
-	// Description is the optional channel purpose, at most 512 UTF-8 bytes.
+	// Description is the optional channel purpose, at most 1,600 UTF-8 bytes.
 	Description  *string            `json:"description,omitempty"`
 	Subscription SubscriptionChange `json:"subscription"`
 }
@@ -103,11 +144,11 @@ type UpsertChannelRequest struct {
 }
 
 // channelDescriptionMaxBytes mirrors Rust's ChannelDescription bound.
-const channelDescriptionMaxBytes = 512
+const channelDescriptionMaxBytes = 1600
 
 func validateChannelDescription(description string) error {
 	if len(description) > channelDescriptionMaxBytes {
-		return invalid("channel descriptions must contain at most 512 UTF-8 bytes")
+		return invalid(fmt.Sprintf("channel descriptions must contain at most %d UTF-8 bytes", channelDescriptionMaxBytes))
 	}
 	return nil
 }
@@ -164,6 +205,9 @@ type postBehavior int
 const (
 	postDiscussion postBehavior = iota
 	postSilentAppend
+	// postSilentAppendWithSubscribers is a silent append for a consumer that
+	// needs the subscribers present at insertion (Rust #62135).
+	postSilentAppendWithSubscribers
 )
 
 // ThreadSort selects the thread ordering key.
@@ -253,21 +297,4 @@ type SubscriptionRequest struct {
 	// TargetAgent is nil to change the caller's own subscription.
 	TargetAgent *agent.AgentPath   `json:"target_agent"`
 	Change      SubscriptionChange `json:"change"`
-}
-
-// BulkSubscriptionsRequest replaces one agent's channel subscriptions in a
-// single atomic step (Rust #59998). Channels is the complete membership the
-// agent should have, not a delta: every entry must name a channel this board
-// has, and an unknown channel fails the whole request before anything is
-// written.
-type BulkSubscriptionsRequest struct {
-	Channels []string `json:"channels"`
-	// TargetAgent is nil to change the caller's own subscriptions.
-	TargetAgent *agent.AgentPath `json:"target_agent"`
-}
-
-// BulkSubscriptionsState is the membership a bulk request left behind.
-type BulkSubscriptionsState struct {
-	Channels    []string        `json:"channels"`
-	TargetAgent agent.AgentPath `json:"target_agent"`
 }

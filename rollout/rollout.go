@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -20,6 +21,7 @@ import (
 
 	"codex_core/retainedctx"
 	"codex_core/session"
+	"codex_core/utils"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -106,9 +108,13 @@ type Item struct {
 }
 
 type ContentPart struct {
-	Type     string  `json:"type"`
-	Text     string  `json:"text,omitempty"`
-	ImageURL string  `json:"image_url,omitempty"`
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	ImageURL string `json:"image_url,omitempty"`
+	// FileID is the durable uploaded-file reference that replaces an inline
+	// image or audio payload (Rust #45794/#45543, AudioReference::File).
+	FileID   string  `json:"file_id,omitempty"`
+	AudioURL string  `json:"audio_url,omitempty"`
 	Detail   *string `json:"detail,omitempty"`
 }
 
@@ -310,14 +316,34 @@ type CompactedEvent struct {
 // completed Responses API usage observation with response, turn, thread,
 // session, and root-turn attribution.
 type TokenUsageRecord struct {
-	ThreadID         string         `json:"thread_id"`
-	TurnID           string         `json:"turn_id"`
-	SessionID        string         `json:"session_id"`
-	RootTurnID       string         `json:"root_turn_id"`
-	ResponseID       string         `json:"response_id"`
+	ThreadID   string `json:"thread_id"`
+	TurnID     string `json:"turn_id"`
+	SessionID  string `json:"session_id"`
+	RootTurnID string `json:"root_turn_id"`
+	ResponseID string `json:"response_id"`
+	// Model is the model that produced this response (Rust #64804). A model can
+	// change between steps of one turn, so the record carries per-response
+	// attribution; compaction records the model selected at turn start. Records
+	// written before the field existed still decode with no attribution.
+	Model            *string        `json:"model,omitempty"`
 	Usage            map[string]any `json:"usage"`
 	TurnTokenUsage   map[string]any `json:"turn_token_usage"`
 	ThreadTokenUsage map[string]any `json:"thread_token_usage"`
+}
+
+// TokenUsageModel resolves the persisted model attribution for one usage record
+// (Rust #64804 state/session.rs `record_token_usage`): the model selected for the
+// sampling step, falling back to the model the turn started with. An unknown
+// model omits the field instead of writing an empty string.
+func TokenUsageModel(samplingModel string, turnModel string) *string {
+	model := strings.TrimSpace(samplingModel)
+	if model == "" {
+		model = strings.TrimSpace(turnModel)
+	}
+	if model == "" {
+		return nil
+	}
+	return &model
 }
 
 type ThreadGoal struct {
@@ -332,13 +358,16 @@ type ThreadGoal struct {
 }
 
 type Recorder struct {
-	mu          sync.Mutex
-	path        string
-	file        *os.File
-	paginated   bool
-	threadID    string
-	nextOrdinal uint64
-	afterFlush  func(string)
+	mu                  sync.Mutex
+	path                string
+	file                *os.File
+	paginated           bool
+	threadID            string
+	nextOrdinal         uint64
+	afterFlush          func(string)
+	realtimeSyncPending bool
+	directoriesToSync   []string
+	directoriesResolved bool
 }
 
 type CreateParams struct {
@@ -398,6 +427,10 @@ func NewRecorder(params *CreateParams) (*Recorder, error) {
 	if path == "" {
 		path = PathForThread(params.CodexHome, params.ThreadID, now)
 	}
+	directoriesToSync, err := rolloutDirectoriesToSync(path)
+	if err != nil {
+		return nil, err
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
@@ -407,10 +440,12 @@ func NewRecorder(params *CreateParams) (*Recorder, error) {
 		return nil, err
 	}
 	recorder := &Recorder{
-		path:      path,
-		file:      file,
-		paginated: strings.EqualFold(strings.TrimSpace(params.HistoryMode), "paginated"),
-		threadID:  params.ThreadID,
+		path:                path,
+		file:                file,
+		paginated:           strings.EqualFold(strings.TrimSpace(params.HistoryMode), "paginated"),
+		threadID:            params.ThreadID,
+		directoriesToSync:   directoriesToSync,
+		directoriesResolved: true,
 	}
 	if recorder.paginated && params.HistoryBase != nil {
 		recorder.nextOrdinal = params.HistoryBase.EndOrdinalExclusive
@@ -534,7 +569,46 @@ func resume(path string) (*Recorder, error) {
 			return nil, err
 		}
 	}
-	return &Recorder{path: plain, file: file, paginated: paginated, threadID: threadID, nextOrdinal: nextOrdinal}, nil
+	directoriesToSync, err := rolloutDirectoriesToSync(plain)
+	if err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	return &Recorder{
+		path:                plain,
+		file:                file,
+		paginated:           paginated,
+		threadID:            threadID,
+		nextOrdinal:         nextOrdinal,
+		directoriesToSync:   directoriesToSync,
+		directoriesResolved: true,
+	}, nil
+}
+
+// rolloutDirectoriesToSync lists the directory entries whose durability must
+// be confirmed after creating a rollout file. Creating the file changes its
+// parent; creating date directories changes each missing ancestor too (Rust
+// #61473 RolloutWriterState::directories_to_sync).
+func rolloutDirectoriesToSync(path string) ([]string, error) {
+	if runtime.GOOS == "windows" {
+		return nil, nil
+	}
+	var directories []string
+	for directory := filepath.Dir(path); ; directory = filepath.Dir(directory) {
+		directories = append(directories, directory)
+		_, err := os.Stat(directory)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		parent := filepath.Dir(directory)
+		if parent == directory {
+			break
+		}
+	}
+	return directories, nil
 }
 
 // refreshRolloutModifiedTime makes a restored transcript look active. A
@@ -768,7 +842,9 @@ func (r *Recorder) AppendThreadSettingsAppliedWithWorkspaceRoots(threadID, appro
 // resumed or forked thread restore the permissions the thread acknowledged
 // instead of a stale TurnContext (Rust #57227).
 type ThreadSettingsApplied struct {
-	ApprovalPolicy string
+	Model           string
+	ModelProviderID string
+	ApprovalPolicy  string
 	// ApprovalsReviewer is the effective reviewer after managed requirements;
 	// RequestedApprovalsReviewer keeps the explicit choice so removing a
 	// requirement can restore it on resume (Rust #59272).
@@ -778,10 +854,15 @@ type ThreadSettingsApplied struct {
 	ActivePermissionProfile    json.RawMessage
 	CWD                        string
 	ServiceTier                *string
+	ReasoningEffort            *string
 	ReasoningSummary           *string
 	Personality                *string
 	CollaborationMode          json.RawMessage
 	RuntimeWorkspaceRoots      *[]string
+	DisabledPluginIDs          *[]string
+	// GuardianRetention is the recorder policy resolved at startup (Rust
+	// #62827). Fixed-mode snapshots and older rollouts omit it.
+	GuardianRetention *retainedctx.GuardianRetentionPolicy
 }
 
 // AppendThreadSettingsAppliedSnapshot persists a full thread-owned settings
@@ -808,11 +889,20 @@ func (r *Recorder) AppendThreadSettingsAppliedSnapshot(threadID string, settings
 		roots = &copied
 	}
 	serviceTier := cloneStringPtr(settings.ServiceTier)
+	reasoningEffort := cloneStringPtr(settings.ReasoningEffort)
 	reasoningSummary := cloneStringPtr(settings.ReasoningSummary)
 	personality := cloneStringPtr(settings.Personality)
-	if approvalPolicy == "" && approvalsReviewer == "" && cwd == "" && len(collaborationMode) == 0 &&
+	guardianRetention := settings.GuardianRetention.Clone()
+	var disabledPluginIDs *[]string
+	if settings.DisabledPluginIDs != nil {
+		copied := append([]string{}, (*settings.DisabledPluginIDs)...)
+		disabledPluginIDs = &copied
+	}
+	if strings.TrimSpace(settings.Model) == "" && strings.TrimSpace(settings.ModelProviderID) == "" &&
+		approvalPolicy == "" && approvalsReviewer == "" && cwd == "" && len(collaborationMode) == 0 &&
 		roots == nil && permissionProfile == nil && activePermissionProfile == nil &&
-		serviceTier == nil && reasoningSummary == nil && personality == nil {
+		serviceTier == nil && reasoningEffort == nil && reasoningSummary == nil && personality == nil &&
+		disabledPluginIDs == nil && guardianRetention == nil {
 		return errors.New("thread settings require an approval policy or cwd")
 	}
 	if now.IsZero() {
@@ -822,34 +912,46 @@ func (r *Recorder) AppendThreadSettingsAppliedSnapshot(threadID string, settings
 		Type           string `json:"type"`
 		ThreadID       string `json:"thread_id,omitempty"`
 		ThreadSettings struct {
-			ApprovalPolicy             string          `json:"approval_policy"`
-			ApprovalsReviewer          string          `json:"approvals_reviewer,omitempty"`
-			RequestedApprovalsReviewer *string         `json:"requested_approvals_reviewer,omitempty"`
-			PermissionProfile          json.RawMessage `json:"permission_profile,omitempty"`
-			ActivePermissionProfile    json.RawMessage `json:"active_permission_profile,omitempty"`
-			CWD                        string          `json:"cwd,omitempty"`
-			ServiceTier                *string         `json:"service_tier,omitempty"`
-			ReasoningSummary           *string         `json:"reasoning_summary,omitempty"`
-			Personality                *string         `json:"personality,omitempty"`
-			CollaborationMode          json.RawMessage `json:"collaboration_mode,omitempty"`
-			RuntimeWorkspaceRoots      *[]string       `json:"runtime_workspace_roots,omitempty"`
+			Model                      string                               `json:"model"`
+			ModelProviderID            string                               `json:"model_provider_id"`
+			ApprovalPolicy             string                               `json:"approval_policy"`
+			ApprovalsReviewer          string                               `json:"approvals_reviewer,omitempty"`
+			RequestedApprovalsReviewer *string                              `json:"requested_approvals_reviewer,omitempty"`
+			PermissionProfile          json.RawMessage                      `json:"permission_profile,omitempty"`
+			ActivePermissionProfile    json.RawMessage                      `json:"active_permission_profile,omitempty"`
+			CWD                        string                               `json:"cwd,omitempty"`
+			ServiceTier                *string                              `json:"service_tier,omitempty"`
+			ReasoningEffort            *string                              `json:"reasoning_effort,omitempty"`
+			ReasoningSummary           *string                              `json:"reasoning_summary,omitempty"`
+			Personality                *string                              `json:"personality,omitempty"`
+			CollaborationMode          json.RawMessage                      `json:"collaboration_mode,omitempty"`
+			RuntimeWorkspaceRoots      *[]string                            `json:"runtime_workspace_roots,omitempty"`
+			DisabledPluginIDs          *[]string                            `json:"disabled_plugin_ids,omitempty"`
+			GuardianRetention          *retainedctx.GuardianRetentionPolicy `json:"guardian_retention,omitempty"`
 		} `json:"thread_settings"`
 	}{
 		Type:     "thread_settings_applied",
 		ThreadID: threadID,
 		ThreadSettings: struct {
-			ApprovalPolicy             string          `json:"approval_policy"`
-			ApprovalsReviewer          string          `json:"approvals_reviewer,omitempty"`
-			RequestedApprovalsReviewer *string         `json:"requested_approvals_reviewer,omitempty"`
-			PermissionProfile          json.RawMessage `json:"permission_profile,omitempty"`
-			ActivePermissionProfile    json.RawMessage `json:"active_permission_profile,omitempty"`
-			CWD                        string          `json:"cwd,omitempty"`
-			ServiceTier                *string         `json:"service_tier,omitempty"`
-			ReasoningSummary           *string         `json:"reasoning_summary,omitempty"`
-			Personality                *string         `json:"personality,omitempty"`
-			CollaborationMode          json.RawMessage `json:"collaboration_mode,omitempty"`
-			RuntimeWorkspaceRoots      *[]string       `json:"runtime_workspace_roots,omitempty"`
+			Model                      string                               `json:"model"`
+			ModelProviderID            string                               `json:"model_provider_id"`
+			ApprovalPolicy             string                               `json:"approval_policy"`
+			ApprovalsReviewer          string                               `json:"approvals_reviewer,omitempty"`
+			RequestedApprovalsReviewer *string                              `json:"requested_approvals_reviewer,omitempty"`
+			PermissionProfile          json.RawMessage                      `json:"permission_profile,omitempty"`
+			ActivePermissionProfile    json.RawMessage                      `json:"active_permission_profile,omitempty"`
+			CWD                        string                               `json:"cwd,omitempty"`
+			ServiceTier                *string                              `json:"service_tier,omitempty"`
+			ReasoningEffort            *string                              `json:"reasoning_effort,omitempty"`
+			ReasoningSummary           *string                              `json:"reasoning_summary,omitempty"`
+			Personality                *string                              `json:"personality,omitempty"`
+			CollaborationMode          json.RawMessage                      `json:"collaboration_mode,omitempty"`
+			RuntimeWorkspaceRoots      *[]string                            `json:"runtime_workspace_roots,omitempty"`
+			DisabledPluginIDs          *[]string                            `json:"disabled_plugin_ids,omitempty"`
+			GuardianRetention          *retainedctx.GuardianRetentionPolicy `json:"guardian_retention,omitempty"`
 		}{
+			Model:                      strings.TrimSpace(settings.Model),
+			ModelProviderID:            strings.TrimSpace(settings.ModelProviderID),
 			ApprovalPolicy:             approvalPolicy,
 			ApprovalsReviewer:          approvalsReviewer,
 			RequestedApprovalsReviewer: requestedApprovalsReviewer,
@@ -857,10 +959,13 @@ func (r *Recorder) AppendThreadSettingsAppliedSnapshot(threadID string, settings
 			ActivePermissionProfile:    activePermissionProfile,
 			CWD:                        cwd,
 			ServiceTier:                serviceTier,
+			ReasoningEffort:            reasoningEffort,
 			ReasoningSummary:           reasoningSummary,
 			Personality:                personality,
 			CollaborationMode:          collaborationMode,
 			RuntimeWorkspaceRoots:      roots,
+			DisabledPluginIDs:          disabledPluginIDs,
+			GuardianRetention:          guardianRetention,
 		},
 	})
 	if err != nil {
@@ -876,31 +981,46 @@ func ThreadSettingsAppliedEqual(left, right ThreadSettingsApplied) bool {
 	left = normalizeThreadSettingsApplied(left)
 	right = normalizeThreadSettingsApplied(right)
 	return left.ApprovalPolicy == right.ApprovalPolicy &&
+		left.Model == right.Model &&
+		left.ModelProviderID == right.ModelProviderID &&
 		left.ApprovalsReviewer == right.ApprovalsReviewer &&
+		stringPtrsEqual(left.RequestedApprovalsReviewer, right.RequestedApprovalsReviewer) &&
 		left.CWD == right.CWD &&
 		rawJSONEqual(left.PermissionProfile, right.PermissionProfile) &&
 		rawJSONEqual(left.ActivePermissionProfile, right.ActivePermissionProfile) &&
 		stringPtrsEqual(left.ServiceTier, right.ServiceTier) &&
+		stringPtrsEqual(left.ReasoningEffort, right.ReasoningEffort) &&
 		stringPtrsEqual(left.ReasoningSummary, right.ReasoningSummary) &&
 		stringPtrsEqual(left.Personality, right.Personality) &&
 		rawJSONEqual(left.CollaborationMode, right.CollaborationMode) &&
-		stringSlicesPtrEqual(left.RuntimeWorkspaceRoots, right.RuntimeWorkspaceRoots)
+		stringSlicesPtrEqual(left.RuntimeWorkspaceRoots, right.RuntimeWorkspaceRoots) &&
+		stringSlicesPtrEqual(left.DisabledPluginIDs, right.DisabledPluginIDs) &&
+		left.GuardianRetention.Equal(right.GuardianRetention)
 }
 
 func normalizeThreadSettingsApplied(settings ThreadSettingsApplied) ThreadSettingsApplied {
 	settings.ApprovalPolicy = strings.TrimSpace(settings.ApprovalPolicy)
+	settings.Model = strings.TrimSpace(settings.Model)
+	settings.ModelProviderID = strings.TrimSpace(settings.ModelProviderID)
 	settings.ApprovalsReviewer = strings.TrimSpace(settings.ApprovalsReviewer)
+	settings.RequestedApprovalsReviewer = cloneTrimmedStringPtr(settings.RequestedApprovalsReviewer)
 	settings.CWD = strings.TrimSpace(settings.CWD)
 	settings.PermissionProfile = cloneRawJSON(settings.PermissionProfile)
 	settings.ActivePermissionProfile = cloneRawJSON(settings.ActivePermissionProfile)
 	settings.ServiceTier = cloneTrimmedStringPtr(settings.ServiceTier)
+	settings.ReasoningEffort = cloneTrimmedStringPtr(settings.ReasoningEffort)
 	settings.ReasoningSummary = cloneTrimmedStringPtr(settings.ReasoningSummary)
 	settings.Personality = cloneTrimmedStringPtr(settings.Personality)
+	settings.GuardianRetention = settings.GuardianRetention.Clone()
 	settings.CollaborationMode = cloneRawJSON(settings.CollaborationMode)
 	if settings.RuntimeWorkspaceRoots != nil {
 		roots := make([]string, len(*settings.RuntimeWorkspaceRoots))
 		copy(roots, *settings.RuntimeWorkspaceRoots)
 		settings.RuntimeWorkspaceRoots = &roots
+	}
+	if settings.DisabledPluginIDs != nil {
+		values := append([]string{}, (*settings.DisabledPluginIDs)...)
+		settings.DisabledPluginIDs = &values
 	}
 	return settings
 }
@@ -1023,15 +1143,32 @@ func (r *Recorder) AppendTurnStarted(turnID string, startedAt time.Time) error {
 // otherwise the caller passes the turn's own ID. No regular-turn attribution is
 // recorded, so non-regular tasks keep the pre-#51402 line shape.
 func (r *Recorder) AppendTurnStartedWithRoot(rootTurnID string, turnID string, startedAt time.Time) error {
-	return r.AppendTurnStartedWithAttribution(nil, rootTurnID, turnID, startedAt)
+	return r.AppendTurnStartedWithRootAndClientTurnID(rootTurnID, turnID, "", startedAt)
+}
+
+// AppendTurnStartedWithRootAndClientTurnID persists a turn-start event with the
+// caller-supplied client turn ID but without regular-turn attribution. It is
+// used when reconstructing history from an older or synthetic snapshot.
+func (r *Recorder) AppendTurnStartedWithRootAndClientTurnID(rootTurnID string, turnID string, clientTurnID string, startedAt time.Time) error {
+	return r.appendTurnStarted(nil, clientTurnID, rootTurnID, turnID, startedAt)
 }
 
 // AppendTurnStartedWithAttribution persists a turn-start event carrying both the
 // root-turn attribution (Rust #44611) and the regular-turn provenance Rust
 // #51402 records before startup work can be suspended (`TurnStartedEvent::
 // turn_attribution`). A nil attribution omits the field, which is what Rust
-// does for non-regular tasks and what older records look like.
+// does for non-regular tasks and what older records look like. Rust #65807 also
+// puts the caller-supplied client ID on the event itself; it is derived from
+// the attribution so the nested provenance remains the single source of truth.
 func (r *Recorder) AppendTurnStartedWithAttribution(attribution *TurnAttribution, rootTurnID string, turnID string, startedAt time.Time) error {
+	clientTurnID := ""
+	if attribution != nil {
+		clientTurnID = attribution.ClientTurnIDValue()
+	}
+	return r.appendTurnStarted(attribution, clientTurnID, rootTurnID, turnID, startedAt)
+}
+
+func (r *Recorder) appendTurnStarted(attribution *TurnAttribution, clientTurnID string, rootTurnID string, turnID string, startedAt time.Time) error {
 	turnID = strings.TrimSpace(turnID)
 	if turnID == "" {
 		return nil
@@ -1042,12 +1179,14 @@ func (r *Recorder) AppendTurnStartedWithAttribution(attribution *TurnAttribution
 	payload, err := json.Marshal(struct {
 		Type            string           `json:"type"`
 		TurnID          string           `json:"turn_id"`
+		ClientTurnID    *string          `json:"client_turn_id,omitempty"`
 		RootTurnID      string           `json:"root_turn_id,omitempty"`
 		StartedAt       int64            `json:"started_at"`
 		TurnAttribution *TurnAttribution `json:"turn_attribution,omitempty"`
 	}{
 		Type:            "task_started",
 		TurnID:          turnID,
+		ClientTurnID:    cloneTrimmedStringPtr(&clientTurnID),
 		RootTurnID:      strings.TrimSpace(rootTurnID),
 		StartedAt:       startedAt.UTC().Unix(),
 		TurnAttribution: attribution,
@@ -1084,22 +1223,30 @@ type TurnContextRecord struct {
 	// override (Rust #59481). Nil inherits the thread defaults; a non-nil empty
 	// slice records that the turn cleared direct-only routing.
 	DirectOnlyToolNamespaces *[]string `json:"direct_only_tool_namespaces,omitempty"`
-	CWD                      string    `json:"cwd,omitempty"`
-	ApprovalPolicy           string    `json:"approval_policy,omitempty"`
-	SandboxPolicy            any       `json:"sandbox_policy,omitempty"`
+	// DisabledPluginIDs distinguishes an observed empty selection from older
+	// histories that did not capture plugin selection at all.
+	DisabledPluginIDs *[]string `json:"disabled_plugin_ids,omitempty"`
+	CWD               string    `json:"cwd,omitempty"`
+	ApprovalPolicy    string    `json:"approval_policy,omitempty"`
+	ApprovalsReviewer string    `json:"approvals_reviewer,omitempty"`
+	SandboxPolicy     any       `json:"sandbox_policy,omitempty"`
 	// PermissionProfile is the turn's unnamed runtime permission profile
 	// (Rust TurnContextItem::permission_profile, #53419). It lets a cold resume
 	// restore the profile the turn actually ran with instead of the current
 	// configured default.
-	PermissionProfile json.RawMessage `json:"permission_profile,omitempty"`
-	Effort            string          `json:"effort,omitempty"`
-	Model             string          `json:"model,omitempty"`
-	CompHash          string          `json:"comp_hash,omitempty"`
+	PermissionProfile       json.RawMessage `json:"permission_profile,omitempty"`
+	ActivePermissionProfile json.RawMessage `json:"active_permission_profile,omitempty"`
+	Model                   string          `json:"model,omitempty"`
+	CompHash                string          `json:"comp_hash,omitempty"`
+	CollaborationMode       json.RawMessage `json:"collaboration_mode,omitempty"`
+	MultiAgentVersion       string          `json:"multi_agent_version,omitempty"`
+	RealtimeActive          *bool           `json:"realtime_active,omitempty"`
 	// CyberAccessProgram is the turn's selected cyber access program (Rust
 	// TurnContextItem::cyber_access_program, core snake_case). It is persisted so
 	// resume/fork replay can rebuild the model/program pair the turn used
 	// (Rust #48224).
 	CyberAccessProgram string `json:"cyber_access_program,omitempty"`
+	Effort             string `json:"effort,omitempty"`
 	// Summary is the compatibility placeholder described by
 	// TurnContextSummaryPlaceholder. Rectified fields that Rust removed from
 	// `TurnContextItem` (#51492) — `personality` (Go-only field, removed here),
@@ -1132,6 +1279,17 @@ func (r *Recorder) AppendTurnContext(record TurnContextRecord, now time.Time) er
 // compacted replacement histories write this immediately after the Compacted
 // item and before the replacement TurnContext (#51117).
 func (r *Recorder) AppendWorldState(state json.RawMessage, now time.Time) error {
+	return r.appendWorldState(state, true, now)
+}
+
+// AppendWorldStatePatch persists an RFC 7386 update to the current world-state
+// baseline. Rust writes one before the matching turn context whenever a later
+// real user turn changes model-visible comparison state.
+func (r *Recorder) AppendWorldStatePatch(state json.RawMessage, now time.Time) error {
+	return r.appendWorldState(state, false, now)
+}
+
+func (r *Recorder) appendWorldState(state json.RawMessage, full bool, now time.Time) error {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -1142,7 +1300,7 @@ func (r *Recorder) AppendWorldState(state json.RawMessage, now time.Time) error 
 		Full  bool            `json:"full"`
 		State json.RawMessage `json:"state"`
 	}{
-		Full:  true,
+		Full:  full,
 		State: state,
 	})
 	if err != nil {
@@ -1166,6 +1324,31 @@ func (r *Recorder) AppendTokenUsageRecord(record TokenUsageRecord, now time.Time
 	}
 	return r.AppendLine(Line{
 		Type:      "token_usage_record",
+		Timestamp: now.UTC().Format(time.RFC3339Nano),
+		Payload:   payload,
+	})
+}
+
+// AppendTokenCount persists the accumulated usage and latest rate-limit
+// snapshot emitted after a completed response.
+func (r *Recorder) AppendTokenCount(info map[string]any, rateLimits map[string]any, now time.Time) error {
+	payload, err := json.Marshal(struct {
+		Type       string         `json:"type"`
+		Info       map[string]any `json:"info"`
+		RateLimits map[string]any `json:"rate_limits"`
+	}{
+		Type:       "token_count",
+		Info:       info,
+		RateLimits: rateLimits,
+	})
+	if err != nil {
+		return err
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	return r.AppendLine(Line{
+		Type:      "event_msg",
 		Timestamp: now.UTC().Format(time.RFC3339Nano),
 		Payload:   payload,
 	})
@@ -1355,10 +1538,40 @@ func (r *Recorder) AppendTurnComplete(turnID string, completedAt time.Time, dura
 	return r.AppendTurnCompleteWithRoot("", turnID, completedAt, durationMS)
 }
 
+// TurnCompleteError is the structured error embedded in a failed task_complete
+// event. Rust persists terminal turn failures on task_complete instead of
+// writing a standalone error event before an otherwise successful completion.
+type TurnCompleteError struct {
+	Message        string `json:"message"`
+	CodexErrorInfo any    `json:"codex_error_info,omitempty"`
+}
+
+// AppendTurnCompleteWithError persists a failed turn with its error attached to
+// the terminal task_complete event.
+func (r *Recorder) AppendTurnCompleteWithError(rootTurnID string, turnID string, turnError TurnCompleteError, completedAt time.Time, durationMS int64) error {
+	return r.appendTurnComplete(rootTurnID, turnID, "", nil, &turnError, completedAt, durationMS)
+}
+
 // AppendTurnCompleteWithRoot persists completion together with the turn's
 // resolved causal root (Rust #51415). An empty root is omitted, matching older
 // rollout writers and Rust's absent `root_turn_id`.
 func (r *Recorder) AppendTurnCompleteWithRoot(rootTurnID string, turnID string, completedAt time.Time, durationMS int64) error {
+	return r.appendTurnComplete(rootTurnID, turnID, "", nil, nil, completedAt, durationMS)
+}
+
+// AppendTurnCompleteWithRootAndClientTurnID persists completion with the
+// caller-supplied client ID (Rust #65807), in addition to the causal root.
+func (r *Recorder) AppendTurnCompleteWithRootAndClientTurnID(rootTurnID string, turnID string, clientTurnID string, completedAt time.Time, durationMS int64) error {
+	return r.appendTurnComplete(rootTurnID, turnID, clientTurnID, nil, nil, completedAt, durationMS)
+}
+
+// AppendTurnCompleteWithRootAndLastMessage persists a successful turn together
+// with the final assistant text exposed by Rust's task_complete event.
+func (r *Recorder) AppendTurnCompleteWithRootAndLastMessage(rootTurnID string, turnID string, lastMessage string, completedAt time.Time, durationMS int64) error {
+	return r.appendTurnComplete(rootTurnID, turnID, "", &lastMessage, nil, completedAt, durationMS)
+}
+
+func (r *Recorder) appendTurnComplete(rootTurnID string, turnID string, clientTurnID string, lastMessage *string, turnError *TurnCompleteError, completedAt time.Time, durationMS int64) error {
 	turnID = strings.TrimSpace(turnID)
 	if turnID == "" {
 		return nil
@@ -1367,17 +1580,23 @@ func (r *Recorder) AppendTurnCompleteWithRoot(rootTurnID string, turnID string, 
 		completedAt = time.Now().UTC()
 	}
 	payload, err := json.Marshal(struct {
-		Type        string `json:"type"`
-		RootTurnID  string `json:"root_turn_id,omitempty"`
-		TurnID      string `json:"turn_id"`
-		CompletedAt int64  `json:"completed_at"`
-		DurationMS  int64  `json:"duration_ms"`
+		Type         string             `json:"type"`
+		RootTurnID   string             `json:"root_turn_id,omitempty"`
+		TurnID       string             `json:"turn_id"`
+		ClientTurnID *string            `json:"client_turn_id,omitempty"`
+		LastMessage  *string            `json:"last_agent_message"`
+		Error        *TurnCompleteError `json:"error,omitempty"`
+		CompletedAt  int64              `json:"completed_at"`
+		DurationMS   int64              `json:"duration_ms"`
 	}{
-		Type:        "task_complete",
-		RootTurnID:  strings.TrimSpace(rootTurnID),
-		TurnID:      turnID,
-		CompletedAt: completedAt.UTC().Unix(),
-		DurationMS:  durationMS,
+		Type:         "task_complete",
+		RootTurnID:   strings.TrimSpace(rootTurnID),
+		TurnID:       turnID,
+		ClientTurnID: cloneTrimmedStringPtr(&clientTurnID),
+		LastMessage:  lastMessage,
+		Error:        turnError,
+		CompletedAt:  completedAt.UTC().Unix(),
+		DurationMS:   durationMS,
 	})
 	if err != nil {
 		return err
@@ -1429,12 +1648,25 @@ type TurnAbortedError struct {
 // AppendTurnAbortedWithRoot persists an interruption together with the turn's
 // resolved causal root (Rust #51415).
 func (r *Recorder) AppendTurnAbortedWithRoot(rootTurnID string, turnID string, reason string, completedAt time.Time, durationMS int64) error {
-	return r.AppendTurnAbortedWithRootAndError(rootTurnID, turnID, reason, nil, completedAt, durationMS)
+	return r.AppendTurnAbortedWithRootAndClientTurnID(rootTurnID, turnID, "", reason, completedAt, durationMS)
+}
+
+// AppendTurnAbortedWithRootAndClientTurnID persists an interruption with the
+// resolved causal root and caller-supplied client ID (Rust #65807).
+func (r *Recorder) AppendTurnAbortedWithRootAndClientTurnID(rootTurnID string, turnID string, clientTurnID string, reason string, completedAt time.Time, durationMS int64) error {
+	return r.AppendTurnAbortedWithRootAndClientTurnIDAndError(rootTurnID, turnID, clientTurnID, reason, nil, completedAt, durationMS)
 }
 
 // AppendTurnAbortedWithRootAndError persists an interruption together with its
 // resolved causal root and optional structured error (Rust #48796).
 func (r *Recorder) AppendTurnAbortedWithRootAndError(rootTurnID string, turnID string, reason string, turnError *TurnAbortedError, completedAt time.Time, durationMS int64) error {
+	return r.AppendTurnAbortedWithRootAndClientTurnIDAndError(rootTurnID, turnID, "", reason, turnError, completedAt, durationMS)
+}
+
+// AppendTurnAbortedWithRootAndClientTurnIDAndError persists an interruption
+// together with its root, caller-supplied client ID and optional structured
+// error (Rust #65807).
+func (r *Recorder) AppendTurnAbortedWithRootAndClientTurnIDAndError(rootTurnID string, turnID string, clientTurnID string, reason string, turnError *TurnAbortedError, completedAt time.Time, durationMS int64) error {
 	turnID = strings.TrimSpace(turnID)
 	if turnID == "" {
 		return nil
@@ -1447,21 +1679,23 @@ func (r *Recorder) AppendTurnAbortedWithRootAndError(rootTurnID string, turnID s
 		completedAt = time.Now().UTC()
 	}
 	payload, err := json.Marshal(struct {
-		Type        string            `json:"type"`
-		RootTurnID  string            `json:"root_turn_id,omitempty"`
-		TurnID      string            `json:"turn_id"`
-		Reason      string            `json:"reason"`
-		Error       *TurnAbortedError `json:"error,omitempty"`
-		CompletedAt int64             `json:"completed_at"`
-		DurationMS  int64             `json:"duration_ms"`
+		Type         string            `json:"type"`
+		RootTurnID   string            `json:"root_turn_id,omitempty"`
+		TurnID       string            `json:"turn_id"`
+		ClientTurnID *string           `json:"client_turn_id,omitempty"`
+		Reason       string            `json:"reason"`
+		Error        *TurnAbortedError `json:"error,omitempty"`
+		CompletedAt  int64             `json:"completed_at"`
+		DurationMS   int64             `json:"duration_ms"`
 	}{
-		Type:        "turn_aborted",
-		RootTurnID:  strings.TrimSpace(rootTurnID),
-		TurnID:      turnID,
-		Reason:      reason,
-		Error:       turnError,
-		CompletedAt: completedAt.UTC().Unix(),
-		DurationMS:  durationMS,
+		Type:         "turn_aborted",
+		RootTurnID:   strings.TrimSpace(rootTurnID),
+		TurnID:       turnID,
+		ClientTurnID: cloneTrimmedStringPtr(&clientTurnID),
+		Reason:       reason,
+		Error:        turnError,
+		CompletedAt:  completedAt.UTC().Unix(),
+		DurationMS:   durationMS,
 	})
 	if err != nil {
 		return err
@@ -1470,6 +1704,105 @@ func (r *Recorder) AppendTurnAbortedWithRootAndError(rootTurnID string, turnID s
 		Type:      "event_msg",
 		Timestamp: completedAt.UTC().Format(time.RFC3339Nano),
 		Payload:   payload,
+	})
+}
+
+// TurnAbortedEvent is the decoded `turn_aborted` rollout record (Rust
+// TurnAbortedEvent). A fork that closes a turn that never finished omits the
+// completion timing, so CompletedAt and DurationMS stay optional.
+type TurnAbortedEvent struct {
+	TurnID       string
+	RootTurnID   string
+	ClientTurnID string
+	Reason       string
+	StartedAt    *int64
+	CompletedAt  *int64
+	DurationMS   *int64
+	Error        *TurnAbortedError
+}
+
+// TurnAbortedEventFromLine decodes one `turn_aborted` record. It returns nil for
+// any other record, including an `event_msg` line that carries a different
+// payload type.
+func TurnAbortedEventFromLine(line *Line) *TurnAbortedEvent {
+	if line == nil || len(line.Payload) == 0 {
+		return nil
+	}
+	var payload struct {
+		Type         string            `json:"type"`
+		TurnID       string            `json:"turn_id"`
+		RootTurnID   string            `json:"root_turn_id"`
+		ClientTurnID *string           `json:"client_turn_id"`
+		Reason       string            `json:"reason"`
+		StartedAt    *int64            `json:"started_at"`
+		CompletedAt  *int64            `json:"completed_at"`
+		DurationMS   *int64            `json:"duration_ms"`
+		Error        *TurnAbortedError `json:"error"`
+	}
+	if err := json.Unmarshal(line.Payload, &payload); err != nil {
+		return nil
+	}
+	if !strings.EqualFold(strings.TrimSpace(payload.Type), "turn_aborted") {
+		return nil
+	}
+	clientTurnID := ""
+	if payload.ClientTurnID != nil {
+		clientTurnID = strings.TrimSpace(*payload.ClientTurnID)
+	}
+	return &TurnAbortedEvent{
+		TurnID:       strings.TrimSpace(payload.TurnID),
+		RootTurnID:   strings.TrimSpace(payload.RootTurnID),
+		ClientTurnID: clientTurnID,
+		Reason:       strings.TrimSpace(payload.Reason),
+		StartedAt:    payload.StartedAt,
+		CompletedAt:  payload.CompletedAt,
+		DurationMS:   payload.DurationMS,
+		Error:        payload.Error,
+	}
+}
+
+// AppendUnfinishedTurnAborted persists the abort a fork writes for a turn that
+// never finished (Rust #64704 `UnfinishedTurn::close`). The record keeps the
+// original turn identity and start time and omits completion timing, because no
+// turn terminal event produced them.
+func (r *Recorder) AppendUnfinishedTurnAborted(rootTurnID string, turnID string, startedAt time.Time) error {
+	return r.AppendUnfinishedTurnAbortedWithClientTurnID(rootTurnID, turnID, "", startedAt)
+}
+
+// AppendUnfinishedTurnAbortedWithClientTurnID persists the same fork-closing
+// event while retaining the caller-supplied client ID recorded on the unfinished
+// turn (Rust #65807 / #64704).
+func (r *Recorder) AppendUnfinishedTurnAbortedWithClientTurnID(rootTurnID string, turnID string, clientTurnID string, startedAt time.Time) error {
+	turnID = strings.TrimSpace(turnID)
+	if turnID == "" {
+		return nil
+	}
+	payload := struct {
+		Type         string  `json:"type"`
+		RootTurnID   string  `json:"root_turn_id,omitempty"`
+		TurnID       string  `json:"turn_id"`
+		ClientTurnID *string `json:"client_turn_id,omitempty"`
+		Reason       string  `json:"reason"`
+		StartedAt    *int64  `json:"started_at,omitempty"`
+	}{
+		Type:         "turn_aborted",
+		RootTurnID:   strings.TrimSpace(rootTurnID),
+		TurnID:       turnID,
+		ClientTurnID: cloneTrimmedStringPtr(&clientTurnID),
+		Reason:       "interrupted",
+	}
+	if !startedAt.IsZero() {
+		value := startedAt.UTC().Unix()
+		payload.StartedAt = &value
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	return r.AppendLine(Line{
+		Type:      "event_msg",
+		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
+		Payload:   data,
 	})
 }
 
@@ -1495,6 +1828,9 @@ type CompactionResumeMetadata struct {
 	// checkpoint time (Rust #57553 CompactionResumeMetadata::dynamic_tools).
 	// An explicit resume override is not persisted here.
 	DynamicTools *DynamicToolsSnapshot `json:"dynamic_tools,omitempty"`
+	// ObservationClockFloorMS retains the realtime observation clock floor when
+	// older history is omitted from the resume context (Rust #61473).
+	ObservationClockFloorMS *int64 `json:"observation_clock_floor_ms,omitempty"`
 }
 
 // DynamicToolsSnapshot is one thread's dynamic-tool catalog, including an
@@ -1704,6 +2040,66 @@ func (r *Recorder) AppendLine(line Line) error {
 	if r.paginated {
 		r.nextOrdinal++
 	}
+	if line.Type == "realtime_item" {
+		payload := line.Payload
+		if len(line.RealtimeItem) > 0 {
+			payload = line.RealtimeItem
+		}
+		if realtimeObservationPresent(payload) {
+			r.realtimeSyncPending = true
+		}
+	}
+	return nil
+}
+
+func realtimeObservationPresent(payload json.RawMessage) bool {
+	if len(payload) == 0 {
+		return false
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &fields); err != nil {
+		return false
+	}
+	raw, ok := fields["observed_at_ms"]
+	return ok && len(raw) > 0 && string(raw) != "null"
+}
+
+// syncRealtimeDirectoriesLocked confirms the directory barriers required by
+// the first realtime observation. Callers hold r.mu. A failure leaves the
+// barrier pending so the next flush retries it.
+func (r *Recorder) syncRealtimeDirectoriesLocked() error {
+	if !r.realtimeSyncPending {
+		return nil
+	}
+	if runtime.GOOS == "windows" {
+		r.realtimeSyncPending = false
+		return nil
+	}
+	if !r.directoriesResolved {
+		directories, err := rolloutDirectoriesToSync(r.path)
+		if err != nil {
+			return err
+		}
+		r.directoriesToSync = directories
+		r.directoriesResolved = true
+	}
+	for _, directory := range r.directoriesToSync {
+		file, err := os.Open(directory)
+		if err != nil {
+			return err
+		}
+		syncErr := file.Sync()
+		closeErr := file.Close()
+		if syncErr != nil {
+			return syncErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	}
+	r.directoriesToSync = nil
+	r.directoriesResolved = false
+	r.realtimeSyncPending = false
 	return nil
 }
 
@@ -1714,6 +2110,9 @@ func (r *Recorder) Flush() error {
 		return nil
 	}
 	err := r.file.Sync()
+	if err == nil {
+		err = r.syncRealtimeDirectoriesLocked()
+	}
 	path, callback := r.path, r.afterFlush
 	r.mu.Unlock()
 	if err == nil && callback != nil {
@@ -1725,10 +2124,18 @@ func (r *Recorder) Flush() error {
 func (r *Recorder) Close() error {
 	r.mu.Lock()
 	if r.file == nil {
+		syncErr := r.syncRealtimeDirectoriesLocked()
+		path, callback := r.path, r.afterFlush
 		r.mu.Unlock()
-		return nil
+		if syncErr == nil && callback != nil {
+			callback(path)
+		}
+		return syncErr
 	}
 	syncErr := r.file.Sync()
+	if syncErr == nil {
+		syncErr = r.syncRealtimeDirectoriesLocked()
+	}
 	closeErr := r.file.Close()
 	r.file = nil
 	path, callback := r.path, r.afterFlush
@@ -2370,6 +2777,42 @@ func CompactedRetainedContext(lines []Line) *retainedctx.RetainedContext {
 	return nil
 }
 
+// SavedMessageRetention recovers the latest owned recorder policy even when a
+// replay starts at a compaction checkpoint (Rust MessageRetention::saved,
+// #62828). The newest owned settings snapshot or checkpoint decides; an item of
+// the same kind without a policy for this thread ends the search.
+func SavedMessageRetention(threadID string, lines []Line) *retainedctx.MessageRetention {
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return nil
+	}
+	for i := len(lines) - 1; i >= 0; i-- {
+		if lines[i].Type == "compacted" {
+			event := compactedEventFromPayload(lines[i].Payload)
+			if event == nil || event.RetainedContext == nil {
+				continue
+			}
+			retention := event.RetainedContext.MessageRetentionPolicy()
+			if retention != nil && retention.ThreadID == threadID {
+				return retention
+			}
+			return nil
+		}
+		snapshot, ok := threadSettingsSnapshotFromEvent(lines[i].Payload)
+		if !ok || snapshot.ThreadID != threadID {
+			continue
+		}
+		if snapshot.GuardianRetention == nil {
+			return nil
+		}
+		return &retainedctx.MessageRetention{
+			ThreadID:                threadID,
+			GuardianRetentionPolicy: *snapshot.GuardianRetention.Clone(),
+		}
+	}
+	return nil
+}
+
 // HasCompactionCheckpoint reports whether the rollout contains a compaction
 // checkpoint, whether or not that checkpoint carries retained context. A
 // checkpoint written before retained context existed still replaced the model
@@ -2716,6 +3159,14 @@ func legacyRolloutItemWrapper(object map[string]any) bool {
 	return hasText && (itemType == "message" || itemType == "user_message" || itemType == "agent_message" || itemType == "assistant_message")
 }
 
+// Rollout listing only decodes records that can still change a thread summary.
+// Rust #62636 skips JSON parsing for lines without the event tag; the escape
+// marker keeps records whose tag is spelled with a Unicode escape parseable.
+var (
+	rolloutListingEventMessageMarker  = []byte(`"event_msg"`)
+	rolloutListingUnicodeEscapeMarker = []byte(`\u`)
+)
+
 type ThreadItem struct {
 	Path             string
 	ThreadID         string
@@ -2725,6 +3176,7 @@ type ThreadItem struct {
 	Source           string
 	HistoryMode      string
 	ParentThreadID   string
+	ForkedFromID     string
 	AgentNickname    string
 	AgentRole        string
 	Model            string
@@ -2738,7 +3190,19 @@ type ThreadItem struct {
 	// AttachedThread marks a saved fork that is attached to its source. The
 	// default rollout listing hides these rows (Rust #56351).
 	AttachedThread bool
+	// hasForkHistory marks a reference-backed fork whose stored prefix carries
+	// prior history (Rust HeadTailSummary::has_fork_history). Such a rollout is
+	// listed even when its local head has not produced a preview yet.
+	hasForkHistory bool
 }
+
+// Rust's rollout listing reads only a bounded head of each rollout
+// (codex-rs/rollout/src/list.rs: HEAD_RECORD_LIMIT/USER_EVENT_SCAN_LIMIT) so a
+// large session history does not turn the resume picker into a full-file scan.
+const (
+	threadListItemHeadLimit     = 10
+	threadListItemUserScanLimit = 200
+)
 
 type Page struct {
 	Items           []ThreadItem
@@ -2760,6 +3224,67 @@ type ListOptions struct {
 	// IncludeAttachedThreads keeps saved attached forks in the result. Ordinary
 	// resume and history listings leave this false (Rust #56351).
 	IncludeAttachedThreads bool
+	// RequirePreview drops rollouts whose head carries no display preview,
+	// mirroring Rust's PreviewFilter::RequirePreview (rollout/src/list.rs).
+	// Forked rollout prefixes and attached threads stay visible without one.
+	RequirePreview bool
+	// IncludedThreadIDs restricts the listing to these threads (Rust #61446).
+	// Nil means unrestricted; an empty slice matches nothing.
+	IncludedThreadIDs []string
+}
+
+// threadItemFilters mirrors Rust's SummaryFilters (rollout/src/list.rs #61902):
+// the source, provider, cwd, and attached checks run as soon as the first
+// session metadata line is read, so an excluded rollout is never scanned for
+// preview or user-message events, and copied fork metadata cannot override the
+// canonical session metadata the filter saw.
+type threadItemFilters struct {
+	allowedSources         []string
+	modelProviders         []string
+	cwdMatcher             utils.PathMatcher
+	includeAttachedThreads bool
+	requirePreview         bool
+}
+
+func listFiltersFromOptions(options *ListOptions) threadItemFilters {
+	if options == nil {
+		return threadItemFilters{includeAttachedThreads: true}
+	}
+	return threadItemFilters{
+		allowedSources: options.AllowedSources,
+		modelProviders: options.ModelProviders,
+		// Rust normalizes the cwd filters once per listing
+		// (normalize_cwd_for_state_db) instead of canonicalizing every
+		// record/filter pair.
+		cwdMatcher:             utils.NewPathMatcher(options.CWDFilters),
+		includeAttachedThreads: options.IncludeAttachedThreads,
+		requirePreview:         options.RequirePreview,
+	}
+}
+
+// sessionSourceIsNonRootAgent mirrors Rust's SessionSource::is_non_root_agent:
+// internal and subagent threads are not user-resumable history, so a fork
+// prefix on one of them does not make an empty preview displayable.
+func sessionSourceIsNonRootAgent(source string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(source))
+	normalized = strings.NewReplacer("_", "", "-", "", " ", "").Replace(normalized)
+	return strings.HasPrefix(normalized, "subagent") || strings.HasPrefix(normalized, "internal")
+}
+
+func (f threadItemFilters) matches(item *ThreadItem) bool {
+	if !f.includeAttachedThreads && item.AttachedThread {
+		return false
+	}
+	if len(f.allowedSources) > 0 && !contains(f.allowedSources, item.Source) {
+		return false
+	}
+	if len(f.modelProviders) > 0 && !contains(f.modelProviders, item.ModelProvider) {
+		return false
+	}
+	if f.cwdMatcher.Len() > 0 && !f.cwdMatcher.Matches(item.CWD) {
+		return false
+	}
+	return true
 }
 
 func ListThreads(codexHome string, options ListOptions) (*Page, error) {
@@ -2772,8 +3297,9 @@ func ListThreads(codexHome string, options ListOptions) (*Page, error) {
 		return nil, err
 	}
 	items := make([]ThreadItem, 0, len(paths))
+	filters := listFiltersFromOptions(&options)
 	for _, path := range paths {
-		item, ok := BuildThreadItem(path, options.Archived)
+		item, ok := buildThreadItem(path, options.Archived, filters)
 		if !ok {
 			continue
 		}
@@ -2807,56 +3333,125 @@ func ListThreads(codexHome string, options ListOptions) (*Page, error) {
 }
 
 func BuildThreadItem(path string, archived bool) (ThreadItem, bool) {
-	lines, _, err := Load(path)
-	if err != nil || len(lines) == 0 {
-		return ThreadItem{}, false
-	}
+	return buildThreadItem(path, archived, threadItemFilters{includeAttachedThreads: true})
+}
+
+func buildThreadItem(path string, archived bool, filters threadItemFilters) (ThreadItem, bool) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return ThreadItem{}, false
 	}
+	modified := info.ModTime().UTC()
 	item := ThreadItem{
 		Path:      path,
-		UpdatedAt: info.ModTime().UTC(),
-		RecencyAt: info.ModTime().UTC(),
+		UpdatedAt: modified,
+		RecencyAt: modified,
 		Archived:  archived,
 	}
-	for _, line := range lines {
+	reader, err := OpenRolloutLineReader(path)
+	if err != nil {
+		return ThreadItem{}, false
+	}
+	defer func() { _ = reader.Close() }()
+
+	// Rust's rollout listing (codex-rs/rollout/src/list.rs::read_head_summary)
+	// reads only the head of the file: the first ten records must be enough to
+	// find the session metadata, and the scan is extended to at most 210
+	// records only while the preview or first user message is still missing.
+	// Reading every rollout in full is prohibitively slow for homes with
+	// hundreds of megabytes of session history.
+	headLimit := threadListItemHeadLimit
+	sawSessionMeta := false
+	scanned := 0
+	for scanned < headLimit {
+		raw, readErr := reader.ReadLine()
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return ThreadItem{}, false
+		}
+		raw = bytes.TrimSpace(raw)
+		if len(raw) == 0 {
+			continue
+		}
+		scanned++
+		// Rust #62636: after the first session header only an event message can
+		// change the summary. A Unicode escape can spell part of the event tag,
+		// so either marker still needs a full decode.
+		if sawSessionMeta &&
+			!bytes.Contains(raw, rolloutListingEventMessageMarker) &&
+			!bytes.Contains(raw, rolloutListingUnicodeEscapeMarker) {
+			continue
+		}
+		var line Line
+		if err := unmarshalLine(raw, &line); err != nil {
+			continue
+		}
 		if line.Meta != nil {
+			if sawSessionMeta {
+				continue
+			}
+			// Rust filters on the first session metadata record only, so later
+			// copied fork metadata cannot change whether the rollout is listed
+			// (#61902).
+			sawSessionMeta = true
 			item.ThreadID = line.Meta.ID
 			item.CWD = line.Meta.CWD
 			item.Source = line.Meta.Source
 			item.HistoryMode = line.Meta.HistoryMode
 			item.ParentThreadID = line.Meta.ParentThreadID
+			item.ForkedFromID = line.Meta.ForkedFromID
 			item.AttachedThread = line.Meta.AttachedThread
 			item.AgentNickname = line.Meta.AgentNickname
 			item.AgentRole = line.Meta.AgentRole
 			item.Model = line.Meta.Model
 			item.ModelProvider = line.Meta.ModelProvider
 			item.CLIVersion = line.Meta.CLIVersion
+			item.hasForkHistory = strings.TrimSpace(line.Meta.ForkedFromID) != "" &&
+				line.Meta.HistoryBase != nil && line.Meta.HistoryBase.EndOrdinalExclusive > 0 &&
+				!sessionSourceIsNonRootAgent(item.Source)
 			if created, err := time.Parse(time.RFC3339, line.Meta.Timestamp); err == nil {
 				item.CreatedAt = created.UTC()
 			}
+			if !filters.matches(&item) {
+				return ThreadItem{}, false
+			}
 			if session.IsGuardianReviewSource(item.Source) {
-				// Rust #47302 (codex-rs/rollout/src/list.rs): a Guardian review
-				// thread's synthetic approval prompt is not display metadata. The
-				// summary uses the compact preview and stops scanning user messages.
+				// Rust #47302: a Guardian review thread's synthetic approval
+				// prompt is not display metadata. The summary uses the compact
+				// preview and stops scanning user messages.
 				item.Preview = session.GuardianThreadPreview
 				item.FirstUserMessage = ""
 				break
 			}
+			if item.Preview != "" && item.FirstUserMessage != "" {
+				break
+			}
+			headLimit = threadListItemHeadLimit + threadListItemUserScanLimit
 			continue
-		}
-		if !lineItemTime(line).IsZero() {
-			item.RecencyAt = lineItemTime(line)
 		}
 		if line.ResponseID != "" {
 			item.LastResponseID = line.ResponseID
 		}
-		if item.FirstUserMessage == "" {
-			item.FirstUserMessage = userTextFromLine(&line)
-			item.Preview = item.FirstUserMessage
+		if preview, fromUser := userPreviewFromLine(&line); preview != "" {
+			if item.Preview == "" {
+				item.Preview = preview
+			}
+			if fromUser && item.FirstUserMessage == "" {
+				item.FirstUserMessage = preview
+			}
 		}
+		if sawSessionMeta && item.Preview != "" && item.FirstUserMessage != "" {
+			break
+		}
+	}
+	if !sawSessionMeta || scanned == 0 {
+		return ThreadItem{}, false
+	}
+	if filters.requirePreview && item.Preview == "" && !item.hasForkHistory &&
+		!(item.AttachedThread && strings.TrimSpace(item.ForkedFromID) != "") {
+		return ThreadItem{}, false
 	}
 	if item.CreatedAt.IsZero() {
 		if created, ok := ParseTimestampFromFilename(filepath.Base(path)); ok {
@@ -2864,9 +3459,6 @@ func BuildThreadItem(path string, archived bool) (ThreadItem, bool) {
 		} else {
 			item.CreatedAt = item.UpdatedAt
 		}
-	}
-	if item.RecencyAt.IsZero() {
-		item.RecencyAt = item.UpdatedAt
 	}
 	return item, true
 }
@@ -3364,18 +3956,12 @@ func moveRollout(path string, targetDir string) (string, error) {
 }
 
 func matchesOptions(item *ThreadItem, options *ListOptions) bool {
-	if item.AttachedThread && (options == nil || !options.IncludeAttachedThreads) {
+	if options.IncludedThreadIDs != nil && !contains(options.IncludedThreadIDs, item.ThreadID) {
 		return false
 	}
-	if len(options.AllowedSources) > 0 && !contains(options.AllowedSources, item.Source) {
-		return false
-	}
-	if len(options.ModelProviders) > 0 && !contains(options.ModelProviders, item.ModelProvider) {
-		return false
-	}
-	if len(options.CWDFilters) > 0 && !contains(options.CWDFilters, item.CWD) {
-		return false
-	}
+	// Source, provider, cwd, and attached filters run against the first session
+	// metadata record inside buildThreadItem (Rust #61902), so they are not
+	// re-evaluated here against values a later copied record may have written.
 	if options.Search != "" {
 		needle := strings.ToLower(options.Search)
 		return strings.Contains(strings.ToLower(item.Preview), needle) ||
@@ -3491,40 +4077,119 @@ func userTextFromRaw(raw json.RawMessage) string {
 	return ""
 }
 
-func userTextFromLine(line *Line) string {
-	if line == nil {
-		return ""
+// userPreviewFromLine mirrors the EventMsg arm of Rust's rollout head summary
+// (codex-rs/rollout/src/list.rs::event_msg_preview): only event messages carry a
+// display preview, and fromUser marks the previews that also fill
+// first_user_message. Thread goals fill the preview only.
+func userPreviewFromLine(line *Line) (preview string, fromUser bool) {
+	if line == nil || line.Type != "event_msg" || len(line.Payload) == 0 {
+		return "", false
 	}
-	if text := userTextFromRaw(line.Item); text != "" {
-		return text
+	var payload struct {
+		Type            string            `json:"type"`
+		Message         string            `json:"message"`
+		Text            string            `json:"text"`
+		Images          []json.RawMessage `json:"images"`
+		FileIDs         []json.RawMessage `json:"file_ids"`
+		LocalImages     []json.RawMessage `json:"local_images"`
+		Audio           []json.RawMessage `json:"audio"`
+		AudioReferences []json.RawMessage `json:"audio_references"`
+		LocalAudio      []json.RawMessage `json:"local_audio"`
+		Item            json.RawMessage   `json:"item"`
+		Goal            struct {
+			Objective string `json:"objective"`
+		} `json:"goal"`
 	}
-	if line.Type == "event_msg" {
-		if text := userTextFromEventPayload(line.Payload); text != "" {
-			return text
+	if err := json.Unmarshal(line.Payload, &payload); err != nil {
+		return "", false
+	}
+	switch normalizeRolloutEventType(payload.Type) {
+	case "user_message":
+		hasImages := len(payload.Images) > 0 || len(payload.FileIDs) > 0 || len(payload.LocalImages) > 0
+		hasAudio := len(payload.Audio) > 0 || len(payload.AudioReferences) > 0 || len(payload.LocalAudio) > 0
+		return userMessagePreview(firstNonEmpty(payload.Message, payload.Text), hasImages, hasAudio), true
+	case "item_completed":
+		return itemCompletedUserPreview(payload.Item)
+	case "thread_goal_updated":
+		return strings.TrimSpace(payload.Goal.Objective), false
+	default:
+		return "", false
+	}
+}
+
+const (
+	userMessageImagePreview = "[Image]"
+	userMessageAudioPreview = "[Audio]"
+)
+
+// itemCompletedUserPreview decodes the paginated ItemCompleted(UserMessage)
+// event that newer rollouts use in place of the legacy user_message event.
+func itemCompletedUserPreview(raw json.RawMessage) (string, bool) {
+	if len(raw) == 0 {
+		return "", false
+	}
+	var item struct {
+		Type    string `json:"type"`
+		Text    string `json:"text"`
+		Message string `json:"message"`
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(raw, &item); err != nil {
+		return "", false
+	}
+	if normalizeRolloutEventType(item.Type) != "user_message" {
+		return "", false
+	}
+	// Rust's UserMessageItem::message concatenates the text inputs without a
+	// separator (codex-rs/protocol/src/items.rs).
+	var text strings.Builder
+	hasImages := false
+	hasAudio := false
+	for _, part := range item.Content {
+		switch normalizeRolloutEventType(part.Type) {
+		case "text", "input_text":
+			text.WriteString(part.Text)
+		case "image", "input_image", "local_image":
+			hasImages = true
+		case "audio", "input_audio", "local_audio":
+			hasAudio = true
 		}
 	}
-	if text, ok := line.Data["text"].(string); ok {
-		return text
+	if text.Len() == 0 {
+		// Flat fields cover simplified items written by older clients.
+		text.WriteString(firstNonEmpty(item.Message, item.Text))
+	}
+	return userMessagePreview(text.String(), hasImages, hasAudio), true
+}
+
+// userMessagePreview mirrors Rust's protocol::user_message_preview: the
+// model-context prefix is stripped, and attachment-only messages fall back to a
+// media label so they stay visible in the picker.
+func userMessagePreview(message string, hasImages, hasAudio bool) string {
+	if preview := stripUserMessagePreviewPrefix(message); preview != "" {
+		return preview
+	}
+	if hasImages {
+		return userMessageImagePreview
+	}
+	if hasAudio {
+		return userMessageAudioPreview
 	}
 	return ""
 }
 
-func userTextFromEventPayload(raw json.RawMessage) string {
-	if len(raw) == 0 {
-		return ""
+// stripUserMessagePreviewPrefix mirrors protocol::strip_user_message_prefix
+// (codex-rs/protocol/src/protocol.rs): IDE context before the request heading is
+// not part of the display preview.
+func stripUserMessagePreviewPrefix(value string) string {
+	const begin = "## My request for Codex:"
+	if index := strings.Index(value, begin); index >= 0 {
+		return strings.TrimSpace(value[index+len(begin):])
 	}
-	var payload struct {
-		Type    string `json:"type"`
-		Message string `json:"message"`
-		Text    string `json:"text"`
-	}
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return ""
-	}
-	if normalizeRolloutEventType(payload.Type) != "user_message" {
-		return ""
-	}
-	return firstNonEmpty(payload.Message, payload.Text)
+	return strings.TrimSpace(value)
 }
 
 func lineItemTime(line Line) time.Time {

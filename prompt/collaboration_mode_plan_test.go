@@ -1,6 +1,8 @@
 package prompt
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"strings"
 	"testing"
@@ -10,10 +12,10 @@ func TestBuiltinPlanModeInstructionsMatchClientPreset(t *testing.T) {
 	// The TUI still owns its copy of the preset. Keep the two byte-for-byte
 	// aligned so built-in-preset matching in app-server cannot drift.
 	client, err := os.ReadFile("../tui/chatwidget/prompt_for_plan_mode.md")
-	if os.IsNotExist(err) {
-		t.Skip("codex_core omits the TUI client package")
-	}
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			t.Skip("the TUI client preset is outside the embedded-core scope")
+		}
 		t.Fatalf("read the client Plan preset: %v", err)
 	}
 	if BuiltinPlanModeInstructions() != string(client) {

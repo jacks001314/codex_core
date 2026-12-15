@@ -1,0 +1,24 @@
+{
+  "name": "memory-long-session",
+  "started_at": "2026-10-29T16:02:19.6475355+08:00",
+  "ended_at": "2026-10-29T16:02:19.6475355+08:00",
+  "env": {
+    "elapsed": "1.6355605s",
+    "goroutines_final": "6",
+    "payload_bytes": "4096",
+    "turns": "400"
+  },
+  "checks": [
+    {
+      "name": "memory.peak_heap",
+      "passed": true,
+      "detail": "peak=18724848 budget=536870912"
+    },
+    {
+      "name": "memory.heap_trend",
+      "passed": true,
+      "detail": "first_quarter=4620248 last_quarter=16304016 limit=74039236"
+    }
+  ],
+  "passed": true
+}

@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"strings"
@@ -27,13 +28,16 @@ type MCPElicitationRequest struct {
 	Mode string `json:"-"`
 	// Title / Description / Challenge carry an `openai/userVerification`
 	// elicitation's fields (Rust's Elicitation::UserVerification).
-	Title         string          `json:"title,omitempty"`
-	Description   string          `json:"description,omitempty"`
-	Challenge     string          `json:"challenge,omitempty"`
-	URL           string          `json:"url,omitempty"`
-	ElicitationID string          `json:"elicitationId,omitempty"`
-	Meta          any             `json:"_meta,omitempty"`
-	Params        json.RawMessage `json:"params,omitempty"`
+	Title         string `json:"title,omitempty"`
+	Description   string `json:"description,omitempty"`
+	Challenge     string `json:"challenge,omitempty"`
+	URL           string `json:"url,omitempty"`
+	ElicitationID string `json:"elicitationId,omitempty"`
+	Meta          any    `json:"_meta,omitempty"`
+	// Traceparent carries the callback's W3C parent when its `_meta` named one.
+	// Rust #65254 keeps it out of the approval payload and off every user prompt,
+	// so it is never marshalled with the request.
+	Traceparent string `json:"-"`
 }
 
 type MCPElicitationResponse struct {
@@ -67,6 +71,9 @@ func mcpElicitationResult(ctx context.Context, serverName string, handler MCPEli
 		return &MCPElicitationResponse{Action: MCPElicitationActionCancel}
 	}
 	request.ThreadID, request.TurnID = mcpElicitationContextFromContext(ctx)
+	// Rust #65254: strip the transport tracing fields before the metadata reaches
+	// approval handling or a user prompt, and keep the parent for verification.
+	request.Traceparent = request.TakeTraceparent()
 	if handler == nil {
 		if userVerification {
 			return mcpUserVerificationCancel(UserVerificationReasonApprovalUnavailable)
@@ -97,15 +104,35 @@ func mcpElicitationResult(ctx context.Context, serverName string, handler MCPEli
 	return normalizeMCPElicitationResponse(response)
 }
 
+// TakeTraceparent removes `traceparent` and `tracestate` from the elicitation
+// metadata and returns the parent when it was a string (Rust #65254
+// `Elicitation::take_traceparent`). Every other metadata entry is preserved for
+// the form and URL prompts, and non-object metadata has no transport fields.
+func (r *MCPElicitationRequest) TakeTraceparent() string {
+	if r == nil {
+		return ""
+	}
+	meta, ok := r.Meta.(map[string]any)
+	if !ok {
+		return ""
+	}
+	delete(meta, "tracestate")
+	parent, ok := meta["traceparent"].(string)
+	delete(meta, "traceparent")
+	if !ok {
+		return ""
+	}
+	return parent
+}
+
 func parseMCPElicitationRequest(serverName string, method string, id json.RawMessage, params json.RawMessage) *MCPElicitationRequest {
 	request := &MCPElicitationRequest{
 		ServerName: strings.TrimSpace(serverName),
 		Method:     strings.TrimSpace(method),
 		ID:         append(json.RawMessage(nil), id...),
-		Params:     append(json.RawMessage(nil), params...),
 	}
-	var raw map[string]any
-	if len(params) == 0 || json.Unmarshal(params, &raw) != nil {
+	raw, ok := decodeMCPElicitationObject(params)
+	if !ok {
 		return request
 	}
 	request.Message = stringFromAnyMap(raw, "message")
@@ -124,14 +151,14 @@ func parseMCPElicitationRequest(serverName string, method string, id json.RawMes
 		request.ElicitationID = stringFromAnyMap(raw, "elicitation_id")
 	}
 	if value, ok := raw["requestedSchema"]; ok {
-		request.RequestedSchema = cloneJSONValue(value)
+		request.RequestedSchema = cloneMCPElicitationValue(value)
 	} else if value, ok := raw["requested_schema"]; ok {
-		request.RequestedSchema = cloneJSONValue(value)
+		request.RequestedSchema = cloneMCPElicitationValue(value)
 	}
 	if value, ok := raw["_meta"]; ok {
-		request.Meta = cloneJSONValue(value)
+		request.Meta = cloneMCPElicitationValue(value)
 	} else if value, ok := raw["meta"]; ok {
-		request.Meta = cloneJSONValue(value)
+		request.Meta = cloneMCPElicitationValue(value)
 	}
 	if IsUserVerificationElicitation(request) {
 		// Rust restore_context_meta (#46952) drops the transport progress token
@@ -139,6 +166,39 @@ func parseMCPElicitationRequest(serverName string, method string, id json.RawMes
 		request.Meta = userVerificationMetaWithoutProgressToken(request.Meta)
 	}
 	return request
+}
+
+// decodeMCPElicitationObject decodes one elicitation payload with exact numeric
+// tokens. A form bound or default is a JSON number on the wire, so decoding
+// into float64 would round a large integer such as 9007199254740993 and let the
+// form reject its own bound (Rust #65600 keeps these values as exact numbers).
+func decodeMCPElicitationObject(params json.RawMessage) (map[string]any, bool) {
+	if len(bytes.TrimSpace(params)) == 0 {
+		return nil, false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(params))
+	decoder.UseNumber()
+	var raw map[string]any
+	if err := decoder.Decode(&raw); err != nil || raw == nil {
+		return nil, false
+	}
+	return raw, true
+}
+
+// cloneMCPElicitationValue deep-copies a decoded elicitation value without
+// losing numeric precision: every number keeps its original token.
+func cloneMCPElicitationValue(value any) any {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return value
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var cloned any
+	if err := decoder.Decode(&cloned); err != nil {
+		return value
+	}
+	return cloned
 }
 
 func userVerificationMetaWithoutProgressToken(meta any) any {

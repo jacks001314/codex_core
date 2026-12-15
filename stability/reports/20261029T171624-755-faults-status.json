@@ -1,0 +1,29 @@
+{
+  "name": "faults-status",
+  "commit": "8904446e",
+  "started_at": "2026-10-29T17:16:24.7558609+08:00",
+  "ended_at": "2026-10-29T17:16:27.7679697+08:00",
+  "env": {
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows"
+  },
+  "checks": [
+    {
+      "name": "fault.rate_limit.retried",
+      "passed": true,
+      "detail": "surfaced 429 after 1 request(s)"
+    },
+    {
+      "name": "fault.server_error.diagnosable",
+      "passed": true,
+      "detail": "unexpected status 500 Internal Server Error: boom, url: http://127.0.0.1:34230/v1/responses"
+    },
+    {
+      "name": "fault.slow_header.times_out",
+      "passed": true,
+      "detail": "elapsed=300.387ms err=Post \"http://127.0.0.1:34233/v1/responses\": context deadline exceeded"
+    }
+  ],
+  "passed": true
+}

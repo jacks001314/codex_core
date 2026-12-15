@@ -20,17 +20,35 @@ func BuildGuardianElasticPromptPartsWithSectionCosts(
 	budget GuardianElasticRequestBudget,
 	omissionNotice string,
 ) ([]GuardianPromptPart, []GuardianPromptSectionCost, error) {
+	parts, costs, _, err := BuildGuardianElasticPromptPartsWithSectionCostsAndTruncations(
+		action, transcript, options, config, budget, omissionNotice,
+	)
+	return parts, costs, err
+}
+
+// BuildGuardianElasticPromptPartsWithSectionCostsAndTruncations is the same
+// admission as BuildGuardianElasticPromptPartsWithSectionCosts and also returns
+// the reductions the accepted composition went through, so a caller can report
+// the evidence it lost (Rust #65313).
+func BuildGuardianElasticPromptPartsWithSectionCostsAndTruncations(
+	action Action,
+	transcript []GuardianTranscriptEntry,
+	options BuildPromptOptions,
+	config GuardianElasticBudgetConfig,
+	budget GuardianElasticRequestBudget,
+	omissionNotice string,
+) ([]GuardianPromptPart, []GuardianPromptSectionCost, []GuardianElasticTruncation, error) {
 	if err := action.Validate(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	sections, err := composeGuardianElasticPromptSections(action, transcript, options)
+	sections, err := composeGuardianElasticPromptSections(action, transcript, options, config)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	contextValue := GuardianElasticContext{Sections: sections}
 	prepared, err := PrepareGuardianElasticEntries(contextValue, config)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	admitted, err := EnforceGuardianElasticBudgetWithDedup(
 		prepared,
@@ -42,15 +60,21 @@ func BuildGuardianElasticPromptPartsWithSectionCosts(
 		},
 	)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return renderGuardianElasticPromptParts(admitted)
+	admitGuardianElasticEnclosingCall(&admitted, action, options, config, budget)
+	parts, costs, err := renderGuardianElasticPromptParts(admitted)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return parts, costs, admitted.Truncations, nil
 }
 
 func composeGuardianElasticPromptSections(
 	action Action,
 	transcript []GuardianTranscriptEntry,
 	options BuildPromptOptions,
+	config GuardianElasticBudgetConfig,
 ) ([]GuardianElasticSectionOutput, error) {
 	var sections []GuardianElasticSectionOutput
 	add := func(id string, items []GuardianElasticItem, native bool) {
@@ -59,29 +83,34 @@ func composeGuardianElasticPromptSections(
 		}
 		sections = append(sections, GuardianElasticSectionOutput{ID: id, Items: items, Native: native})
 	}
-	if len(options.RootUserAuthorization) > 0 {
-		messages := make([]RootMessage, 0, len(options.RootUserAuthorization))
-		for _, message := range options.RootUserAuthorization {
-			if strings.TrimSpace(message.Text) != "" {
-				messages = append(messages, message)
-			}
-		}
-		items := RootConversationSectionItems(messages)
-		add("root_conversation", guardianElasticTextItems(items, GuardianElasticRequired(), false), false)
+	if items := RootConversationElasticItems(options.RootUserAuthorization); len(items) > 0 {
+		// Rust #59003 keeps root-conversation framing and host notices whole
+		// while allowing the user and assistant evidence inside to be capped.
+		add("root_conversation", items, false)
 	}
 	if items := SenderUserMessagesSectionItems(options.RetainedContext); len(items) > 0 {
 		add("sender_user_messages", guardianElasticTextItems(items, GuardianElasticRequired(), true), false)
 	}
-	retained := RenderRetainedInstructionSectionsForPresentation(options.RetainedContext, options.Presentation)
+	retained := OriginalRetainedInstructionSections(options.RetainedContext, options.Presentation)
 	retained = ApplyRetainedOmissionDeduplication(retained, options.PreviousRetainedOmissions, HasLegacyRetainedOrder(options.RetainedContext))
 	add("retained_user_instructions", guardianElasticRetainedItems(retained.Instructions), false)
 	if options.Presentation != ActionPresentationAsync {
 		add("retained_assistant_context", guardianElasticTextItems(retained.AssistantContext, GuardianElasticOptional(GuardianElasticPriorityCommentary), true), false)
 	}
-	if items := TrustedUserAnswersSectionItems(RenderVerifiedAnswers(options.RetainedContext).Fragments); len(items) > 0 {
+	if items := TrustedUserAnswersSectionItems(CollectOriginalVerifiedAnswers(options.RetainedContext).Fragments); len(items) > 0 {
 		add("trusted_user_answers", guardianElasticVerifiedAnswerItems(items), false)
 	}
 
+	// Rust #63368 gives completed audio transcripts their own group only when
+	// the reviewer configured transcript_audio; otherwise user audio keeps the
+	// message group and tool audio the tool group.
+	_, reserveAudio := config.Sections[GuardianElasticSectionTranscriptAudio]
+	audioRetention := func(entry GuardianTranscriptEntry) GuardianElasticRetention {
+		if reserveAudio && entry.AudioTranscript {
+			return GuardianElasticOptional(GuardianElasticPriorityAudioTranscript)
+		}
+		return entry.Retention()
+	}
 	transcriptText := []GuardianElasticItem{{Text: "Recent transcript:\n", Retention: GuardianElasticRequired(), Protected: true}}
 	flushTranscript := func() {
 		if len(transcriptText) > 0 {
@@ -99,11 +128,19 @@ func composeGuardianElasticPromptSections(
 		if line == "" {
 			continue
 		}
-		transcriptText = append(transcriptText, GuardianElasticItem{
+		item := GuardianElasticItem{
 			Text:      "- " + line + "\n",
-			Retention: entry.Retention(),
+			Retention: audioRetention(entry),
 			Source:    entry.RetainedSource,
-		})
+		}
+		if entry.AudioTranscript {
+			label := strings.TrimSpace(entry.LineRole)
+			if label == "" {
+				label = strings.TrimSpace(entry.Label)
+			}
+			item.TranscriptLabel = label
+		}
+		transcriptText = append(transcriptText, item)
 	}
 	if options.TranscriptOmissionNote != "" {
 		transcriptText = append(transcriptText, GuardianElasticItem{
@@ -127,10 +164,11 @@ func composeGuardianElasticPromptSections(
 			add("retained_assistant_context", guardianElasticTextItems(retained.AssistantContext, GuardianElasticOptional(GuardianElasticPriorityCommentary), true), false)
 		}
 	}
-	actionPrompt, err := joinPlannedAction(action, options.Presentation)
+	actionPrompt, argumentsTruncated, err := joinPlannedAction(action, options.Presentation, options.PlannedActionEntryTokens)
 	if err != nil {
 		return nil, err
 	}
+	options.recordPlannedActionTruncated(argumentsTruncated)
 	if strings.TrimSpace(actionPrompt) != "" {
 		add("planned_action", []GuardianElasticItem{{Text: actionPrompt, Retention: GuardianElasticRequired(), Exact: true, Protected: true}}, false)
 	}
@@ -232,7 +270,7 @@ func rededuplicateGuardianElasticRetained(
 		return false, nil
 	}
 	sources := contextValue.RequiredTranscriptSources(selected)
-	fragments := RenderRetainedInstructions(options.RetainedContext)
+	fragments := renderRetainedInstructions(options.RetainedContext, true)
 	remaining := RemoveDeliveredRetainedInstructions(fragments, sources, nil)
 	var updated RetainedInstructionSections
 	if options.Presentation == ActionPresentationAsync {

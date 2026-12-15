@@ -1,0 +1,13 @@
+{"Time":"2026-10-29T16:37:09.5312813+08:00","Action":"start","Package":"codex_go/stability/scenarios"}
+{"Time":"2026-10-29T16:37:09.6265486+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestMemoryGCSteady"}
+{"Time":"2026-10-29T16:37:09.6265486+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestMemoryGCSteady","Output":"=== RUN   TestMemoryGCSteady\n"}
+{"Time":"2026-10-29T16:37:11.9842314+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestMemoryGCSteady","Output":"    memory_gc_test.go:46: retained post-GC series: [3927608 6535728 9123248 9275304 9338832 9335992 9304032 9235480 9304416 9311408 9252688 9277352 9328992] requests=1250 captured_bytes=5673728\n"}
+{"Time":"2026-10-29T16:37:11.9944908+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestMemoryGCSteady","Output":"--- PASS: TestMemoryGCSteady (2.37s)\n"}
+{"Time":"2026-10-29T16:37:11.9944908+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestMemoryGCSteady","Elapsed":2.37}
+{"Time":"2026-10-29T16:37:11.9944908+08:00","Action":"run","Package":"codex_go/stability/scenarios","Test":"TestMemoryLongSession"}
+{"Time":"2026-10-29T16:37:11.9944908+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestMemoryLongSession","Output":"=== RUN   TestMemoryLongSession\n"}
+{"Time":"2026-10-29T16:37:31.2596897+08:00","Action":"output","Package":"codex_go/stability/scenarios","Test":"TestMemoryLongSession","Output":"--- PASS: TestMemoryLongSession (19.27s)\n"}
+{"Time":"2026-10-29T16:37:31.2596897+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Test":"TestMemoryLongSession","Elapsed":19.27}
+{"Time":"2026-10-29T16:37:31.2596897+08:00","Action":"output","Package":"codex_go/stability/scenarios","Output":"PASS\n"}
+{"Time":"2026-10-29T16:37:31.26296+08:00","Action":"output","Package":"codex_go/stability/scenarios","Output":"ok  \tcodex_go/stability/scenarios\t21.732s\n"}
+{"Time":"2026-10-29T16:37:31.26296+08:00","Action":"pass","Package":"codex_go/stability/scenarios","Elapsed":21.732}

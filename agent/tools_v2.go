@@ -47,6 +47,10 @@ type SendMessageArgs struct {
 
 	ResolvedThreadID string `json:"-"`
 	ResolvedPath     string `json:"-"`
+	// WakeWorker mirrors Rust #64750's MessageDeliveryMode::WakeWorker: a V3
+	// send_message starts a turn in an idle non-root worker's existing
+	// conversation while still rendering the delivery as ordinary mail.
+	WakeWorker bool `json:"-"`
 }
 
 type FollowupTaskArgs struct {
@@ -72,6 +76,10 @@ type InterruptAgentArgs struct {
 
 	ResolvedThreadID string `json:"-"`
 	ResolvedPath     string `json:"-"`
+	// Stop requests Rust #65061's `stop_agent` semantics: a V3 caller waits for
+	// the interrupted turn to release its execution slot. It is never part of
+	// the tool arguments.
+	Stop bool `json:"-"`
 }
 
 type InterruptAgentResult struct {
@@ -100,6 +108,18 @@ type ListAgentsResult struct {
 	Agents []ListedAgent `json:"agents"`
 }
 
+// multiAgentV3SendMessageDescription is Rust #64750's V3 send_message
+// description: the tool resumes an idle worker instead of only queueing mail.
+const multiAgentV3SendMessageDescription = "Send a message to an agent. An idle worker starts a new turn in its existing conversation. Messages to /root follow its wake policy."
+
+// Rust #65076: V3 workers report results through messages and release their
+// slot explicitly, so the V3 catalog describes those delivery rules instead of
+// the V2 automatic-result promises.
+const (
+	multiAgentV3SpawnAgentDescription = "Spawn a worker to handle the specified task. Its canonical path is your path followed by its task name. Workers report results using send_message. Use fork_turns to choose how much history they inherit."
+	multiAgentV3WaitAgentDescription  = "Wait for a message or a failure notification. The wait also ends on new user input or timeout. Reports which event ended the wait. Workers send their results with send_message."
+)
+
 type multiAgentV2ToolKind string
 
 const (
@@ -108,11 +128,13 @@ const (
 	multiAgentV2Followup  multiAgentV2ToolKind = "followup_task"
 	multiAgentV2Wait      multiAgentV2ToolKind = "wait_agent"
 	multiAgentV2Interrupt multiAgentV2ToolKind = "interrupt_agent"
+	multiAgentV2Stop      multiAgentV2ToolKind = "stop_agent"
 	multiAgentV2List      multiAgentV2ToolKind = "list_agents"
 )
 
 type multiAgentV2ToolExecutor struct {
 	kind                      multiAgentV2ToolKind
+	version                   MultiAgentVersion
 	controller                V2ToolController
 	exposure                  tool.Exposure
 	namespace                 string
@@ -122,6 +144,7 @@ type multiAgentV2ToolExecutor struct {
 	waitDefault               time.Duration
 	hideSpawnMetadata         bool
 	exposeSpawnModelOverrides bool
+	exposeSpawnServiceTier    bool
 	// guardianNativeMultiAgentReview opts state-changing MAv2 calls into
 	// synchronous Guardian review (Rust #57451).
 	guardianNativeMultiAgentReview bool
@@ -130,6 +153,27 @@ type multiAgentV2ToolExecutor struct {
 	// overrideStore carries the turn's live catalog overrides when a mid-turn
 	// model change may replace them (Rust #46505).
 	overrideStore *MultiAgentToolOverrideStore
+	// catalogVersion is the multi-agent version the active model catalog
+	// declares; V3 keeps its own descriptions unless the catalog declares V3
+	// and supplies an override (Rust #65076).
+	catalogVersion MultiAgentVersion
+	// wakeOnAgentMessages selects the V2 send_message description that names the
+	// configured wake behavior (Rust #67139).
+	wakeOnAgentMessages bool
+}
+
+// descriptionFor selects one tool's description. V3 replaces the catalog text
+// for its own delivery rules unless the catalog declares V3 and overrides it
+// (Rust #65076's `description` closure in add_collaboration_tools).
+func (e *multiAgentV2ToolExecutor) descriptionFor(toolName string, bundled string, v3 string) string {
+	override, ok := e.overrideFor(toolName)
+	if ok && override.Description != nil && (e.version != VersionV3 || e.catalogVersion == VersionV3) {
+		return *override.Description
+	}
+	if e.version == VersionV3 && v3 != "" {
+		return v3
+	}
+	return bundled
 }
 
 // overrideFor returns the catalog override for a tool, preferring the live
@@ -157,6 +201,12 @@ func (e *multiAgentV2ToolExecutor) NativeReviewRequired() bool {
 		namespace = MultiAgentV2Namespace
 	}
 	return tool.IsStateChangingMultiAgentTool(tool.NamespacedName(namespace, string(e.kind)), &namespace)
+}
+
+// ObservesSendFailure mirrors Rust #65025's trusted `send_message` check: a
+// failed native send must reach the V3 worker's self-stop signal.
+func (e *multiAgentV2ToolExecutor) ObservesSendFailure() bool {
+	return e != nil && e.kind == multiAgentV2Send
 }
 
 // RequiresGuardianReview mirrors Rust MultiAgentV2ToolOverrides for callers
@@ -188,25 +238,56 @@ func registerMultiAgentV2Handlers(registry *tool.Registry, options *MultiAgentHa
 	if !options.WaitConfigured && waitDefault <= 0 {
 		waitDefault = MultiAgentV2DefaultWait
 	}
-	kinds := []multiAgentV2ToolKind{multiAgentV2Spawn}
+	kinds := make([]multiAgentV2ToolKind, 0, 7)
+	// Rust #65076: a V3 worker whose model does not allow delegation still
+	// reports results and stops itself, so only spawn_agent disappears.
+	if !options.DisableDelegation {
+		kinds = append(kinds, multiAgentV2Spawn)
+	}
 	// Rust #47540: disable_direct_message omits send_message and followup_task
 	// while preserving spawning, automatic child results and management tools.
-	if !options.DisableDirectMessage {
-		kinds = append(kinds, multiAgentV2Send, multiAgentV2Followup)
+	// Rust #65076: a V3 worker reports results with send_message, so V3 keeps it
+	// even when direct messages are disabled. Rust #64750: followup_task
+	// disappears with the V3 tree.
+	if !options.DisableDirectMessage || options.Version == VersionV3 {
+		kinds = append(kinds, multiAgentV2Send)
+		if options.Version != VersionV3 {
+			kinds = append(kinds, multiAgentV2Followup)
+		}
 	}
 	if !options.DisableWaitAgent {
 		kinds = append(kinds, multiAgentV2Wait)
 	}
-	kinds = append(kinds, multiAgentV2Interrupt, multiAgentV2List)
+	// Rust #65061: V3 exposes `stop_agent` instead of `interrupt_agent`, so the
+	// caller can wait for the stopped worker's slot release.
+	if options.Version == VersionV3 {
+		kinds = append(kinds, multiAgentV2Stop)
+	} else {
+		kinds = append(kinds, multiAgentV2Interrupt)
+	}
+	kinds = append(kinds, multiAgentV2List)
 	for _, kind := range kinds {
 		if err := registry.Register(&multiAgentV2ToolExecutor{
-			kind: kind, controller: v2, exposure: options.Exposure, namespace: namespace,
+			kind: kind, version: options.Version, controller: v2, exposure: options.Exposure, namespace: namespace,
 			usageHintText: options.UsageHintText,
 			waitMin:       waitMin, waitMax: waitMax, waitDefault: waitDefault, hideSpawnMetadata: options.HideSpawnMetadata,
 			exposeSpawnModelOverrides:      options.ExposeSpawnModelOverrides,
+			exposeSpawnServiceTier:         options.ExposeSpawnServiceTier,
 			guardianNativeMultiAgentReview: options.GuardianNativeMultiAgentReview,
+			wakeOnAgentMessages:            options.WakeOnAgentMessages,
 			toolOverrides:                  options.ToolOverrides,
 			overrideStore:                  options.ToolOverrideStore,
+			catalogVersion:                 options.CatalogMultiAgentVersion,
+		}); err != nil {
+			return err
+		}
+	}
+	// Rust #66478: on-demand catalog lookup replaces embedding the choices in
+	// the spawn_agent schema, but only when the spawn overrides are exposed.
+	if options.ListAgentModels != nil && options.ExposeSpawnModelOverrides {
+		if err := registry.Register(&listAgentModelsExecutor{
+			exposure: options.Exposure,
+			listing:  options.ListAgentModels,
 		}); err != nil {
 			return err
 		}
@@ -229,14 +310,16 @@ func (e *multiAgentV2ToolExecutor) Spec() tool.Spec {
 	}
 	switch e.kind {
 	case multiAgentV2Spawn:
-		spec.Description = "Spawns an agent to work on the specified task. The new agent's canonical task name will be provided to it along with the message."
 		// Rust's spawn_agent handler replaces the bundled static text with the
 		// catalog description while keeping runtime guidance (Rust #46297):
 		// missing/null keeps the bundled text, an empty string suppresses the
-		// static text, and the usage hint is appended either way.
-		if override, ok := e.overrideFor(string(e.kind)); ok && override.Description != nil {
-			spec.Description = *override.Description
-		}
+		// static text, and the usage hint is appended either way. V3 selects
+		// its own delivery guidance unless the catalog declares V3 (#65076).
+		spec.Description = e.descriptionFor(
+			string(e.kind),
+			"Spawns an agent to work on the specified task. The new agent's canonical task name will be provided to it along with the message.",
+			multiAgentV3SpawnAgentDescription,
+		)
 		// Rust #26114: state the inherited-model default whenever the model
 		// overrides are exposed and the spawn metadata is not hidden. Rust
 		// composes this into the description before the usage hint, so the
@@ -258,11 +341,12 @@ func (e *multiAgentV2ToolExecutor) Spec() tool.Spec {
 			"agent_type":       map[string]any{"type": "string", "description": "Agent type override for the new agent. Omit unless explicitly asked. The selected role applies regardless of how much parent history is inherited."},
 			"model":            map[string]any{"type": "string", "description": "Model override for the new agent. Omit to inherit the parent model."},
 			"reasoning_effort": map[string]any{"type": "string", "description": "Reasoning effort override for the new agent. Omit to inherit the parent effort."},
-			"service_tier":     map[string]any{"type": "string", "description": "Service tier override for the new agent."},
 			"fork_turns":       map[string]any{"type": "string", "description": "Parent history to inherit. Defaults to `all`; use `none` to start without parent history. Only `all` and `none` are supported."},
 		}
-		if e.hideSpawnMetadata {
-			delete(properties, "service_tier")
+		// Rust #63376: `service_tier` is opt-in and rides beside the model
+		// selection; hidden spawn metadata still removes it.
+		if e.exposeSpawnServiceTier && !e.hideSpawnMetadata {
+			properties["service_tier"] = spawnServiceTierSchema()
 		}
 		if !e.exposeSpawnModelOverrides {
 			delete(properties, "model")
@@ -280,13 +364,30 @@ func (e *multiAgentV2ToolExecutor) Spec() tool.Spec {
 		// `supports_parallel_tool_calls`, so spawning stays serial.
 		spec.Parallel = false
 	case multiAgentV2Send:
-		spec.Description = "Send a message to an existing agent. The message will be delivered promptly. Does not trigger a new turn."
+		// Rust #64750 replaces the catalog description for V3: an idle worker
+		// resumes its conversation, while /root keeps its own wake policy.
+		bundled := "Send a message to an existing agent. The message will be delivered promptly. Does not trigger a new turn."
+		if e.wakeOnAgentMessages {
+			// Rust #67139: with wake_on_agent_messages enabled, mail can wake an
+			// idle root that is configured for it, and an idle worker still needs
+			// followup_task to start a turn.
+			bundled = "Send a message to an existing agent. The message is delivered promptly and can wake an idle root if configured. Use followup_task to start a turn on an idle worker."
+		}
+		spec.Description = e.descriptionFor(
+			string(e.kind),
+			bundled,
+			multiAgentV3SendMessageDescription,
+		)
 		spec.InputSchema = targetMessageSchema("Relative or canonical task name to message (from spawn_agent).", "Message text to queue on the target agent.")
 	case multiAgentV2Followup:
 		spec.Description = "Send a follow-up task to an existing non-root target agent and trigger a turn if it is idle. If the target is already running, deliver the task promptly at message boundaries while sampling, or after the pending tool call completes."
 		spec.InputSchema = targetMessageSchema("Agent id or canonical task name to send a follow-up task to (from spawn_agent).", "Message text to send to the target agent.")
 	case multiAgentV2Wait:
-		spec.Description = "Wait for a mailbox update from any live agent, including queued messages and final-status notifications. The wait also ends early when new user input is steered into the active turn. Does not return the content; returns either a summary of which agents have updates (if any), an interruption summary for steered input, or a timeout summary if no activity arrives before the deadline."
+		spec.Description = e.descriptionFor(
+			string(e.kind),
+			"Wait for a mailbox update from any live agent, including queued messages and final-status notifications. The wait also ends early when new user input is steered into the active turn. Does not return the content; returns either a summary of which agents have updates (if any), an interruption summary for steered input, or a timeout summary if no activity arrives before the deadline.",
+			multiAgentV3WaitAgentDescription,
+		)
 		spec.InputSchema = multiAgentObjectSchema(map[string]any{
 			// Rust 92b83e226d (#37189): wait_agent polling guidance moved from
 			// the tool schema into the overridable developer instructions, so
@@ -302,6 +403,11 @@ func (e *multiAgentV2ToolExecutor) Spec() tool.Spec {
 		spec.Description = "Interrupt an agent's current turn, if any, and return its previous status. The agent remains available for messages and follow-up tasks."
 		spec.InputSchema = targetSchema("Agent id or canonical task name to interrupt (from spawn_agent).")
 		spec.OutputSchema = previousStatusSchema("The agent status observed before the interrupt request was handled.")
+	case multiAgentV2Stop:
+		// Rust #65061's `create_stop_agent_tool`: the stop tool reports no
+		// structured output; success is an empty body.
+		spec.Description = "Stop a worker's current turn and release its slot. A message resumes the worker. If one is already queued, the worker can reclaim the slot immediately. Target your own path to finish after this batch unless new input is waiting or a send failed."
+		spec.InputSchema = targetSchema("Relative or canonical task name of the worker to stop.")
 	case multiAgentV2List:
 		// Rust #52245: listing agents is read-only and parallel-safe.
 		spec.Parallel = true
@@ -334,8 +440,49 @@ func applyMultiAgentToolOverride(spec *tool.Spec, kind multiAgentV2ToolKind, ove
 		spec.Description = *override.Description
 	}
 	if parameters, ok := resolveMultiAgentParametersOverride(spec.InputSchema, override.Parameters); ok {
+		if kind == multiAgentV2Spawn {
+			parameters = spawnServiceTierInCatalogParameters(parameters, spec.InputSchema)
+		}
 		spec.InputSchema = parameters
 	}
+}
+
+// spawnServiceTierInCatalogParameters mirrors Rust #63376's spawn_agent
+// parameter-override rule: `service_tier` belongs beside `model`, so a catalog
+// schema that keeps `model` inherits the bundled tier property, and one that
+// drops model also drops the tier property (and any required entry for it).
+func spawnServiceTierInCatalogParameters(parameters, bundled map[string]any) map[string]any {
+	tier, ok := bundledProperties(bundled)["service_tier"]
+	if !ok {
+		return parameters
+	}
+	properties, ok := parameters["properties"].(map[string]any)
+	if !ok {
+		return parameters
+	}
+	if _, keepsModel := properties["model"]; keepsModel {
+		if _, present := properties["service_tier"]; !present {
+			properties["service_tier"] = tier
+		}
+		return parameters
+	}
+	delete(properties, "service_tier")
+	if required, ok := parameters["required"].([]any); ok {
+		kept := make([]any, 0, len(required))
+		for _, name := range required {
+			if stringValue, _ := name.(string); stringValue == "service_tier" {
+				continue
+			}
+			kept = append(kept, name)
+		}
+		parameters["required"] = kept
+	}
+	return parameters
+}
+
+func bundledProperties(schema map[string]any) map[string]any {
+	properties, _ := schema["properties"].(map[string]any)
+	return properties
 }
 
 // resolveMultiAgentParametersOverride mirrors Rust's parameter-override
@@ -400,6 +547,7 @@ func (e *multiAgentV2ToolExecutor) Execute(ctx context.Context, invocation *tool
 		return nil, tool.RespondToModel("multi-agent v2 handler received unsupported payload")
 	}
 	var result any
+	var bodyOverride string
 	var activity map[string]any
 	var err error
 	switch e.kind {
@@ -452,6 +600,8 @@ func (e *multiAgentV2ToolExecutor) Execute(ctx context.Context, invocation *tool
 		}
 		if err == nil {
 			args.Plaintext = plaintextCollaborationInvocation(invocation)
+			// Rust #64750: a V3 send_message wakes an idle worker.
+			args.WakeWorker = e.version == VersionV3
 			err = e.controller.SendMessage(ctx, &args)
 			activity = map[string]any{
 				"kind":            "interacted",
@@ -514,6 +664,23 @@ func (e *multiAgentV2ToolExecutor) Execute(ctx context.Context, invocation *tool
 				"agent_path":      firstNonEmptyAgentString(args.ResolvedPath, args.Target),
 			}
 		}
+	case multiAgentV2Stop:
+		var args InterruptAgentArgs
+		if err = invocation.DecodeArguments(&args); err == nil && strings.TrimSpace(args.Target) == "" {
+			err = fmt.Errorf("target is required")
+		}
+		if err == nil {
+			args.Stop = true
+			_, err = e.controller.InterruptAgent(ctx, &args)
+			activity = map[string]any{
+				"kind":            "interrupted",
+				"agent_thread_id": firstNonEmptyAgentString(args.ResolvedThreadID, args.Target),
+				"agent_path":      firstNonEmptyAgentString(args.ResolvedPath, args.Target),
+			}
+			// Rust #65061 returns FunctionToolOutput::from_text(""), so a stop
+			// reports success without a structured result.
+			result = nil
+		}
 	case multiAgentV2List:
 		var args ListAgentsArgs
 		if err = invocation.DecodeArguments(&args); err == nil {
@@ -528,8 +695,8 @@ func (e *multiAgentV2ToolExecutor) Execute(ctx context.Context, invocation *tool
 	if err != nil {
 		return nil, tool.RespondToModel(err.Error())
 	}
-	body := ""
-	if result != nil {
+	body := bodyOverride
+	if body == "" && result != nil {
 		data, marshalErr := json.Marshal(result)
 		if marshalErr != nil {
 			return nil, marshalErr

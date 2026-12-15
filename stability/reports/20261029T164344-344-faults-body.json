@@ -1,0 +1,34 @@
+{
+  "name": "faults-body",
+  "commit": "34fcc28d",
+  "started_at": "2026-10-29T16:43:44.3445796+08:00",
+  "ended_at": "2026-10-29T16:43:44.3660805+08:00",
+  "env": {
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows"
+  },
+  "checks": [
+    {
+      "name": "fault.abort_mid_stream.recovered",
+      "passed": true,
+      "detail": "requests=2"
+    },
+    {
+      "name": "fault.partial_frame.recovered",
+      "passed": true,
+      "detail": "requests=2"
+    },
+    {
+      "name": "fault.invalid_sse.rejected",
+      "passed": true,
+      "detail": "ok"
+    },
+    {
+      "name": "fault.proxy_drop.surfaced",
+      "passed": true,
+      "detail": "ok"
+    }
+  ],
+  "passed": true
+}

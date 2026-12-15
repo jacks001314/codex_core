@@ -1,0 +1,16 @@
+{
+  "name": "ui-frame-render",
+  "started_at": "2026-10-29T16:01:21.9466765+08:00",
+  "ended_at": "2026-10-29T16:01:21.9466765+08:00",
+  "env": {
+    "messages": "20000"
+  },
+  "checks": [
+    {
+      "name": "ui.frame_p95",
+      "passed": true,
+      "detail": "p95=11.378ms budget=16.0ms messages=20000"
+    }
+  ],
+  "passed": true
+}

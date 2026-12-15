@@ -83,9 +83,55 @@ func Run(ctx context.Context, command string, cwd string) (Headers, error) {
 	}
 	runCtx, cancel := context.WithTimeout(ctx, Timeout)
 	defer cancel()
+	return runHelperProcess(runCtx, shellCommand(runCtx, command), cwd)
+}
+
+// RunExecutable executes an already-resolved helper executable without a shell
+// and parses its output (Rust #62110 runs managed OTel helpers directly from
+// their installation directory).
+func RunExecutable(ctx context.Context, executable string, cwd string) (Headers, error) {
+	return RunWithOptions(ctx, executable, cwd, RunOptions{Executable: true})
+}
+
+// RunOptions selects how one helper process is launched.
+type RunOptions struct {
+	// Executable launches the command as a program instead of through the
+	// platform shell (Rust #64672 launches a granted MCP helper directly).
+	Executable bool
+	// Env, when non-nil, is the only environment the helper sees. Callers pass
+	// Rust's restricted MCP environment plus their granted variables.
+	Env []string
+}
+
+// RunWithOptions executes the helper command with the requested launch shape
+// and parses its output.
+func RunWithOptions(ctx context.Context, command string, cwd string, opts RunOptions) (Headers, error) {
+	command = strings.TrimSpace(command)
+	if command == "" {
+		return Headers{}, errors.New("HTTP headers helper must not be empty")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithTimeout(ctx, Timeout)
+	defer cancel()
+	var cmd *exec.Cmd
+	if opts.Executable {
+		cmd = exec.CommandContext(runCtx, command)
+	} else {
+		cmd = shellCommand(runCtx, command)
+	}
+	if opts.Env != nil {
+		cmd.Env = opts.Env
+	}
+	return runHelperProcess(runCtx, cmd, cwd)
+}
+
+// runHelperProcess runs one prepared helper process with the bounded lifetime
+// and output limits shared by the shell and executable entry points.
+func runHelperProcess(runCtx context.Context, cmd *exec.Cmd, cwd string) (Headers, error) {
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
-	cmd := shellCommand(runCtx, command)
 	cmd.Dir = cwd
 	// Rust #48238: the headers helper is a stdio-only child, so it must not
 	// allocate a console window when the CLI itself has no console.

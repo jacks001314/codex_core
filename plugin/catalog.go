@@ -56,6 +56,9 @@ type PluginSourceLocation struct {
 	// Cloud fields; ResourceURI is opaque.
 	ResourceURI string
 	BundleURI   string
+	// ReleaseID is the opaque release selected by the cloud catalog for this
+	// declaration (Rust #61393). Empty when the catalog did not pin a release.
+	ReleaseID string
 	// Executor fields: the environment that owns Root and the local
 	// `name@marketplace` key used for this installation in configuration.
 	EnvironmentID string
@@ -127,6 +130,29 @@ func (e PluginCatalogEntry) IsEnabled(configured map[string]PluginConfig) bool {
 			return false
 		}
 		if pluginConfig.Enabled != nil && !*pluginConfig.Enabled {
+			return false
+		}
+	}
+	return true
+}
+
+// IsAllowedBy reports whether at least one executor installation is listed by
+// the combined thread/executor catalog configuration. Cloud membership remains
+// independently available.
+func (e PluginCatalogEntry) IsAllowedBy(config PluginCatalogConfig, thread PluginsConfigToml) bool {
+	if e.Disabled {
+		return false
+	}
+	for _, location := range e.Locations {
+		if location.Kind == PluginSourceCloud {
+			return true
+		}
+	}
+	if len(e.Locations) == 0 {
+		return false
+	}
+	for _, location := range e.Locations {
+		if location.Kind != PluginSourceExecutor || !config.Includes(location.EnvironmentID, location.PluginID) {
 			return false
 		}
 	}

@@ -1,15 +1,20 @@
 package telemetry
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 // Mirrors codex-utils-string's sanitize_metric_tag_value tests.
@@ -103,10 +108,47 @@ func TestMetricValidationRejectsInvalidComponents(t *testing.T) {
 	if err := validateMetricTagValue("exec_server_client_requests_total"); err != nil {
 		t.Fatalf("valid tag error = %v", err)
 	}
+	if err := validateMetricTagValue("provider:model:rev"); err != nil {
+		t.Fatalf("colon tag value error = %v", err)
+	}
+	if err := validateMetricTagKey("bad:key"); !errors.Is(err, ErrInvalidMetricTag) {
+		t.Fatalf("colon tag key error = %v", err)
+	}
 	for _, value := range []string{"", "bad value"} {
 		if err := validateMetricTagValue(value); err == nil {
 			t.Fatalf("tag value %q was accepted", value)
 		}
+	}
+}
+
+// TestMetricsClientKeepsColonTagValuesDistinctLikeRust mirrors Rust #65782:
+// colons are valid in values, but remain meaningful and are not normalized to
+// underscores. This keeps model identifiers from collapsing into one series.
+func TestMetricsClientKeepsColonTagValuesDistinctLikeRust(t *testing.T) {
+	doer := &recordingHTTPDoer{}
+	client := newTestMetricsClient(t, doer, MetricsClientOptions{})
+	client.Counter("codex.session_started", 1, map[string]string{"model": "provider:model:rev"})
+	client.Counter("codex.session_started", 1, map[string]string{"model": "provider_model_rev"})
+	if err := client.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush() error = %v", err)
+	}
+	requests := doer.snapshot()
+	if len(requests) != 1 {
+		t.Fatalf("requests = %d, want 1", len(requests))
+	}
+	metric := metricsByName(t, requests[0])["codex.session_started"]
+	sum, ok := metric["sum"].(map[string]any)
+	if !ok {
+		t.Fatalf("session metric = %#v, want a sum", metric)
+	}
+	points, _ := sum["dataPoints"].([]any)
+	counts := map[string]string{}
+	for _, raw := range points {
+		point, _ := raw.(map[string]any)
+		counts[attributeMap(point["attributes"])["model"]], _ = point["asInt"].(string)
+	}
+	if len(counts) != 2 || counts["provider:model:rev"] != "1" || counts["provider_model_rev"] != "1" {
+		t.Fatalf("model series = %#v, want two distinct counts", counts)
 	}
 }
 
@@ -130,7 +172,33 @@ func (d *recordingHTTPDoer) Do(request *http.Request) (*http.Response, error) {
 	}
 	payload := map[string]any{}
 	if request.Body != nil {
-		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+		raw, err := io.ReadAll(request.Body)
+		if err != nil {
+			return nil, err
+		}
+		switch request.Header.Get("Content-Encoding") {
+		case OtlpCompressionZstd:
+			decoder, err := zstd.NewReader(bytes.NewReader(raw))
+			if err != nil {
+				return nil, err
+			}
+			raw, err = io.ReadAll(decoder)
+			decoder.Close()
+			if err != nil {
+				return nil, err
+			}
+		case OtlpCompressionGzip:
+			reader, err := gzip.NewReader(bytes.NewReader(raw))
+			if err != nil {
+				return nil, err
+			}
+			raw, err = io.ReadAll(reader)
+			_ = reader.Close()
+			if err != nil {
+				return nil, err
+			}
+		}
+		if err := json.Unmarshal(raw, &payload); err != nil {
 			return nil, err
 		}
 	}

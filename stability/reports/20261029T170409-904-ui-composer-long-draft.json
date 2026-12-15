@@ -1,0 +1,22 @@
+{
+  "name": "ui-composer-long-draft",
+  "started_at": "2026-10-29T17:04:09.9042341+08:00",
+  "ended_at": "2026-10-29T17:04:58.0332972+08:00",
+  "env": {
+    "draft_chars": "8000",
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows"
+  },
+  "metrics": {
+    "ui.long_draft_p99_ms": 17.8662
+  },
+  "checks": [
+    {
+      "name": "ui.long_draft_p99",
+      "passed": true,
+      "detail": "p99=17.866ms budget=50.0ms draft=8000"
+    }
+  ],
+  "passed": true
+}

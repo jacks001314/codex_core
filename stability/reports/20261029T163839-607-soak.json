@@ -1,0 +1,192 @@
+{
+  "name": "soak",
+  "commit": "34fcc28d",
+  "started_at": "2026-10-29T16:38:39.6079595+08:00",
+  "ended_at": "2026-10-29T16:38:56.1195756+08:00",
+  "env": {
+    "duration": "10s",
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows",
+    "settle": "2s",
+    "turns": "5177",
+    "warmup": "2.5s"
+  },
+  "metrics": {
+    "soak.goroutines_final": 6,
+    "soak.heap_peak_bytes": 17349072,
+    "soak.open_fds_final": 216,
+    "soak.rss_peak_bytes": 54452224,
+    "soak.turns": 5177
+  },
+  "samples": [
+    {
+      "at": "2026-10-29T16:38:44.1100064+08:00",
+      "heap_alloc_bytes": 15003912,
+      "heap_inuse_bytes": 18653184,
+      "heap_sys_bytes": 408846336,
+      "heap_objects": 31336,
+      "goroutines": 6,
+      "rss_bytes": 51646464,
+      "rss_known": true,
+      "open_fds": 216,
+      "fds_known": true
+    },
+    {
+      "at": "2026-10-29T16:38:44.1100064+08:00",
+      "heap_alloc_bytes": 15010640,
+      "heap_inuse_bytes": 18653184,
+      "heap_sys_bytes": 408846336,
+      "heap_objects": 31440,
+      "goroutines": 8,
+      "rss_bytes": 51646464,
+      "rss_known": true,
+      "open_fds": 216,
+      "fds_known": true
+    },
+    {
+      "at": "2026-10-29T16:38:45.110306+08:00",
+      "heap_alloc_bytes": 17324296,
+      "heap_inuse_bytes": 21053440,
+      "heap_sys_bytes": 408682496,
+      "heap_objects": 36913,
+      "goroutines": 9,
+      "rss_bytes": 53248000,
+      "rss_known": true,
+      "open_fds": 216,
+      "fds_known": true
+    },
+    {
+      "at": "2026-10-29T16:38:46.1103499+08:00",
+      "heap_alloc_bytes": 13565712,
+      "heap_inuse_bytes": 17907712,
+      "heap_sys_bytes": 408649728,
+      "heap_objects": 26932,
+      "goroutines": 8,
+      "rss_bytes": 53284864,
+      "rss_known": true,
+      "open_fds": 216,
+      "fds_known": true
+    },
+    {
+      "at": "2026-10-29T16:38:47.1103585+08:00",
+      "heap_alloc_bytes": 17349072,
+      "heap_inuse_bytes": 20824064,
+      "heap_sys_bytes": 408485888,
+      "heap_objects": 37749,
+      "goroutines": 5,
+      "rss_bytes": 53526528,
+      "rss_known": true,
+      "open_fds": 214,
+      "fds_known": true
+    },
+    {
+      "at": "2026-10-29T16:38:48.1131312+08:00",
+      "heap_alloc_bytes": 13917312,
+      "heap_inuse_bytes": 18448384,
+      "heap_sys_bytes": 408256512,
+      "heap_objects": 26619,
+      "goroutines": 8,
+      "rss_bytes": 54452224,
+      "rss_known": true,
+      "open_fds": 216,
+      "fds_known": true
+    },
+    {
+      "at": "2026-10-29T16:38:49.1104977+08:00",
+      "heap_alloc_bytes": 11162872,
+      "heap_inuse_bytes": 15458304,
+      "heap_sys_bytes": 408059904,
+      "heap_objects": 19026,
+      "goroutines": 9,
+      "rss_bytes": 54140928,
+      "rss_known": true,
+      "open_fds": 216,
+      "fds_known": true
+    },
+    {
+      "at": "2026-10-29T16:38:50.1102472+08:00",
+      "heap_alloc_bytes": 11517192,
+      "heap_inuse_bytes": 15958016,
+      "heap_sys_bytes": 408190976,
+      "heap_objects": 20420,
+      "goroutines": 5,
+      "rss_bytes": 54038528,
+      "rss_known": true,
+      "open_fds": 214,
+      "fds_known": true
+    },
+    {
+      "at": "2026-10-29T16:38:51.1103934+08:00",
+      "heap_alloc_bytes": 14517728,
+      "heap_inuse_bytes": 19365888,
+      "heap_sys_bytes": 408256512,
+      "heap_objects": 27962,
+      "goroutines": 8,
+      "rss_bytes": 53477376,
+      "rss_known": true,
+      "open_fds": 216,
+      "fds_known": true
+    },
+    {
+      "at": "2026-10-29T16:38:52.1100973+08:00",
+      "heap_alloc_bytes": 14556768,
+      "heap_inuse_bytes": 19021824,
+      "heap_sys_bytes": 408354816,
+      "heap_objects": 28418,
+      "goroutines": 8,
+      "rss_bytes": 53600256,
+      "rss_known": true,
+      "open_fds": 216,
+      "fds_known": true
+    },
+    {
+      "at": "2026-10-29T16:38:53.1103701+08:00",
+      "heap_alloc_bytes": 11314240,
+      "heap_inuse_bytes": 15286272,
+      "heap_sys_bytes": 408387584,
+      "heap_objects": 19670,
+      "goroutines": 8,
+      "rss_bytes": 54284288,
+      "rss_known": true,
+      "open_fds": 216,
+      "fds_known": true
+    },
+    {
+      "at": "2026-10-29T16:38:56.1195756+08:00",
+      "heap_alloc_bytes": 14787192,
+      "heap_inuse_bytes": 18718720,
+      "heap_sys_bytes": 408420352,
+      "heap_objects": 30188,
+      "goroutines": 6,
+      "rss_bytes": 53948416,
+      "rss_known": true,
+      "open_fds": 216,
+      "fds_known": true
+    }
+  ],
+  "checks": [
+    {
+      "name": "soak.rss",
+      "passed": false,
+      "skipped": true,
+      "detail": "window shorter than 60s"
+    },
+    {
+      "name": "soak.goroutines",
+      "passed": true,
+      "detail": "+0 (budget +5)"
+    },
+    {
+      "name": "soak.open_fds",
+      "passed": true,
+      "detail": "+0 (budget +5)"
+    },
+    {
+      "name": "soak.turns",
+      "passed": true,
+      "detail": "turns=5177"
+    }
+  ],
+  "passed": true
+}

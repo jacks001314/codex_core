@@ -1,0 +1,23 @@
+{
+  "name": "ui-frame-render",
+  "commit": "4dc51e5a",
+  "started_at": "2026-10-29T17:13:15.3380322+08:00",
+  "ended_at": "2026-10-29T17:13:16.5067671+08:00",
+  "env": {
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows",
+    "messages": "20000"
+  },
+  "metrics": {
+    "ui.frame_p95_ms": 4.9058
+  },
+  "checks": [
+    {
+      "name": "ui.frame_p95",
+      "passed": true,
+      "detail": "p95=4.906ms budget=16.0ms messages=20000"
+    }
+  ],
+  "passed": true
+}

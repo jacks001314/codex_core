@@ -20,9 +20,15 @@ import (
 
 const DefaultApplyPatchToolName = "apply_patch"
 
-// Rust #50962: apply_patch reports this legacy message when no usable
-// environment exists and `stable_environment_tools` is off.
-const applyPatchUnavailableMessage = "apply_patch is unavailable in this session"
+// applyPatchEnvironmentError is Rust #65434's apply_patch-specific wording for
+// the multi-environment rejection; every other resolution failure keeps the
+// shared message.
+func applyPatchEnvironmentError(err error) string {
+	if errors.Is(err, ErrToolEnvironmentTargetRequired) {
+		return ToolEnvironmentTargetRequiredPatchError
+	}
+	return err.Error()
+}
 
 type ApplyPatchExecutorOptions struct {
 	CWD                  string
@@ -117,6 +123,18 @@ func RegisterApplyPatchHandler(registry *Registry, options *ApplyPatchExecutorOp
 	return registry.Register(NewApplyPatchExecutor(options))
 }
 
+// cloneApplyPatchExecutorOptions copies the turn's patch dependencies so an
+// intercepted exec command can prepare one patch without mutating the
+// executor's shared configuration.
+func cloneApplyPatchExecutorOptions(options *ApplyPatchExecutorOptions) *ApplyPatchExecutorOptions {
+	if options == nil {
+		return nil
+	}
+	clone := *options
+	clone.EnvironmentCheck = cloneUnifiedExecEnvironmentCheck(options.EnvironmentCheck)
+	return &clone
+}
+
 func (e *ApplyPatchExecutor) Spec() Spec {
 	spec := applypatch.CreateFreeformTool(e != nil && e.includeEnvironmentID)
 	name := PlainName(DefaultApplyPatchToolName)
@@ -148,6 +166,11 @@ type preparedApplyPatch struct {
 	localFileSystem   bool
 	deniedPath        string
 }
+
+// applyPatchCWDContextKey overrides the patch working directory for one
+// invocation. An intercepted `exec_command` supplies the resolved `cd` prefix,
+// mirroring Rust's `prepare_parsed_patch(args, &patch_cwd, ..)` (#65077).
+const applyPatchCWDContextKey = "apply_patch_cwd"
 
 // ApplyPatchPreparation is the verified patch request shared by live execution
 // and direct Guardian review. ApprovalRequired reports whether the executor
@@ -194,16 +217,14 @@ func (e *ApplyPatchExecutor) prepareApplyPatch(ctx context.Context, invocation *
 		environmentCheck = e.environmentCheck
 		environmentFileSystems = e.environmentFileSystems
 	}
-	// Rust #20647: the patch resolves to a turn environment and executes on that
-	// environment's filesystem, so a remote selection patches the executor's
-	// files instead of the host process filesystem.
-	resolvedEnvironmentID, err := resolveToolEnvironmentID(environmentCheck, environmentFileSystems, action.EnvironmentID, applyPatchUnavailableMessage)
+	// Rust #20647/#65434: the patch resolves to a turn environment and executes
+	// on that environment's filesystem, so a remote selection patches the
+	// executor's files instead of the host process filesystem. A multi-
+	// environment turn has no default, so an untargeted patch is rejected with
+	// the header hint.
+	fileSystem, resolvedEnvironmentID, err := ResolveToolEnvironmentFileSystem(environmentCheck, environmentFileSystems, action.EnvironmentID, e.cwd())
 	if err != nil {
-		return nil, nil, RespondToModel(err.Error())
-	}
-	fileSystem, err := ResolveToolEnvironmentFileSystem(environmentCheck, environmentFileSystems, action.EnvironmentID, applyPatchUnavailableMessage, e.cwd())
-	if err != nil {
-		return nil, nil, RespondToModel(err.Error())
+		return nil, nil, RespondToModel(applyPatchEnvironmentError(err))
 	}
 	// The patch's working directory is the selected environment's, so the
 	// resolved paths (and the environment-relative requests built from them)
@@ -211,6 +232,9 @@ func (e *ApplyPatchExecutor) prepareApplyPatch(ctx context.Context, invocation *
 	cwd := e.cwd()
 	if resolvedCWD := strings.TrimSpace(fileSystem.CWD()); resolvedCWD != "" {
 		cwd = resolvedCWD
+	}
+	if override := strings.TrimSpace(invocationContextString(invocation, applyPatchCWDContextKey)); override != "" {
+		cwd = override
 	}
 	permissionProfile := e.permissionProfile
 	sandboxPolicy := e.sandboxPolicy
@@ -648,7 +672,7 @@ func (e *ApplyPatchExecutor) PreToolUsePayload(invocation *Invocation) (*PreTool
 		return nil, false
 	}
 	return &PreToolUsePayload{
-		ToolName:  applyPatchHookToolName(),
+		ToolName:  ApplyPatchHookToolName(),
 		ToolInput: map[string]any{"command": command},
 	}, true
 }
@@ -663,7 +687,7 @@ func (e *ApplyPatchExecutor) PostToolUsePayload(invocation *Invocation, output *
 		response = value
 	}
 	return &PostToolUsePayload{
-		ToolName:     applyPatchHookToolName(),
+		ToolName:     ApplyPatchHookToolName(),
 		ToolUseID:    firstNonEmptyString(output.CallID, invocation.CallID),
 		ToolInput:    map[string]any{"command": command},
 		ToolResponse: response,
@@ -689,7 +713,7 @@ func (e *ApplyPatchExecutor) HookEnvironmentIDs(invocation *Invocation) []string
 		environmentCheck = e.environmentCheck
 		environmentFileSystems = e.environmentFileSystems
 	}
-	id, err := resolveToolEnvironmentID(environmentCheck, environmentFileSystems, action.EnvironmentID, applyPatchUnavailableMessage)
+	id, err := resolveToolEnvironmentID(environmentCheck, environmentFileSystems, action.EnvironmentID)
 	if err != nil {
 		return nil
 	}
@@ -772,7 +796,11 @@ func applyPatchUnsupportedPayloadMessage(invocation *Invocation) string {
 	)
 }
 
-func applyPatchHookToolName() *HookToolName {
+// ApplyPatchHookToolName returns the hook identity for file edits performed
+// through apply_patch. The serialized name stays `apply_patch`; `Write` and
+// `Edit` are matcher-only compatibility aliases (Rust
+// `HookToolName::apply_patch`).
+func ApplyPatchHookToolName() *HookToolName {
 	return &HookToolName{Name: DefaultApplyPatchToolName, MatcherAliases: []string{"Write", "Edit"}}
 }
 

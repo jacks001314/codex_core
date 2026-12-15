@@ -1,0 +1,22 @@
+{
+  "name": "ui-resize-storm",
+  "commit": "4dc51e5a",
+  "started_at": "2026-10-29T17:12:08.6042748+08:00",
+  "ended_at": "2026-10-29T17:12:08.6294659+08:00",
+  "env": {
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows"
+  },
+  "metrics": {
+    "ui.resize_count": 40
+  },
+  "checks": [
+    {
+      "name": "ui.resize_storm.stable",
+      "passed": true,
+      "detail": "resizes=40"
+    }
+  ],
+  "passed": true
+}

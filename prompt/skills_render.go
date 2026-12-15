@@ -18,6 +18,7 @@ const (
 	SkillsInstructionsCloseTag   = "</skills_instructions>"
 	SkillsIntroWithAbsolutePaths = "A skill is a set of instructions provided through a `SKILL.md` source. Below is the list of skills that can be used. Each entry includes a name, description, and source locator. `file` locators are on the host filesystem, `executor package` locators are owned by their execution environment, `orchestrator package` locators are opaque package identifiers, and `custom resource` locators use their provider's access mechanism."
 	SkillsIntroWithAliases       = "A skill is a set of local instructions to follow that is stored in a `SKILL.md` file. Below is the list of skills that can be used. Each entry includes a name, description, and a short path that can be expanded into an absolute path using the skill roots table."
+	SkillsIntroWithCompactPaths  = "For `name [r0]` or `plugin:name [r0]`, read `r0/name/SKILL.md`. For `file` entries, use the listed path. Expand each root alias using the skill roots table."
 )
 
 var SkillsHowToUseWithAbsolutePaths = strings.Join([]string{
@@ -92,10 +93,36 @@ type AvailableSkillsRenderOptions struct {
 	// they are removed from the model-visible catalog and from its budget and
 	// fingerprint accounting.
 	OmitDescriptions bool
+	// CompressSkillPaths renders a host skill whose aliased locator is exactly
+	// rN/<canonical-name>/SKILL.md as name [rN] (Rust #65791).
+	CompressSkillPaths bool
+	// PrimaryEnvironment is the turn's primary environment id. Rust
+	// PreparedSkillCatalog::entries_for_render uses it to decide whether a
+	// repository-scoped host skill depends on the primary filesystem grant.
+	PrimaryEnvironment string
+	// GrantedEnvironmentIDs holds the environments whose turn-scoped grants
+	// include a non-empty filesystem profile (Rust
+	// TurnSkillFilesystemGrants::environment_ids). Executor skills inherit a
+	// grant from their own main-prompt environment; repository host skills
+	// inherit one from PrimaryEnvironment.
+	GrantedEnvironmentIDs map[string]struct{}
+}
+
+// grantContext adapts the render options to the per-entry grant decision.
+func (o AvailableSkillsRenderOptions) grantContext() skillGrantContext {
+	return skillGrantContext{
+		primaryEnvironment: o.PrimaryEnvironment,
+		environmentIDs:     o.GrantedEnvironmentIDs,
+	}
 }
 
 type AvailableSkills struct {
-	Body           string
+	Body string
+	// SnapshotBody is the catalog contribution without the surrounding
+	// <skills_instructions> markers. Rust stores this structured body in the
+	// host_skills world-state snapshot and applies the markers only when it
+	// renders the contribution into model context.
+	SnapshotBody   string
 	SkillRootLines []string
 	SkillLines     []string
 	Report         *SkillRenderReport
@@ -108,6 +135,9 @@ type AvailableSkills struct {
 	// OmitDescriptions records the description policy this catalog was
 	// rendered with, so a snapshot can detect a policy change.
 	OmitDescriptions bool
+	// CompactPaths reports that at least one rendered host row uses the
+	// reconstructible root-only form.
+	CompactPaths bool
 }
 
 // SkillCatalogEntryRender is the per-entry comparison metadata retained by an
@@ -127,7 +157,17 @@ type SkillCatalogEntryRender struct {
 	RootValue string
 	// Shown reports whether the row made it into the rendered catalog.
 	Shown bool
+	// Grant records that the row depends on a filesystem grant that this turn
+	// holds (Rust GrantStatus::Active). An empty value means the row is either
+	// ungated or lost its grant.
+	Grant string
+	// CompactPath marks a host row rendered as name [rN].
+	CompactPath bool
 }
+
+// SkillGrantActive is the persisted grant marker for a shown row that depends
+// on an active filesystem grant (Rust GrantStatus::Active, renamed camelCase).
+const SkillGrantActive = "active"
 
 type SkillRenderReport struct {
 	TotalCount                     int
@@ -140,7 +180,9 @@ type SkillRenderReport struct {
 // skillCatalogPolicy is the description policy shared by rendering and budget
 // accounting (Rust #57500 SkillPrompt).
 type skillCatalogPolicy struct {
-	omitDescriptions bool
+	omitDescriptions  bool
+	compressHostPaths bool
+	compactPaths      bool
 }
 
 func (p skillCatalogPolicy) description(description string) string {
@@ -151,16 +193,22 @@ func (p skillCatalogPolicy) description(description string) string {
 }
 
 type skillRenderLine struct {
-	name         string
-	description  string
-	path         string
-	locatorKind  string
-	root         string
-	scope        string
-	rootOrder    int
-	hasRootOrder bool
-	id           string
-	mainPrompt   string
+	name          string
+	canonicalName string
+	description   string
+	path          string
+	locatorKind   string
+	root          string
+	scope         string
+	rootOrder     int
+	hasRootOrder  bool
+	id            string
+	mainPrompt    string
+	// authorityKind and environmentID carry the grant inputs Rust keeps on
+	// SkillCatalogEntry (authority.kind and main_prompt.environment_id()).
+	authorityKind string
+	environmentID string
+	compactPath   bool
 }
 
 type skillAliasPlan struct {
@@ -248,6 +296,7 @@ type skillLineAllocation struct {
 type combinedAvailableSkillsRender struct {
 	hostSkillLines     []string
 	hostSkillRootLines []string
+	hostCompactPaths   bool
 	hostReport         *SkillRenderReport
 	executorSkillLines []string
 	executorReport     *SkillRenderReport
@@ -294,7 +343,7 @@ func RenderAvailableSkillsWithOptions(skills []InstructionsSkillMetadata, option
 	if strings.TrimSpace(options.AliasScope) == "" {
 		resetSkillAliasScope("")
 	}
-	policy := skillCatalogPolicy{omitDescriptions: options.OmitDescriptions}
+	policy := skillCatalogPolicy{omitDescriptions: options.OmitDescriptions, compressHostPaths: options.CompressSkillPaths}
 	lines := orderedSkillRenderLinesWithPolicy(skills, policy)
 	if len(lines) == 0 {
 		return nil
@@ -303,16 +352,20 @@ func RenderAvailableSkillsWithOptions(skills []InstructionsSkillMetadata, option
 	if budget.Limit <= 0 {
 		budget = SkillMetadataBudget{Kind: SkillMetadataBudgetCharacters, Limit: DefaultSkillMetadataCharBudget}
 	}
-	selected := renderBestSkillCatalogForScope(lines, budget, options.AliasScope, policy)
+	selected := renderBestSkillCatalogForScope(lines, budget, options.AliasScope, policy, options.grantContext())
 	warning := skillRenderWarningWithPolicy(selected.report, budget, false)
+	renderPolicy := policy
+	renderPolicy.compactPaths = selected.compactPaths
 	return &AvailableSkills{
-		Body:             renderAvailableSkillsBodyWithPolicy(selected.rootLines, selected.skillLines, options.IncludeUsageInstructions, policy),
+		Body:             renderAvailableSkillsBodyWithPolicy(selected.rootLines, selected.skillLines, options.IncludeUsageInstructions, renderPolicy),
+		SnapshotBody:     renderAvailableSkillsSnapshotBodyWithPolicy(selected.rootLines, selected.skillLines, options.IncludeUsageInstructions, renderPolicy),
 		SkillRootLines:   selected.rootLines,
 		SkillLines:       selected.skillLines,
 		Report:           selected.report,
 		WarningMessage:   warning,
 		Entries:          selected.entries,
 		OmitDescriptions: policy.omitDescriptions,
+		CompactPaths:     selected.compactPaths,
 	}
 }
 
@@ -336,10 +389,11 @@ func RenderExtensionAvailableSkillsWithOptions(skills []InstructionsSkillMetadat
 	warning := skillRenderWarningWithPolicy(report, budget, false)
 	return &AvailableSkills{
 		Body:             renderAvailableSkillsBodyWithPolicy(nil, skillLines, options.IncludeUsageInstructions, policy),
+		SnapshotBody:     renderAvailableSkillsSnapshotBodyWithPolicy(nil, skillLines, options.IncludeUsageInstructions, policy),
 		SkillLines:       skillLines,
 		Report:           report,
 		WarningMessage:   warning,
-		Entries:          skillCatalogEntriesForRender(lines, lines, allocations, nil, policy),
+		Entries:          skillCatalogEntriesForRender(lines, lines, allocations, nil, policy, options.grantContext()),
 		OmitDescriptions: policy.omitDescriptions,
 	}
 }
@@ -351,7 +405,7 @@ func RenderCombinedAvailableSkills(hostSkills []InstructionsSkillMetadata, execu
 	if strings.TrimSpace(options.AliasScope) == "" {
 		resetSkillAliasScope("")
 	}
-	policy := skillCatalogPolicy{omitDescriptions: options.OmitDescriptions}
+	policy := skillCatalogPolicy{omitDescriptions: options.OmitDescriptions, compressHostPaths: options.CompressSkillPaths}
 	hostLines := orderedSkillRenderLinesWithPolicy(hostSkills, policy)
 	// Rust #49127 (ext/skills/src/render_dedup.rs): the executor alias plan is
 	// built from the full visible executor inventory before duplicates are
@@ -366,16 +420,20 @@ func RenderCombinedAvailableSkills(hostSkills []InstructionsSkillMetadata, execu
 		return RenderAvailableSkillsWithOptions(hostSkills, options), RenderExtensionAvailableSkillsWithOptions(executorSkills, options)
 	}
 
-	absolute := renderCombinedSkillCatalog(hostLines, executorLines, budget, nil, nil, policy)
+	grants := options.grantContext()
+	absolute := renderCombinedSkillCatalog(hostLines, executorLines, budget, nil, nil, policy, grants)
 	selected := absolute
 	// Rust #41011: evaluate aliased catalogs regardless of budget pressure and
 	// select them when they preserve inclusion/description while reducing size.
-	if plan, ok := buildSkillAliasPlanForScope(hostLines, budget, options.AliasScope); ok && plan.tableCost < budget.Limit {
-		adjustedBudget := budget
-		adjustedBudget.Limit -= plan.tableCost
-		aliased := renderCombinedSkillCatalog(hostLines, executorLines, adjustedBudget, plan, nil, policy)
-		if combinedSkillsRenderIsBetterWithPolicy(aliased, absolute, budget, policy) {
-			selected = aliased
+	if plan, ok := buildSkillAliasPlanForScope(hostLines, budget, options.AliasScope); ok {
+		tableCost := skillAliasPlanCostForPolicy(hostLines, plan, budget, policy)
+		if tableCost < budget.Limit {
+			adjustedBudget := budget
+			adjustedBudget.Limit -= tableCost
+			aliased := renderCombinedSkillCatalog(hostLines, executorLines, adjustedBudget, plan, nil, policy, grants)
+			if combinedSkillsRenderIsBetterWithPolicy(aliased, absolute, budget, policy) {
+				selected = aliased
+			}
 		}
 	}
 	// Rust ce22ea9712: executor locators are compacted with provider-specific
@@ -383,7 +441,7 @@ func RenderCombinedAvailableSkills(hostSkills []InstructionsSkillMetadata, execu
 	if plan, ok := buildExtensionAliasPlanForScope(fullExecutorLines, budget, options.AliasScope); ok && plan.tableCost < budget.Limit {
 		adjustedBudget := budget
 		adjustedBudget.Limit -= plan.tableCost
-		aliased := renderCombinedSkillCatalog(hostLines, executorLines, adjustedBudget, nil, plan, policy)
+		aliased := renderCombinedSkillCatalog(hostLines, executorLines, adjustedBudget, nil, plan, policy, grants)
 		if combinedSkillsRenderIsBetterWithPolicy(aliased, selected, budget, policy) {
 			selected = aliased
 		}
@@ -391,16 +449,21 @@ func RenderCombinedAvailableSkills(hostSkills []InstructionsSkillMetadata, execu
 
 	hostWarning := skillRenderWarningWithPolicy(selected.hostReport, budget, false)
 	executorWarning := skillRenderWarningWithPolicy(selected.executorReport, budget, false)
+	hostPolicy := policy
+	hostPolicy.compactPaths = selected.hostCompactPaths
 	return &AvailableSkills{
-			Body:             renderAvailableSkillsBodyWithPolicy(selected.hostSkillRootLines, selected.hostSkillLines, options.IncludeUsageInstructions, policy),
+			Body:             renderAvailableSkillsBodyWithPolicy(selected.hostSkillRootLines, selected.hostSkillLines, options.IncludeUsageInstructions, hostPolicy),
+			SnapshotBody:     renderAvailableSkillsSnapshotBodyWithPolicy(selected.hostSkillRootLines, selected.hostSkillLines, options.IncludeUsageInstructions, hostPolicy),
 			SkillRootLines:   selected.hostSkillRootLines,
 			SkillLines:       selected.hostSkillLines,
 			Report:           selected.hostReport,
 			WarningMessage:   hostWarning,
 			Entries:          selected.hostEntries,
 			OmitDescriptions: policy.omitDescriptions,
+			CompactPaths:     selected.hostCompactPaths,
 		}, &AvailableSkills{
 			Body:             renderAvailableSkillsBodyWithPolicy(nil, selected.executorSkillLines, options.IncludeUsageInstructions, policy),
+			SnapshotBody:     renderAvailableSkillsSnapshotBodyWithPolicy(nil, selected.executorSkillLines, options.IncludeUsageInstructions, policy),
 			SkillLines:       selected.executorSkillLines,
 			Report:           selected.executorReport,
 			WarningMessage:   executorWarning,
@@ -541,12 +604,15 @@ func extensionSkillRenderLinesWithPolicy(skills []InstructionsSkillMetadata, pol
 			locatorKind = "file"
 		}
 		lines = append(lines, skillRenderLine{
-			name:        skill.Name,
-			description: policy.description(truncateSkillDescription(skill.Description)),
-			path:        skillRenderLocator(skill),
-			locatorKind: locatorKind,
-			id:          skillCatalogEntryID(skill),
-			mainPrompt:  firstNonEmptyString(skill.LocatorPath, skill.Path),
+			name:          firstNonEmptyString(skill.PromptName, skill.Name),
+			canonicalName: skill.Name,
+			description:   policy.description(truncateSkillDescription(skill.Description)),
+			path:          skillRenderLocator(skill),
+			locatorKind:   locatorKind,
+			id:            skillCatalogEntryID(skill),
+			mainPrompt:    firstNonEmptyString(skill.LocatorPath, skill.Path),
+			authorityKind: skill.AuthorityKind,
+			environmentID: skill.EnvironmentID,
 		})
 	}
 	return lines
@@ -606,16 +672,19 @@ func orderedSkillRenderLinesWithPolicy(skills []InstructionsSkillMetadata, polic
 			locatorKind = "file"
 		}
 		lines = append(lines, skillRenderLine{
-			name:         skill.Name,
-			description:  policy.description(truncateSkillDescription(skill.Description)),
-			path:         skillRenderLocator(skill),
-			locatorKind:  locatorKind,
-			root:         cleanSkillAliasRoot(skill.Root),
-			scope:        skill.Scope,
-			rootOrder:    skill.RootOrder,
-			hasRootOrder: skill.HasRootOrder,
-			id:           skillCatalogEntryID(skill),
-			mainPrompt:   firstNonEmptyString(skill.LocatorPath, skill.Path),
+			name:          firstNonEmptyString(skill.PromptName, skill.Name),
+			canonicalName: skill.Name,
+			description:   policy.description(truncateSkillDescription(skill.Description)),
+			path:          skillRenderLocator(skill),
+			locatorKind:   locatorKind,
+			root:          cleanSkillAliasRoot(skill.Root),
+			scope:         skill.Scope,
+			rootOrder:     skill.RootOrder,
+			hasRootOrder:  skill.HasRootOrder,
+			id:            skillCatalogEntryID(skill),
+			mainPrompt:    firstNonEmptyString(skill.LocatorPath, skill.Path),
+			authorityKind: skill.AuthorityKind,
+			environmentID: skill.EnvironmentID,
 		})
 	}
 	sort.SliceStable(lines, func(i int, j int) bool {
@@ -635,7 +704,7 @@ func renderBestSkillLines(lines []skillRenderLine, budget SkillMetadataBudget) (
 }
 
 func renderBestSkillLinesForScope(lines []skillRenderLine, budget SkillMetadataBudget, scope string) ([]string, *SkillRenderReport, []string) {
-	selected := renderBestSkillCatalogForScope(lines, budget, scope, skillCatalogPolicy{})
+	selected := renderBestSkillCatalogForScope(lines, budget, scope, skillCatalogPolicy{}, skillGrantContext{})
 	return selected.skillLines, selected.report, selected.rootLines
 }
 
@@ -730,16 +799,16 @@ func renderCombinedSkillCatalogWithRootLines(hostLines []skillRenderLine, execut
 		hostReport:         hostReport,
 		executorSkillLines: executorRendered,
 		executorReport:     executorReport,
-		hostEntries:        skillCatalogEntriesForRender(hostLines, hostLines, allocations[len(executorLines):], nil, skillCatalogPolicy{}),
-		executorEntries:    skillCatalogEntriesForRender(executorLines, executorLines, allocations[:len(executorLines)], nil, skillCatalogPolicy{}),
+		hostEntries:        skillCatalogEntriesForRender(hostLines, hostLines, allocations[len(executorLines):], nil, skillCatalogPolicy{}, skillGrantContext{}),
+		executorEntries:    skillCatalogEntriesForRender(executorLines, executorLines, allocations[:len(executorLines)], nil, skillCatalogPolicy{}, skillGrantContext{}),
 	}
 }
 
 // renderCombinedSkillCatalog renders both catalogs under one budget, applying
 // the alias plans inside so per-entry comparison metadata sees the original
 // locator for each row (Rust #57262 PreparedSkillCatalog::entries_for_render).
-func renderCombinedSkillCatalog(hostLines []skillRenderLine, executorLines []skillRenderLine, budget SkillMetadataBudget, hostPlan *skillAliasPlan, executorPlan *skillAliasPlan, policy skillCatalogPolicy) *combinedAvailableSkillsRender {
-	hostApplied := applySkillAliases(hostLines, hostPlan)
+func renderCombinedSkillCatalog(hostLines []skillRenderLine, executorLines []skillRenderLine, budget SkillMetadataBudget, hostPlan *skillAliasPlan, executorPlan *skillAliasPlan, policy skillCatalogPolicy, grants skillGrantContext) *combinedAvailableSkillsRender {
+	hostApplied := applySkillAliasesWithPolicy(hostLines, hostPlan, policy)
 	executorApplied := applySkillAliases(executorLines, executorPlan)
 	allLines := append(append([]skillRenderLine(nil), executorApplied...), hostApplied...)
 	allocations := allocateSkillLines(allLines, budget)
@@ -756,11 +825,12 @@ func renderCombinedSkillCatalog(hostLines []skillRenderLine, executorLines []ski
 	return &combinedAvailableSkillsRender{
 		hostSkillLines:     hostRendered,
 		hostSkillRootLines: hostRootLines,
+		hostCompactPaths:   skillRenderLinesHaveCompactPaths(hostApplied),
 		hostReport:         hostReport,
 		executorSkillLines: executorRendered,
 		executorReport:     executorReport,
-		hostEntries:        skillCatalogEntriesForRender(hostLines, hostApplied, allocations[len(executorApplied):], hostPlan, policy),
-		executorEntries:    skillCatalogEntriesForRender(executorLines, executorApplied, allocations[:len(executorApplied)], executorPlan, policy),
+		hostEntries:        skillCatalogEntriesForRender(hostLines, hostApplied, allocations[len(executorApplied):], hostPlan, policy, grants),
+		executorEntries:    skillCatalogEntriesForRender(executorLines, executorApplied, allocations[:len(executorApplied)], executorPlan, policy, grants),
 	}
 }
 
@@ -838,6 +908,7 @@ func combinedSkillsCost(rendered *combinedAvailableSkillsRender, budget SkillMet
 }
 
 func combinedSkillsCostWithPolicy(rendered *combinedAvailableSkillsRender, budget SkillMetadataBudget, policy skillCatalogPolicy) int {
+	policy.compactPaths = rendered.hostCompactPaths
 	return availableSkillsCostWithPolicy(budget, rendered.hostSkillRootLines, rendered.hostSkillLines, policy) + linesCost(budget, rendered.executorSkillLines)
 }
 
@@ -1023,11 +1094,16 @@ func extensionSkillAliasRoot(path string) string {
 }
 
 func applySkillAliases(lines []skillRenderLine, plan *skillAliasPlan) []skillRenderLine {
+	return applySkillAliasesWithPolicy(lines, plan, skillCatalogPolicy{})
+}
+
+func applySkillAliasesWithPolicy(lines []skillRenderLine, plan *skillAliasPlan, policy skillCatalogPolicy) []skillRenderLine {
 	if plan == nil {
 		return lines
 	}
 	out := make([]skillRenderLine, 0, len(lines))
 	for _, line := range lines {
+		originalPath := line.path
 		if aliasRoot := plan.aliasRootByPath[line.path]; aliasRoot != "" {
 			if alias := plan.rootAliases[aliasRoot]; alias != "" {
 				if relative, ok := extensionSkillPathRelativeToRoot(line.path, aliasRoot); ok {
@@ -1035,9 +1111,56 @@ func applySkillAliases(lines []skillRenderLine, plan *skillAliasPlan) []skillRen
 				}
 			}
 		}
+		if policy.compressHostPaths && line.path != originalPath {
+			if root, ok := compactSkillRoot(line.canonicalName, line.path); ok {
+				line.path = root
+				line.compactPath = true
+			}
+		}
 		out = append(out, line)
 	}
 	return out
+}
+
+// compactSkillRoot returns the root alias only when the aliased locator can be
+// reconstructed exactly from the canonical skill name (Rust #65791
+// host_aliases::compact_root).
+func compactSkillRoot(name string, alias string) (string, bool) {
+	root, relative, ok := strings.Cut(alias, "/")
+	if !ok {
+		return "", false
+	}
+	folder, ok := strings.CutSuffix(relative, "/SKILL.md")
+	if !ok {
+		return "", false
+	}
+	leaf := name
+	if strings.Contains(name, ":") {
+		plugin, suffix, found := strings.Cut(name, ":")
+		if !found || plugin == "" || strings.Contains(suffix, ":") {
+			return "", false
+		}
+		leaf = suffix
+	}
+	if leaf == "" || leaf == "." || leaf == ".." || strings.ContainsAny(leaf, "/\\") || folder != leaf {
+		return "", false
+	}
+	return root, true
+}
+
+func skillRenderLinesHaveCompactPaths(lines []skillRenderLine) bool {
+	for _, line := range lines {
+		if line.compactPath {
+			return true
+		}
+	}
+	return false
+}
+
+func skillAliasPlanCostForPolicy(lines []skillRenderLine, plan *skillAliasPlan, budget SkillMetadataBudget, policy skillCatalogPolicy) int {
+	applied := applySkillAliasesWithPolicy(lines, plan, policy)
+	policy.compactPaths = skillRenderLinesHaveCompactPaths(applied)
+	return aliasedMetadataOverheadCostWithPolicy(budget, plan.rootLines, policy)
 }
 
 // extensionSkillPathRelativeToRoot computes the path relative to an extension
@@ -1129,7 +1252,11 @@ func renderAvailableSkillsBudgetBodyWithPolicy(skillRootLines []string, skillLin
 	if len(skillRootLines) == 0 {
 		lines = append(lines, skillCatalogIntro(SkillsIntroWithAbsolutePaths, policy))
 	} else {
-		lines = append(lines, skillCatalogIntro(SkillsIntroWithAliases, policy))
+		intro := SkillsIntroWithAliases
+		if policy.compactPaths {
+			intro = SkillsIntroWithCompactPaths
+		}
+		lines = append(lines, skillCatalogIntro(intro, policy))
 		lines = append(lines, "### Skill roots")
 		lines = append(lines, skillRootLines...)
 	}
@@ -1172,10 +1299,18 @@ func renderAvailableSkillsBody(skillRootLines []string, skillLines []string, inc
 }
 
 func renderAvailableSkillsBodyWithPolicy(skillRootLines []string, skillLines []string, includeUsageInstructions bool, policy skillCatalogPolicy) string {
+	body := renderAvailableSkillsSnapshotBodyWithPolicy(skillRootLines, skillLines, includeUsageInstructions, policy)
+	return "\n" + SkillsInstructionsOpenTag + body + SkillsInstructionsCloseTag + "\n"
+}
+
+func renderAvailableSkillsSnapshotBodyWithPolicy(skillRootLines []string, skillLines []string, includeUsageInstructions bool, policy skillCatalogPolicy) string {
 	intro := SkillsIntroWithAbsolutePaths
 	howToUse := SkillsHowToUseWithAbsolutePaths
 	if len(skillRootLines) > 0 {
 		intro = SkillsIntroWithAliases
+		if policy.compactPaths {
+			intro = SkillsIntroWithCompactPaths
+		}
 		howToUse = SkillsHowToUseWithAliases
 	}
 	intro = skillCatalogIntro(intro, policy)
@@ -1185,9 +1320,7 @@ func renderAvailableSkillsBodyWithPolicy(skillRootLines []string, skillLines []s
 
 	var builder strings.Builder
 	builder.WriteString("\n")
-	builder.WriteString(SkillsInstructionsOpenTag)
-	builder.WriteString("\n")
-	builder.WriteString("\n## Skills\n")
+	builder.WriteString("## Skills\n")
 	builder.WriteString(intro)
 	builder.WriteString("\n")
 	if len(skillRootLines) > 0 {
@@ -1204,8 +1337,6 @@ func renderAvailableSkillsBodyWithPolicy(skillRootLines []string, skillLines []s
 		builder.WriteString("\n### How to use skills\n")
 		builder.WriteString(howToUse)
 	}
-	builder.WriteString("\n")
-	builder.WriteString(SkillsInstructionsCloseTag)
 	builder.WriteString("\n")
 	return builder.String()
 }
@@ -1380,6 +1511,12 @@ func (l skillRenderLine) renderWithDescription(description string) string {
 	path := l.path
 	if path == "" {
 		path = filepath.ToSlash(filepath.Join("skills", l.name, SkillDescriptionTruncatedSuffix))
+	}
+	if l.compactPath {
+		if description == "" {
+			return fmt.Sprintf("- %s [%s]", l.name, path)
+		}
+		return fmt.Sprintf("- %s [%s]: %s", l.name, path, description)
 	}
 	locatorKind := strings.TrimSpace(l.locatorKind)
 	if locatorKind == "" {

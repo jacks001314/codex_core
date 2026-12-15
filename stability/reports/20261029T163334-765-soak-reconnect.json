@@ -1,0 +1,36 @@
+{
+  "name": "soak-reconnect",
+  "started_at": "2026-10-29T16:33:34.7650541+08:00",
+  "ended_at": "2026-10-29T16:33:38.9927513+08:00",
+  "env": {
+    "abandoned": "40",
+    "baseline_goroutines": "6",
+    "cycles": "40",
+    "final_goroutines": "3",
+    "go_version": "go1.26.5",
+    "goarch": "amd64",
+    "goos": "windows"
+  },
+  "metrics": {
+    "soak.reconnect.goroutines_delta": -3,
+    "soak.reconnect.open_fds_delta": 10
+  },
+  "checks": [
+    {
+      "name": "soak.reconnect.all_abandoned",
+      "passed": true,
+      "detail": "abandoned=40 cycles=40"
+    },
+    {
+      "name": "soak.reconnect.goroutines",
+      "passed": true,
+      "detail": "-3 (budget +5)"
+    },
+    {
+      "name": "soak.reconnect.open_fds",
+      "passed": false,
+      "detail": "+10 (budget +5)"
+    }
+  ],
+  "passed": false
+}

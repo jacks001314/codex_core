@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 
+	"codex_core/retainedctx"
 	"codex_core/session"
 	"codex_core/utils"
 )
@@ -38,6 +40,8 @@ func ItemFromSessionItem(item *session.Item) *Item {
 				Type:     item.Content[i].Type,
 				Text:     item.Content[i].Text,
 				ImageURL: item.Content[i].ImageURL,
+				FileID:   item.Content[i].FileID,
+				AudioURL: item.Content[i].AudioURL,
 				Detail:   cloneStringPtr(item.Content[i].Detail),
 			}
 		}
@@ -51,6 +55,7 @@ func AppendSessionItems(recorder *Recorder, items []session.Item, now time.Time)
 	}
 	for i := range items {
 		if recorder.IsPaginated() {
+			var deferredModelResponse *Line
 			// Additional-context tool outputs keep their ResponseItem shape and
 			// provenance instead of being rewritten as DynamicToolCall items.
 			if payload, metadata, ok := additionalContextToolOutputRolloutItem(&items[i]); ok {
@@ -102,6 +107,56 @@ func AppendSessionItems(recorder *Recorder, items []session.Item, now time.Time)
 				}
 				continue
 			}
+			// Developer messages have no paginated TurnItem variant; keep the
+			// ResponseItem role so side-chat checkpoints stay discoverable.
+			if payload, metadata, ok := developerMessageRolloutItem(&items[i]); ok {
+				createdAt := itemTime(items[i].CreatedAt, now)
+				line := Line{
+					Type:         "response_item",
+					Timestamp:    createdAt.UTC().Format(time.RFC3339Nano),
+					Item:         payload,
+					ItemMetadata: metadata,
+					ItemID:       items[i].ID,
+					TurnID:       sessionItemTurnID(&items[i], i),
+				}
+				if err := recorder.AppendLine(line); err != nil {
+					return fmt.Errorf("append paginated developer item %d (%s): %w", i, items[i].ID, err)
+				}
+				continue
+			}
+			// Rust persists every model-visible item as its own `response_item`
+			// line and rebuilds ContextManager from those lines alone; TurnItems
+			// are display-only `EventMsg` lines that replay ignores. Go keeps a
+			// single item list, so the paginated writer emits both streams:
+			// without the response item a Rust session (or a Go replay that
+			// trusts the record) has no conversation to restore.
+			if payload, ok := modelVisibleResponseItemRolloutPayload(&items[i]); ok {
+				createdAt := itemTime(items[i].CreatedAt, now)
+				line := Line{
+					Type:         "response_item",
+					Timestamp:    createdAt.UTC().Format(time.RFC3339Nano),
+					Item:         payload,
+					ItemMetadata: responseItemHarnessMetadata(&items[i]),
+					ItemID:       items[i].ID,
+					TurnID:       sessionItemTurnID(&items[i], i),
+				}
+				if (assistantMessageSessionItem(&items[i]) || reasoningSessionItem(&items[i])) && !responseOnlySessionItem(&items[i]) {
+					// Rust records the display-facing AgentMessage or Reasoning
+					// completion before committing the same item to model-visible
+					// history.
+					deferredModelResponse = &line
+				} else if err := recorder.AppendLine(line); err != nil {
+					return fmt.Errorf("append paginated response item %d (%s/%s): %w", i, items[i].Type, items[i].ID, err)
+				}
+			}
+			if responseOnlySessionItem(&items[i]) {
+				if deferredModelResponse != nil {
+					if err := recorder.AppendLine(*deferredModelResponse); err != nil {
+						return fmt.Errorf("append paginated response item %d (%s/%s): %w", i, items[i].Type, items[i].ID, err)
+					}
+				}
+				continue
+			}
 			raw, turnID, err := CoreTurnItemJSONFromSessionItem(&items[i])
 			if err != nil {
 				return fmt.Errorf("encode paginated session item %d (%s/%s): %w", i, items[i].Type, items[i].ID, err)
@@ -126,8 +181,10 @@ func AppendSessionItems(recorder *Recorder, items []session.Item, now time.Time)
 			if err := recorder.AppendItemCompleted(raw, turnID, startedAt, completedAt); err != nil {
 				return fmt.Errorf("append paginated completed item %d (%s/%s): %w", i, items[i].Type, items[i].ID, err)
 			}
-			if err := appendModelSearchCheckpoint(recorder, &items[i], now); err != nil {
-				return fmt.Errorf("append paginated model-search checkpoint %d (%s): %w", i, items[i].ID, err)
+			if deferredModelResponse != nil {
+				if err := recorder.AppendLine(*deferredModelResponse); err != nil {
+					return fmt.Errorf("append paginated response item %d (%s/%s): %w", i, items[i].Type, items[i].ID, err)
+				}
 			}
 			continue
 		}
@@ -146,11 +203,97 @@ func AppendSessionItems(recorder *Recorder, items []session.Item, now time.Time)
 		if err := recorder.AppendLine(*line); err != nil {
 			return err
 		}
-		if err := appendModelSearchCheckpoint(recorder, &items[i], now); err != nil {
-			return fmt.Errorf("append legacy model-search checkpoint %d (%s): %w", i, items[i].ID, err)
-		}
 	}
 	return nil
+}
+
+func assistantMessageSessionItem(item *session.Item) bool {
+	if item == nil {
+		return false
+	}
+	role := strings.ToLower(strings.TrimSpace(item.Role))
+	itemType := strings.ToLower(strings.TrimSpace(item.Type))
+	return itemType == "agent_message" || itemType == "assistant_message" ||
+		(role == "assistant" && (itemType == "" || itemType == "message"))
+}
+
+func reasoningSessionItem(item *session.Item) bool {
+	return item != nil && strings.EqualFold(strings.TrimSpace(item.Type), "reasoning")
+}
+
+func responseOnlySessionItem(item *session.Item) bool {
+	if item == nil || item.Metadata == nil {
+		return false
+	}
+	value, _ := item.Metadata["responseOnly"].(bool)
+	return value
+}
+
+// modelVisibleResponseItemRolloutPayload renders the Responses API payload of a
+// session item that belongs to the model-visible conversation. Rust persists
+// exactly the ResponseItem it appends to ContextManager
+// (`record_conversation_items` -> `RolloutItem::ResponseItem`), so the writer
+// derives the recorded payload from the same request builder that replays it.
+// Display-only TurnItems (commandExecution, plan, mcpToolCall, ...) and items
+// the request builder drops produce no response item.
+func modelVisibleResponseItemRolloutPayload(item *session.Item) (json.RawMessage, bool) {
+	if item == nil || !session.ModelVisibleHistoryItem(item) {
+		return nil, false
+	}
+	payload := session.InputItemFromItem(item, nil)
+	if payload == nil {
+		return nil, false
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, false
+	}
+	if len(bytes.TrimSpace(raw)) == 0 || string(bytes.TrimSpace(raw)) == "null" {
+		return nil, false
+	}
+	return raw, true
+}
+
+// responseItemHarnessMetadata returns the harness sidecar Rust persists beside a
+// recorded response item (`RolloutLine.metadata`, a `CodexHarnessMetadata`).
+// Go keeps the same JSON on the session item's Data, so a resumed rollout keeps
+// the originating truncation budget, retention decision, and history sequence.
+// Rust's `producer_bounded_tool_audio` is a transient field that is never
+// serialized; it is dropped here for the same reason.
+func responseItemHarnessMetadata(item *session.Item) json.RawMessage {
+	if item == nil || item.Data == nil {
+		return nil
+	}
+	value, ok := item.Data["harness_metadata"]
+	if !ok || value == nil {
+		return nil
+	}
+	var raw json.RawMessage
+	switch typed := value.(type) {
+	case json.RawMessage:
+		raw = append(json.RawMessage(nil), typed...)
+	case []byte:
+		raw = append(json.RawMessage(nil), typed...)
+	default:
+		encoded, err := json.Marshal(typed)
+		if err != nil {
+			return nil
+		}
+		raw = encoded
+	}
+	var object map[string]any
+	if err := json.Unmarshal(raw, &object); err != nil || len(object) == 0 {
+		return nil
+	}
+	delete(object, "producer_bounded_tool_audio")
+	if len(object) == 0 {
+		return nil
+	}
+	encoded, err := json.Marshal(object)
+	if err != nil {
+		return nil
+	}
+	return encoded
 }
 
 // AppendSessionItemEvent persists the legacy event mirror consumed by Rust's
@@ -316,13 +459,15 @@ func EnsureRustCompatibleSessionHistory(path string, record *session.Record) (bo
 			if currentTurnID != "" {
 				startedAt := createdAt
 				rootTurnID := ""
-				if snapshot, ok := snapshots[currentTurnID]; ok && snapshot.StartedAt != nil {
-					startedAt = time.Unix(*snapshot.StartedAt, 0).UTC()
-				}
+				clientTurnID := ""
 				if snapshot, ok := snapshots[currentTurnID]; ok {
+					if snapshot.StartedAt != nil {
+						startedAt = time.Unix(*snapshot.StartedAt, 0).UTC()
+					}
 					rootTurnID = strings.TrimSpace(snapshot.RootTurnID)
+					clientTurnID = strings.TrimSpace(snapshot.ClientTurnID)
 				}
-				if err := recorder.AppendTurnStartedWithRoot(rootTurnID, currentTurnID, startedAt); err != nil {
+				if err := recorder.AppendTurnStartedWithRootAndClientTurnID(rootTurnID, currentTurnID, clientTurnID, startedAt); err != nil {
 					return false, err
 				}
 			}
@@ -381,13 +526,13 @@ func appendReplayedTurnTerminal(recorder *Recorder, turnID string, snapshot sess
 				reason = message
 			}
 		}
-		return recorder.AppendTurnAbortedWithRootAndError(snapshot.RootTurnID, turnID, reason, turnError, completedAt, durationMS)
+		return recorder.AppendTurnAbortedWithRootAndClientTurnIDAndError(snapshot.RootTurnID, turnID, snapshot.ClientTurnID, reason, turnError, completedAt, durationMS)
 	case "failed", "error":
 		if err := recorder.AppendTurnError(snapshot.ErrorMessage, completedAt); err != nil {
 			return err
 		}
 	}
-	return recorder.AppendTurnCompleteWithRoot(snapshot.RootTurnID, turnID, completedAt, durationMS)
+	return recorder.AppendTurnCompleteWithRootAndClientTurnID(snapshot.RootTurnID, turnID, snapshot.ClientTurnID, completedAt, durationMS)
 }
 
 func coreTurnItemIsInProgress(raw json.RawMessage) bool {
@@ -404,28 +549,47 @@ func coreTurnItemIsInProgress(raw json.RawMessage) bool {
 // FirstSessionMeta reads the immutable session header used to resolve
 // paginated rollout lineage. Later session_meta records are metadata updates.
 func FirstSessionMeta(path string) (*SessionMeta, error) {
-	lines, _, err := Load(path)
+	// Rust #64651 reads only the selected rollout's header: the reader stops at
+	// the first metadata record, so the rest of the history - including invalid
+	// bytes written after a valid header - never has to parse.
+	lineReader, err := OpenRolloutLineReader(path)
 	if err != nil {
 		return nil, err
 	}
-	for i := range lines {
-		if lines[i].Type == "session_meta" {
+	defer func() { _ = lineReader.Close() }()
+	for {
+		raw, readErr := lineReader.ReadLine()
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return nil, readErr
+		}
+		raw = bytes.TrimRight(raw, "\r\n")
+		if len(bytes.TrimSpace(raw)) == 0 {
+			continue
+		}
+		var line Line
+		if err := unmarshalLine(raw, &line); err != nil {
+			continue
+		}
+		if line.Type == "session_meta" {
 			var payload struct {
 				HistoryMode string `json:"history_mode"`
 			}
-			if len(lines[i].Payload) > 0 && json.Unmarshal(lines[i].Payload, &payload) == nil {
+			if len(line.Payload) > 0 && json.Unmarshal(line.Payload, &payload) == nil {
 				if err := validateThreadHistoryMode(payload.HistoryMode); err != nil {
 					return nil, &metadataReadError{Reason: "invalid_history_mode", Err: err}
 				}
 			}
 		}
-		if lines[i].Meta != nil {
-			meta := *lines[i].Meta
-			meta.HistoryBase = cloneHistoryPosition(lines[i].Meta.HistoryBase)
-			meta.SubagentHistoryStartOrdinal = cloneUint64Ptr(lines[i].Meta.SubagentHistoryStartOrdinal)
+		if line.Meta != nil {
+			meta := *line.Meta
+			meta.HistoryBase = cloneHistoryPosition(line.Meta.HistoryBase)
+			meta.SubagentHistoryStartOrdinal = cloneUint64Ptr(line.Meta.SubagentHistoryStartOrdinal)
 			return &meta, nil
 		}
-		if lines[i].Type == "item" || lines[i].Type == "inter_agent_communication" {
+		if line.Type == "item" || line.Type == "inter_agent_communication" {
 			return nil, &metadataReadError{
 				Reason: "response_before_metadata",
 				Err:    fmt.Errorf("rollout at %s does not start with session metadata", path),
@@ -678,6 +842,9 @@ type ThreadSettingsSnapshot struct {
 	ApprovalsReviewer       string
 	PermissionProfile       json.RawMessage
 	ActivePermissionProfile json.RawMessage
+	// GuardianRetention is the recorder policy the thread persisted (Rust
+	// #62827). nil when the snapshot predates the field or used Fixed mode.
+	GuardianRetention *retainedctx.GuardianRetentionPolicy
 }
 
 // LatestPersistedOwnedThreadSettings returns the newest settings snapshot
@@ -701,6 +868,7 @@ func LatestPersistedOwnedThreadSettings(threadID string, lines []Line) (ThreadSe
 			ApprovalsReviewer:       snapshot.ApprovalsReviewer,
 			PermissionProfile:       snapshot.PermissionProfile,
 			ActivePermissionProfile: snapshot.ActivePermissionProfile,
+			GuardianRetention:       snapshot.GuardianRetention.Clone(),
 		}, true
 	}
 	return ThreadSettingsSnapshot{}, false
@@ -720,16 +888,22 @@ func LatestPersistedOwnedThreadSettingsApplied(threadID string, lines []Line) (T
 			continue
 		}
 		return ThreadSettingsApplied{
-			ApprovalPolicy:          snapshot.ApprovalPolicy,
-			ApprovalsReviewer:       snapshot.ApprovalsReviewer,
-			PermissionProfile:       snapshot.PermissionProfile,
-			ActivePermissionProfile: snapshot.ActivePermissionProfile,
-			CWD:                     snapshot.CWD,
-			ServiceTier:             cloneStringPtr(snapshot.ServiceTier),
-			ReasoningSummary:        cloneStringPtr(snapshot.ReasoningSummary),
-			Personality:             cloneStringPtr(snapshot.Personality),
-			CollaborationMode:       snapshot.CollaborationMode,
-			RuntimeWorkspaceRoots:   snapshot.RuntimeWorkspaceRoots,
+			Model:                      snapshot.Model,
+			ModelProviderID:            snapshot.ModelProviderID,
+			ApprovalPolicy:             snapshot.ApprovalPolicy,
+			ApprovalsReviewer:          snapshot.ApprovalsReviewer,
+			RequestedApprovalsReviewer: cloneStringPtr(snapshot.RequestedApprovalsReviewer),
+			PermissionProfile:          snapshot.PermissionProfile,
+			ActivePermissionProfile:    snapshot.ActivePermissionProfile,
+			CWD:                        snapshot.CWD,
+			ServiceTier:                cloneStringPtr(snapshot.ServiceTier),
+			ReasoningEffort:            cloneStringPtr(snapshot.ReasoningEffort),
+			ReasoningSummary:           cloneStringPtr(snapshot.ReasoningSummary),
+			Personality:                cloneStringPtr(snapshot.Personality),
+			CollaborationMode:          snapshot.CollaborationMode,
+			RuntimeWorkspaceRoots:      snapshot.RuntimeWorkspaceRoots,
+			DisabledPluginIDs:          snapshot.DisabledPluginIDs,
+			GuardianRetention:          snapshot.GuardianRetention.Clone(),
 		}, true
 	}
 	return ThreadSettingsApplied{}, false
@@ -950,6 +1124,8 @@ func activePermissionProfileFromTurnContext(raw json.RawMessage) json.RawMessage
 }
 
 type persistedThreadSettingsEvent struct {
+	Model                      string
+	ModelProviderID            string
 	ThreadID                   string
 	CWD                        string
 	RuntimeWorkspaceRoots      *[]string
@@ -959,9 +1135,12 @@ type persistedThreadSettingsEvent struct {
 	PermissionProfile          json.RawMessage
 	ActivePermissionProfile    json.RawMessage
 	ServiceTier                *string
+	ReasoningEffort            *string
 	ReasoningSummary           *string
 	Personality                *string
 	CollaborationMode          json.RawMessage
+	GuardianRetention          *retainedctx.GuardianRetentionPolicy
+	DisabledPluginIDs          *[]string
 }
 
 func threadSettingsSnapshotFromEvent(raw json.RawMessage) (persistedThreadSettingsEvent, bool) {
@@ -969,17 +1148,22 @@ func threadSettingsSnapshotFromEvent(raw json.RawMessage) (persistedThreadSettin
 		Type           string `json:"type"`
 		ThreadID       string `json:"thread_id"`
 		ThreadSettings struct {
-			ApprovalPolicy             string          `json:"approval_policy"`
-			ApprovalsReviewer          string          `json:"approvals_reviewer"`
-			RequestedApprovalsReviewer *string         `json:"requested_approvals_reviewer"`
-			PermissionProfile          json.RawMessage `json:"permission_profile"`
-			ActivePermissionProfile    json.RawMessage `json:"active_permission_profile"`
-			CWD                        string          `json:"cwd"`
-			ServiceTier                *string         `json:"service_tier"`
-			ReasoningSummary           *string         `json:"reasoning_summary"`
-			Personality                *string         `json:"personality"`
-			CollaborationMode          json.RawMessage `json:"collaboration_mode"`
-			RuntimeWorkspaceRoots      *[]string       `json:"runtime_workspace_roots"`
+			Model                      string                               `json:"model"`
+			ModelProviderID            string                               `json:"model_provider_id"`
+			ApprovalPolicy             string                               `json:"approval_policy"`
+			ApprovalsReviewer          string                               `json:"approvals_reviewer"`
+			RequestedApprovalsReviewer *string                              `json:"requested_approvals_reviewer"`
+			PermissionProfile          json.RawMessage                      `json:"permission_profile"`
+			ActivePermissionProfile    json.RawMessage                      `json:"active_permission_profile"`
+			CWD                        string                               `json:"cwd"`
+			ServiceTier                *string                              `json:"service_tier"`
+			ReasoningEffort            *string                              `json:"reasoning_effort"`
+			ReasoningSummary           *string                              `json:"reasoning_summary"`
+			Personality                *string                              `json:"personality"`
+			CollaborationMode          json.RawMessage                      `json:"collaboration_mode"`
+			RuntimeWorkspaceRoots      *[]string                            `json:"runtime_workspace_roots"`
+			GuardianRetention          *retainedctx.GuardianRetentionPolicy `json:"guardian_retention"`
+			DisabledPluginIDs          *[]string                            `json:"disabled_plugin_ids"`
 		} `json:"thread_settings"`
 	}
 	if len(raw) == 0 {
@@ -993,7 +1177,14 @@ func threadSettingsSnapshotFromEvent(raw json.RawMessage) (persistedThreadSettin
 		copied := append([]string{}, (*event.ThreadSettings.RuntimeWorkspaceRoots)...)
 		roots = &copied
 	}
+	var disabledPluginIDs *[]string
+	if event.ThreadSettings.DisabledPluginIDs != nil {
+		copied := append([]string{}, (*event.ThreadSettings.DisabledPluginIDs)...)
+		disabledPluginIDs = &copied
+	}
 	return persistedThreadSettingsEvent{
+		Model:                      strings.TrimSpace(event.ThreadSettings.Model),
+		ModelProviderID:            strings.TrimSpace(event.ThreadSettings.ModelProviderID),
 		ThreadID:                   strings.TrimSpace(event.ThreadID),
 		CWD:                        strings.TrimSpace(event.ThreadSettings.CWD),
 		RuntimeWorkspaceRoots:      roots,
@@ -1003,9 +1194,12 @@ func threadSettingsSnapshotFromEvent(raw json.RawMessage) (persistedThreadSettin
 		PermissionProfile:          cloneRawJSON(event.ThreadSettings.PermissionProfile),
 		ActivePermissionProfile:    cloneRawJSON(event.ThreadSettings.ActivePermissionProfile),
 		ServiceTier:                cloneTrimmedStringPtr(event.ThreadSettings.ServiceTier),
+		ReasoningEffort:            cloneTrimmedStringPtr(event.ThreadSettings.ReasoningEffort),
 		ReasoningSummary:           cloneTrimmedStringPtr(event.ThreadSettings.ReasoningSummary),
 		Personality:                cloneTrimmedStringPtr(event.ThreadSettings.Personality),
 		CollaborationMode:          cloneRawJSON(event.ThreadSettings.CollaborationMode),
+		GuardianRetention:          event.ThreadSettings.GuardianRetention.Clone(),
+		DisabledPluginIDs:          disabledPluginIDs,
 	}, true
 }
 
@@ -1132,28 +1326,66 @@ func applyRolloutTokenUsageMetadata(record *session.Record, lines []Line) {
 	activeTurnID := ""
 	tokenUsageTurnID := ""
 	var tokenUsageInfo map[string]any
+	// Rust #65035: a compaction checkpoint can lead the replayed window, which
+	// leaves the active turn without a TurnStarted event. In that case the
+	// latest saved context of the turn that owns the count names the owner.
+	segmentStartsAtCheckpoint := false
+	segmentStarted := false
+	segmentContextTurnID := ""
 	for i := range lines {
-		if lines[i].Type != "event_msg" || len(lines[i].Payload) == 0 {
+		line := &lines[i]
+		if line.ThreadRolledBack != nil {
+			segmentStarted = false
+			segmentStartsAtCheckpoint = false
+			segmentContextTurnID = ""
 			continue
 		}
-		var payload rolloutEventPayload
-		if err := json.Unmarshal(lines[i].Payload, &payload); err != nil {
-			continue
+		// Rust records the checkpoint as the first item of the active turn; any
+		// other leading item means the window did not cut off TurnStarted.
+		if !segmentStarted {
+			segmentStarted = true
+			segmentStartsAtCheckpoint = line.Type == "compacted"
 		}
-		switch normalizeRolloutEventType(payload.Type) {
-		case "turn_started":
-			activeTurnID = firstNonEmptyString(payload.TurnID, payload.TurnIDCamel)
-		case "turn_complete", "turn_aborted":
-			turnID := firstNonEmptyString(payload.TurnID, payload.TurnIDCamel)
-			if turnID == "" || activeTurnID == "" || activeTurnID == turnID {
-				activeTurnID = ""
+		switch line.Type {
+		case "compacted":
+		case "turn_context":
+			if segmentStartsAtCheckpoint {
+				if turnID := turnIDFromTurnContext(line.TurnContext); turnID != "" {
+					segmentContextTurnID = turnID
+				}
 			}
-		case "token_count":
-			if len(payload.Info) == 0 {
+		case "event_msg":
+			if len(line.Payload) == 0 {
 				continue
 			}
-			tokenUsageInfo = cloneAnyMap(payload.Info)
-			tokenUsageTurnID = activeTurnID
+			var payload rolloutEventPayload
+			if err := json.Unmarshal(line.Payload, &payload); err != nil {
+				continue
+			}
+			switch normalizeRolloutEventType(payload.Type) {
+			case "turn_started":
+				activeTurnID = firstNonEmptyString(payload.TurnID, payload.TurnIDCamel)
+				segmentStarted = false
+				segmentStartsAtCheckpoint = false
+				segmentContextTurnID = ""
+			case "turn_complete", "turn_aborted":
+				turnID := firstNonEmptyString(payload.TurnID, payload.TurnIDCamel)
+				if turnID == "" || activeTurnID == "" || activeTurnID == turnID {
+					activeTurnID = ""
+				}
+				segmentStarted = false
+				segmentStartsAtCheckpoint = false
+				segmentContextTurnID = ""
+			case "token_count":
+				if len(payload.Info) == 0 {
+					continue
+				}
+				tokenUsageInfo = cloneAnyMap(payload.Info)
+				tokenUsageTurnID = activeTurnID
+				if tokenUsageTurnID == "" && segmentStartsAtCheckpoint {
+					tokenUsageTurnID = segmentContextTurnID
+				}
+			}
 		}
 	}
 	if len(tokenUsageInfo) == 0 {
@@ -1340,6 +1572,8 @@ type rolloutEventPayload struct {
 	TurnIDCamel        string          `json:"turnId"`
 	RootTurnID         *string         `json:"root_turn_id"`
 	RootTurnIDCamel    *string         `json:"rootTurnId"`
+	ClientTurnID       *string         `json:"client_turn_id"`
+	ClientTurnIDCamel  *string         `json:"clientTurnId"`
 	StartedAt          *int64          `json:"started_at"`
 	StartedAtCamel     *int64          `json:"startedAt"`
 	CompletedAt        *int64          `json:"completed_at"`
@@ -1458,10 +1692,11 @@ func (b *rolloutReplayBuilder) handleTurnStarted(payload rolloutEventPayload, li
 	}
 	b.current = &rolloutReplayTurn{
 		snapshot: session.TurnSnapshot{
-			ID:         turnID,
-			Status:     "inProgress",
-			RootTurnID: rootTurnID,
-			StartedAt:  firstNonNilInt64(payload.StartedAt, payload.StartedAtCamel),
+			ID:           turnID,
+			Status:       "inProgress",
+			RootTurnID:   rootTurnID,
+			ClientTurnID: rolloutEventClientTurnID(payload),
+			StartedAt:    firstNonNilInt64(payload.StartedAt, payload.StartedAtCamel),
 		},
 		openedExplicitly: true,
 		hasGeneratedID:   explicitTurnID == "",
@@ -1486,6 +1721,9 @@ func (b *rolloutReplayBuilder) handleTurnComplete(payload rolloutEventPayload) {
 		}
 		if rootTurnID != "" {
 			snapshot.RootTurnID = rootTurnID
+		}
+		if clientTurnID := rolloutEventClientTurnID(payload); clientTurnID != "" {
+			snapshot.ClientTurnID = clientTurnID
 		}
 		if hasTerminalError {
 			snapshot.Status = "failed"
@@ -1528,6 +1766,9 @@ func (b *rolloutReplayBuilder) handleTurnAborted(payload rolloutEventPayload, li
 		if rootTurnID != "" {
 			snapshot.RootTurnID = rootTurnID
 		}
+		if clientTurnID := rolloutEventClientTurnID(payload); clientTurnID != "" {
+			snapshot.ClientTurnID = clientTurnID
+		}
 		snapshot.Status = "interrupted"
 		if hasError {
 			snapshot.ErrorMessage = errorMessage
@@ -1555,7 +1796,12 @@ func (b *rolloutReplayBuilder) handleTurnAborted(payload rolloutEventPayload, li
 	// Rust #60700: fall back to the active turn only when the abort has no ID or
 	// the active turn was opened with a generated ID. A late abort for an
 	// unrelated turn must not interrupt an explicitly identified turn.
-	if b.current != nil && (turnID == "" || b.current.hasGeneratedID) {
+	if b.current != nil && (turnID == "" || b.current.hasGeneratedID || isSyntheticRolloutTurn(b.current.snapshot.ID)) {
+		if turnID != "" && isSyntheticRolloutTurn(b.current.snapshot.ID) {
+			// Go synthesizes a turn when the rollout never opened one; the abort
+			// is then the only line that names it.
+			b.current.snapshot.ID = turnID
+		}
 		apply(&b.current.snapshot)
 		b.finishCurrentTurn()
 		return
@@ -1590,6 +1836,19 @@ func rolloutEventRootTurnID(payload rolloutEventPayload) string {
 		return strings.TrimSpace(*payload.RootTurnID)
 	case payload.RootTurnIDCamel != nil:
 		return strings.TrimSpace(*payload.RootTurnIDCamel)
+	default:
+		return ""
+	}
+}
+
+// rolloutEventClientTurnID reads the caller-supplied ID Rust #65807 persists on
+// each lifecycle event. Older records omit both spellings and stay empty.
+func rolloutEventClientTurnID(payload rolloutEventPayload) string {
+	switch {
+	case payload.ClientTurnID != nil:
+		return strings.TrimSpace(*payload.ClientTurnID)
+	case payload.ClientTurnIDCamel != nil:
+		return strings.TrimSpace(*payload.ClientTurnIDCamel)
 	default:
 		return ""
 	}
@@ -1793,9 +2052,45 @@ func (b *rolloutReplayBuilder) appendExistingItem(item session.Item) {
 	}
 	item.UpdatedAtOrdinal = b.rolloutOrdinal
 	turnID := sessionItemTurnID(&item, len(b.items))
+	// Rust records a message twice: the response_item that ContextManager
+	// replays and the UserMessage/AgentMessage TurnItem that only feeds the
+	// transcript. User input gets different ids on the two lines, so the twin is
+	// matched by role and text within the turn.
+	if index := b.rolloutMessageTwinIndex(&item, turnID); index >= 0 {
+		existing := &b.items[index]
+		if session.HasResponseItemPayload(existing) {
+			mergeRolloutDisplayProjection(existing, &item)
+			existing.UpdatedAtOrdinal = b.rolloutOrdinal
+			return
+		}
+		// Rust writes AgentMessage before its response item; the recorded model
+		// payload replaces the projection in place.
+		if b.current != nil {
+			replacedTurn := sessionItemTurnID(existing, index)
+			if recorded := rolloutRecordedTurnID(&item); recorded != "" && isSyntheticRolloutTurn(replacedTurn) && b.current.snapshot.ID == replacedTurn {
+				// The rollout never opened this turn; adopt the turn the
+				// recorded item names instead of leaving the synthetic id.
+				b.current.snapshot.ID = recorded
+			}
+		}
+		item.Data = mergeRolloutItemMaps(item.Data, existing.Data)
+		item.Metadata = mergeRolloutItemMaps(item.Metadata, existing.Metadata)
+		item.CreatedAt = existing.CreatedAt
+		item.CreatedAtOrdinal = existing.CreatedAtOrdinal
+		b.items[index] = item
+		return
+	}
 	for i := range b.items {
 		if b.items[i].ID != item.ID || sessionItemTurnID(&b.items[i], i) != turnID {
 			continue
+		}
+		// Rust writes one conversation item twice: a `response_item` line that
+		// ContextManager replays and an `event_msg` TurnItem that only feeds the
+		// transcript. Go's record is a single list, so the display projection
+		// must never overwrite the recorded model payload.
+		if mergeRolloutDisplayProjection(&b.items[i], &item) {
+			b.items[i].UpdatedAtOrdinal = b.rolloutOrdinal
+			return
 		}
 		item.CreatedAt = b.items[i].CreatedAt
 		item.CreatedAtOrdinal = b.items[i].CreatedAtOrdinal
@@ -1829,11 +2124,144 @@ func (b *rolloutReplayBuilder) appendExistingItem(item session.Item) {
 	}
 }
 
+// rolloutMessageTwinIndex finds the record item that carries the other rollout
+// stream for the same message. Rust user input has a host-assigned id on the
+// response item and a separate turn-item id, so role and text identify the twin.
+func (b *rolloutReplayBuilder) rolloutMessageTwinIndex(item *session.Item, turnID string) int {
+	if item == nil || !rolloutItemIsMessage(item) {
+		return -1
+	}
+	incomingModel := session.HasResponseItemPayload(item)
+	role := rolloutMessageRole(item)
+	text := strings.TrimSpace(item.Text)
+	for i := len(b.items) - 1; i >= 0; i-- {
+		candidate := &b.items[i]
+		if !rolloutItemIsMessage(candidate) {
+			continue
+		}
+		if !rolloutTurnsMayPair(rolloutRecordedTurnID(candidate), rolloutRecordedTurnID(item)) {
+			continue
+		}
+		if session.HasResponseItemPayload(candidate) == incomingModel {
+			continue
+		}
+		if rolloutMessageRole(candidate) != role || strings.TrimSpace(candidate.Text) != text {
+			continue
+		}
+		return i
+	}
+	return -1
+}
+
+// rolloutRecordedTurnID reads the turn a rollout line recorded. Unlike
+// sessionItemTurnID it never synthesizes one from the item index, so two items
+// that never named a turn are still recognized as the same conversation turn.
+func rolloutRecordedTurnID(item *session.Item) string {
+	if item == nil {
+		return ""
+	}
+	for _, key := range []string{"turnId", "turn_id"} {
+		if value, ok := item.Metadata[key].(string); ok && strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+		if value, ok := item.Data[key].(string); ok && strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
+}
+
+// rolloutTurnsMayPair relaxes the turn match for the two rollout streams: a
+// response item written before turn_started (or inside a fork prefix) carries
+// no turn id, and the replay builder synthesizes one for turns the rollout never
+// opened.
+func rolloutTurnsMayPair(left string, right string) bool {
+	if left == right {
+		return true
+	}
+	if left == "" || right == "" {
+		return true
+	}
+	return isSyntheticRolloutTurn(left) || isSyntheticRolloutTurn(right)
+}
+
+func rolloutItemIsMessage(item *session.Item) bool {
+	if item == nil {
+		return false
+	}
+	switch normalizeRolloutItemType(item.Type) {
+	case "message", "agent_message", "assistant_message", "user_message":
+		return true
+	}
+	return false
+}
+
+// rolloutMessageRole resolves the message role for both streams: record items
+// carry it explicitly, while Rust TurnItems encode it in the type.
+func rolloutMessageRole(item *session.Item) string {
+	if item == nil {
+		return ""
+	}
+	if role := strings.ToLower(strings.TrimSpace(item.Role)); role != "" {
+		return role
+	}
+	switch normalizeRolloutItemType(item.Type) {
+	case "agent_message", "assistant_message":
+		return "assistant"
+	case "user_message", "message":
+		return "user"
+	}
+	return ""
+}
+
+// mergeRolloutDisplayProjection folds a TurnItem display projection into the
+// recorded model payload for the same item. Rust keeps the two streams apart
+// (`RolloutItem::ResponseItem` is replayed by ContextManager, `EventMsg`
+// TurnItems only drive the transcript); Go's record is one list, so the
+// projection may add display fields but must never replace the model payload.
+func mergeRolloutDisplayProjection(existing *session.Item, incoming *session.Item) bool {
+	if existing == nil || incoming == nil || len(incoming.Raw) == 0 {
+		return false
+	}
+	if !session.HasResponseItemPayload(existing) || session.HasResponseItemPayload(incoming) {
+		return false
+	}
+	// Keep the recorded model payload (raw item, ids, text) and only adopt the
+	// display fields the TurnItem projection adds: attachment references,
+	// aggregated output, lifecycle metadata.
+	existing.Data = mergeRolloutItemMaps(existing.Data, incoming.Data)
+	existing.Metadata = mergeRolloutItemMaps(existing.Metadata, incoming.Metadata)
+	return true
+}
+
+// mergeRolloutItemMaps returns base with the keys only extra defines. Values the
+// recorded model payload set always win.
+func mergeRolloutItemMaps(base map[string]any, extra map[string]any) map[string]any {
+	if len(extra) == 0 {
+		return base
+	}
+	merged := cloneAnyMap(base)
+	if merged == nil {
+		merged = map[string]any{}
+	}
+	for key, value := range extra {
+		if _, ok := merged[key]; ok {
+			continue
+		}
+		merged[key] = value
+	}
+	return merged
+}
+
 func (b *rolloutReplayBuilder) hasCanonicalEventMirror(item session.Item, kind string) bool {
 	turnID := sessionItemTurnID(&item, len(b.items))
 	for i := len(b.items) - 1; i >= 0; i-- {
 		candidate := &b.items[i]
-		if len(candidate.Raw) == 0 {
+		// Only a recorded `response_item` can absorb the compatibility event.
+		// The event half of the same message is a TurnItem projection, which is
+		// not model-visible: Rust replays response items through ContextManager
+		// and TurnItems only through the transcript.
+		if !session.HasResponseItemPayload(candidate) {
 			continue
 		}
 		// Go-written legacy rollouts emit the event mirror before its canonical
@@ -1862,7 +2290,7 @@ func (b *rolloutReplayBuilder) generatedEventMirrorIndex(item session.Item, turn
 	}
 	for i := len(b.items) - 1; i >= 0; i-- {
 		candidate := &b.items[i]
-		if len(candidate.Raw) != 0 {
+		if session.HasResponseItemPayload(candidate) {
 			continue
 		}
 		candidateTurn := sessionItemTurnID(candidate, i)
@@ -1880,11 +2308,37 @@ func (b *rolloutReplayBuilder) generatedEventMirrorIndex(item session.Item, turn
 }
 
 func rolloutItemsMirror(left *session.Item, right *session.Item, kind string) bool {
-	if left == nil || right == nil || stringFromMap(left.Metadata, "kind") != kind {
+	if left == nil || right == nil || !rolloutItemIsMessage(left) || !rolloutItemIsMessage(right) {
+		return false
+	}
+	// Rust never builds a transcript item from the `response_item` half of a
+	// message, so that half carries neither Metadata "kind" nor the TurnItem
+	// vocabulary. Resolve the event kind from role so the two halves still
+	// identify the same message.
+	if rolloutMessageKind(left) != kind || rolloutMessageKind(right) != kind {
 		return false
 	}
 	return strings.TrimSpace(left.Role) == strings.TrimSpace(right.Role) &&
 		strings.TrimSpace(left.Text) == strings.TrimSpace(right.Text)
+}
+
+// rolloutMessageKind resolves the compatibility-event kind of a message item.
+// TurnItem projections record it in Metadata["kind"]; the response_item half of
+// a message only records type and role.
+func rolloutMessageKind(item *session.Item) string {
+	if item == nil {
+		return ""
+	}
+	if kind := strings.TrimSpace(stringFromMap(item.Metadata, "kind")); kind != "" {
+		return kind
+	}
+	switch rolloutMessageRole(item) {
+	case "user":
+		return "user_message"
+	case "assistant":
+		return "agent_message"
+	}
+	return ""
 }
 
 // isSyntheticRolloutTurn reports whether a turn id was synthesized by the
@@ -2256,6 +2710,7 @@ func markRolloutMCPItem(out *session.Item, raw map[string]any) {
 	out.Data["mcpToolCall"] = true
 	copyFirstRolloutValue(out.Data, raw, "server", "server")
 	copyFirstRolloutValue(out.Data, raw, "tool", "tool")
+	copyFirstRolloutValue(out.Data, raw, "environmentId", "environmentId", "environment_id")
 	copyFirstRolloutValue(out.Data, raw, "arguments", "arguments")
 	copyFirstRolloutValue(out.Data, raw, "appContext", "appContext", "app_context")
 	copyFirstRolloutValue(out.Data, raw, "mcpAppResourceUri", "mcpAppResourceUri", "mcp_app_resource_uri")
@@ -2617,6 +3072,8 @@ func sessionContentPartsFromRollout(content []ContentPart) []session.ContentPart
 			Type:     content[i].Type,
 			Text:     content[i].Text,
 			ImageURL: content[i].ImageURL,
+			FileID:   content[i].FileID,
+			AudioURL: content[i].AudioURL,
 			Detail:   cloneStringPtr(content[i].Detail),
 		})
 	}
@@ -2635,8 +3092,10 @@ func textFromRolloutContent(content []ContentPart) string {
 
 func previewFromSessionItems(items []session.Item) string {
 	for i := range items {
-		if items[i].Role == "user" && strings.TrimSpace(items[i].Text) != "" {
-			return strings.TrimSpace(items[i].Text)
+		// Rust #63603 preview_from_rollout_items: only real user input counts, so
+		// an AGENTS.md instruction block never becomes the thread preview.
+		if preview, ok := session.UserMessagePreview(&items[i]); ok {
+			return preview
 		}
 	}
 	for i := range items {
@@ -2644,6 +3103,9 @@ func previewFromSessionItems(items []session.Item) string {
 		// a delegated thread stays discoverable before any user follow-up.
 		if preview, ok := session.DelegatedItemPreview(&items[i]); ok {
 			return preview
+		}
+		if session.IsContextualUserMessage(&items[i]) {
+			continue
 		}
 		if strings.TrimSpace(items[i].Text) != "" {
 			return strings.TrimSpace(items[i].Text)

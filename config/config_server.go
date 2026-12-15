@@ -6,6 +6,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 )
@@ -23,6 +24,11 @@ type ConfigServerOAuth struct {
 	Resource               *string
 	Scopes                 []string
 	RedirectPort           *uint16
+	// CredentialsStore selects where the shared OAuth grant is stored:
+	// "keyring" (the default) or "file". A gateway enrollment supplies one auth
+	// table for both destinations, so the config server keeps the same choice
+	// (Rust OAuthCredentialsStore).
+	CredentialsStore *string
 }
 
 // ConfigServer is the trusted local managed requirement that selects a
@@ -38,7 +44,7 @@ func (s *ConfigServer) ValidatedBaseURL() (string, error) {
 	if s == nil {
 		return "", errors.New("config_server is not configured")
 	}
-	endpoint, err := validateConfigServerHTTPSURL(s.BaseURL)
+	endpoint, err := validateConfigServerEndpointURL(s.BaseURL)
 	if err != nil {
 		return "", err
 	}
@@ -72,6 +78,36 @@ func (s *ConfigServer) BundleURL() (string, error) {
 		return "", err
 	}
 	return strings.TrimSuffix(baseURL, "/") + "/" + configServerBundlePath, nil
+}
+
+// validateConfigServerEndpointURL mirrors Rust's validate_endpoint_url for the
+// trusted base URL (Rust #66319): HTTPS, or HTTP for a loopback host, without
+// embedded credentials or a fragment. OAuth endpoints stay HTTPS-only.
+func validateConfigServerEndpointURL(value string) (*url.URL, error) {
+	parsed, err := url.Parse(strings.TrimSpace(value))
+	if err != nil || parsed.Host == "" {
+		return nil, errors.New("invalid config_server URL")
+	}
+	if parsed.User != nil || parsed.Fragment != "" {
+		return nil, errors.New("config_server must use HTTPS (or loopback HTTP), without userinfo or a fragment")
+	}
+	switch parsed.Scheme {
+	case "https":
+		return parsed, nil
+	case "http":
+		if configServerHostIsLoopback(parsed.Hostname()) {
+			return parsed, nil
+		}
+	}
+	return nil, errors.New("config_server must use HTTPS (or loopback HTTP), without userinfo or a fragment")
+}
+
+func configServerHostIsLoopback(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
 }
 
 // validateConfigServerHTTPSURL mirrors Rust's
@@ -150,7 +186,26 @@ func configServerOAuthFromMap(values map[string]any) (*ConfigServerOAuth, error)
 		}
 		oauth.RedirectPort = &port
 	}
+	if value, ok := stringAnyKey(values, "credentials_store", "credentialsStore"); ok {
+		store, err := configServerCredentialsStore(value)
+		if err != nil {
+			return nil, err
+		}
+		oauth.CredentialsStore = &store
+	}
 	return oauth, nil
+}
+
+// configServerCredentialsStore mirrors Rust's lowercase OAuthCredentialsStore
+// enum: `keyring` keeps the encrypted OS-keyring namespace and `file` writes
+// <codex_home>/secrets/gateway_oauth.json.
+func configServerCredentialsStore(value string) (string, error) {
+	switch normalized := strings.ToLower(strings.TrimSpace(value)); normalized {
+	case "keyring", "file":
+		return normalized, nil
+	default:
+		return "", fmt.Errorf("invalid value for credentials_store: expected `keyring` or `file`, found `%s`", strings.TrimSpace(value))
+	}
 }
 
 func configServerRedirectPort(value any) (uint16, error) {
@@ -187,6 +242,10 @@ func cloneConfigServer(server *ConfigServer) *ConfigServer {
 		if server.OAuth.RedirectPort != nil {
 			port := *server.OAuth.RedirectPort
 			oauth.RedirectPort = &port
+		}
+		if server.OAuth.CredentialsStore != nil {
+			store := *server.OAuth.CredentialsStore
+			oauth.CredentialsStore = &store
 		}
 		cloned.OAuth = &oauth
 	}
